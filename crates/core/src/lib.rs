@@ -1,1 +1,6 @@
 //! Pure Rust engine for the Chord ai RS app.
+
+pub mod dictionary;
+pub mod theory;
+
+pub use theory::{Analysis, Chord, ChordSegment, KeyInfo, Tuning};
