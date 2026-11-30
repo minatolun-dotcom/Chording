@@ -1,5 +1,6 @@
 //! Pure Rust engine for the Chord ai RS app.
 
+pub mod audio;
 pub mod dictionary;
 pub mod theory;
 
