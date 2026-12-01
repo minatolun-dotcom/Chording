@@ -75,10 +75,8 @@ pub fn decode(path: &Path) -> Result<Audio, AudioError> {
         .codec_params
         .sample_rate
         .ok_or_else(|| AudioError("sample rate unknown".into()))?;
-    let mut decoder = symphonia::default::get_codecs().make(
-        &track.codec_params,
-        &DecoderOptions::default(),
-    )?;
+    let mut decoder =
+        symphonia::default::get_codecs().make(&track.codec_params, &DecoderOptions::default())?;
 
     let mut mono = Vec::<f32>::new();
     loop {
@@ -87,7 +85,7 @@ pub fn decode(path: &Path) -> Result<Audio, AudioError> {
             Err(SymphoniaError::IoError(err))
                 if err.kind() == std::io::ErrorKind::UnexpectedEof =>
             {
-                break
+                break;
             }
             Err(err) => return Err(err.into()),
         };

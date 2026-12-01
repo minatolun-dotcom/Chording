@@ -6,9 +6,7 @@ pub fn inbox_path(root: &Path) -> PathBuf {
 }
 
 #[cfg(target_os = "android")]
-pub fn launch_picker(
-    app: &winit::platform::android::activity::AndroidApp,
-) -> Result<(), String> {
+pub fn launch_picker(app: &winit::platform::android::activity::AndroidApp) -> Result<(), String> {
     use jni::objects::JObject;
     use jni::refs::Global;
     use jni::{JValue, jni_sig, jni_str};
@@ -23,19 +21,14 @@ pub fn launch_picker(
         let outcome = std::panic::catch_unwind(|| -> Result<(), String> {
             // SAFETY: the pointers come from `AndroidApp`, which keeps them valid for
             // the lifetime of the app, and this closure runs on the Java main thread.
-            let vm = unsafe {
-                jni::JavaVM::from_raw(vm_ptr as *mut jni::sys::JavaVM)
-            };
+            let vm = unsafe { jni::JavaVM::from_raw(vm_ptr as *mut jni::sys::JavaVM) };
             vm.attach_current_thread(|env| -> Result<(), jni::errors::Error> {
                 let raw_activity = activity_ptr as jni::sys::jobject;
                 // SAFETY: `activity_as_ptr` returns an unowned global reference.
                 let activity = unsafe { env.as_cast_raw::<Global<JObject>>(&raw_activity)? };
 
-                let intent = env.new_object(
-                    jni_str!("android/content/Intent"),
-                    jni_sig!("()V"),
-                    &[],
-                )?;
+                let intent =
+                    env.new_object(jni_str!("android/content/Intent"), jni_sig!("()V"), &[])?;
                 let class_name = env.new_string("com.chordairust.app.ImportActivity")?;
                 env.call_method(
                     &intent,

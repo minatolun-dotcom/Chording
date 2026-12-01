@@ -62,11 +62,14 @@ pub fn detect(chroma: &Chroma) -> Option<String> {
     }
 
     let mut best: Option<(String, f32)> = None;
-    for root in 0..12 {
+    for (root, root_name) in ROOTS.iter().enumerate() {
         for (profile, mode) in [(&MAJOR_PROFILE, ""), (&MINOR_PROFILE, "m")] {
             let score = correlation(&average, &rotate(profile, root));
-            if best.as_ref().is_none_or(|(_, best_score)| score > *best_score) {
-                best = Some((format!("{}{mode}", ROOTS[root]), score));
+            if best
+                .as_ref()
+                .is_none_or(|(_, best_score)| score > *best_score)
+            {
+                best = Some((format!("{root_name}{mode}"), score));
             }
         }
     }

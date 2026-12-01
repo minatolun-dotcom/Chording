@@ -1,7 +1,7 @@
 use chordai_core::library::LibraryEntry;
 use eframe::egui;
 
-use crate::app::{segments_to_rows, waveform_preview, ChordaiApp};
+use crate::app::{ChordaiApp, segments_to_rows, waveform_preview};
 
 pub fn show(app: &mut ChordaiApp, ui: &mut egui::Ui) {
     ui.heading("Analysis");
@@ -38,10 +38,7 @@ pub fn show(app: &mut ChordaiApp, ui: &mut egui::Ui) {
     };
 
     ui.horizontal(|ui| {
-        ui.label(format!(
-            "Key: {}",
-            analysis.key.as_deref().unwrap_or("—")
-        ));
+        ui.label(format!("Key: {}", analysis.key.as_deref().unwrap_or("—")));
         ui.separator();
         ui.label(format!(
             "BPM: {}",
@@ -112,8 +109,7 @@ fn format_duration(seconds: f32) -> String {
 
 fn draw_waveform(ui: &mut egui::Ui, samples: &[f32]) {
     let width = ui.available_width().max(200.0);
-    let (response, painter) =
-        ui.allocate_painter(egui::vec2(width, 96.0), egui::Sense::hover());
+    let (response, painter) = ui.allocate_painter(egui::vec2(width, 96.0), egui::Sense::hover());
     let rect = response.rect;
     painter.rect_filled(rect, 4.0, ui.visuals().extreme_bg_color);
     if samples.is_empty() {

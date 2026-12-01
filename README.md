@@ -1,7 +1,130 @@
 # Chord ai RS
 
-A forkable, all-Rust re-creation of the Chordai Android app. Work in progress — see
-`docs/superpowers/specs/2026-11-30-chordai-rust-android-design.md` for the design and
-`docs/superpowers/plans/2026-11-30-chordai-rust-android.md` for the build plan.
+A forkable, all-Rust re-creation of the [Chordai](https://chordai.net) Android app.
+It imports audio, detects a chord timeline plus key and BPM, and shows chord
+diagrams from a bundled dictionary. The UI runs on `eframe`/`egui`; every line of
+application logic is Rust except one Java `ImportActivity` that opens Android's
+Storage Access Framework picker.
 
-Build instructions are added in Task 10.
+The reference APK (`Chordai.apk`) is only used as a source for data files and
+behaviour. Nothing from it is loaded at runtime.
+
+## What is included
+
+- Chord timeline with start/end times and confidence
+- Key and BPM detection
+- Chord dictionary with generated guitar/other fingerings and fretboard diagrams
+- URL import: direct audio URLs, YouTube, and SoundCloud
+- Android file picker (SAF) and a desktop file picker
+- A persistent library (`library.json`, `audio/`, `analyses/`)
+
+## What was intentionally left out
+
+- Microphone / real-time recognition
+- Lyrics and Whisper transcription
+- Stem separation
+- MIDI export
+- Pixel-perfect Chordai branding
+- Exact ML parity with Chordai
+
+Analysis is deterministic DSP only: a 4096-point FFT chromagram, triad/seventh
+template matching, Krumhansl–Schmuckler key correlation, and onset autocorrelation
+for tempo. There are no ML models in this version.
+
+## Repository layout
+
+```
+crates/core/        Pure Rust engine (no Android dependencies)
+  src/audio.rs      Symphonia decoding to mono 44.1 kHz PCM
+  src/analysis/     Chroma, chords, key, tempo, top-level analyze()
+  src/dictionary.rs Embedded chord/tuning data and fingering generation
+  src/source.rs     URL classification, download, local copy
+  src/library.rs    JSON-backed persistent library
+  data/             JSON extracted from the reference APK
+crates/app/         eframe UI and Android entry point
+  src/app.rs        App state, navigation, segments_to_rows()
+  src/ui/           Library, analysis, dictionary, about screens
+  src/android.rs    JNI bridge that starts the picker
+  java/             ImportActivity.java
+docs/               Design, plan, and verification notes
+```
+
+## Toolchain
+
+- Rust 1.85+ with the Android targets
+  (`armv7-linux-androideabi`, `aarch64-linux-android`); this repo was developed
+  with 1.100.0.
+- Android SDK with platform 35 and build-tools 36.
+- Android NDK 29.0.14206865.
+- A JDK 17-compatible `javac` for D8. Newer JDKs work if `javac --release 17` is
+  forced.
+- [`cargo-apk2`](https://crates.io/crates/cargo-apk2) 1.5+.
+
+`innertube-rs` embeds QuickJS for YouTube signature handling. Its `rquickjs-sys`
+crate does not ship Android bindings, so the build enables its `bindgen` feature
+and points bindgen at the NDK sysroot for each target. Export these variables
+before an Android build (adjust paths):
+
+```bash
+export ANDROID_HOME="$HOME/tools/android"
+export ANDROID_NDK_ROOT="$ANDROID_HOME/ndk/29.0.14206865"
+export JAVA_HOME="/path/to/jdk-17"
+export PATH="$HOME/.cargo/bin:$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/build-tools/36.0.0:$PATH"
+
+SYSROOT="$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/sysroot"
+export BINDGEN_EXTRA_CLANG_ARGS_armv7_linux_androideabi="--target=armv7a-linux-androideabi29 --sysroot=$SYSROOT -isystem $SYSROOT/usr/include -isystem $SYSROOT/usr/include/arm-linux-androideabi -D__ANDROID_API__=29"
+export BINDGEN_EXTRA_CLANG_ARGS_aarch64_linux_android="--target=aarch64-linux-android29 --sysroot=$SYSROOT -isystem $SYSROOT/usr/include -isystem $SYSROOT/usr/include/aarch64-linux-android -D__ANDROID_API__=29"
+```
+
+If your `/tmp` is small, also set `TMPDIR` and
+`JAVA_TOOL_OPTIONS=-Djava.io.tmpdir=<a roomy directory>`.
+
+## Build and run
+
+Desktop:
+
+```bash
+cargo test --workspace
+cargo run -p chordai-app
+```
+
+Desktop data lives in `~/.local/share/chordai-rs` by default. Override it with
+`CHORDAI_DATA_DIR=/some/dir`.
+
+Android release APK:
+
+```bash
+cargo apk2 build --release -p chordai-app --lib
+# output: target/release/apk/chordai-rs.apk
+adb install -r target/release/apk/chordai-rs.apk
+```
+
+The checked-in `crates/app/debug.keystore` (password `android`) only makes local
+release builds installable. Replace the signing configuration in
+`crates/app/Cargo.toml` before publishing.
+
+## Where to fork
+
+- **DSP / analysis**: `crates/core/src/analysis/`. `mod.rs::analyze` is the entry
+  point; thresholds live in `chords.rs`, key profiles in `key.rs`, and the tempo
+  search range in `tempo.rs`.
+- **Chord and tuning data**: `crates/core/data/*.json` and
+  `crates/core/src/dictionary.rs`. Fingerings are generated, not stored.
+- **URL handling**: `crates/core/src/source.rs`. `classify_url` is the routing
+  point; `download` streams direct URLs and resolves YouTube/SoundCloud.
+- **Library format**: `crates/core/src/library.rs`. It is plain JSON plus files,
+  so it is easy to migrate or replace with SQLite.
+- **Screens and flow**: `crates/app/src/app.rs` and `crates/app/src/ui/`. To drop
+  a feature, remove its tab or hide its controls; the core is independent of the UI.
+- **Android picker**: `crates/app/java/com/chordairust/app/ImportActivity.java`
+  and `crates/app/src/android.rs`.
+
+## Known limitations
+
+- Analysis is tuned for synthetic tests and short clips; real-music thresholds may
+  need adjustment.
+- YouTube and SoundCloud resolution depends on those services and on network
+  access. A direct audio URL is the reliable fallback.
+- Downloads and analysis currently run synchronously on the UI thread.
+- No Android device was available during development, so on-device install,
+  picker behaviour, and phone-sized layout are unverified.

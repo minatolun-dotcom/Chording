@@ -35,7 +35,7 @@ pub fn tunings() -> &'static [Tuning] {
 fn pitch_class(note: &str) -> Option<u8> {
     let mut chars = note.trim().chars();
     let letter = chars.next()?.to_ascii_uppercase();
-    let base = match letter {
+    let base: i32 = match letter {
         'C' => 0,
         'D' => 2,
         'E' => 4,
@@ -45,7 +45,7 @@ fn pitch_class(note: &str) -> Option<u8> {
         'B' => 11,
         _ => return None,
     };
-    let mut pc: i32 = i32::from(base);
+    let mut pc = base;
     for c in chars {
         match c {
             '#' => pc += 1,
@@ -62,11 +62,7 @@ fn pitch_class(note: &str) -> Option<u8> {
 /// fewer than three strings can be fretted within the first twelve frets.
 pub fn fingering(chord_name: &str, instrument: &str) -> Option<Fingering> {
     let chord = chords().iter().find(|c| c.name == chord_name)?;
-    let wanted: Vec<u8> = chord
-        .notes
-        .iter()
-        .filter_map(|n| pitch_class(n))
-        .collect();
+    let wanted: Vec<u8> = chord.notes.iter().filter_map(|n| pitch_class(n)).collect();
     if wanted.is_empty() {
         return None;
     }
@@ -85,9 +81,7 @@ pub fn fingering(chord_name: &str, instrument: &str) -> Option<Fingering> {
 
     let frets: Vec<Option<u8>> = open_pcs
         .iter()
-        .map(|open| {
-            (0..=12u8).find(|fret| wanted.contains(&((open.unwrap() + fret) % 12)))
-        })
+        .map(|open| (0..=12u8).find(|fret| wanted.contains(&((open.unwrap() + fret) % 12))))
         .collect();
     if frets.iter().flatten().count() < 3 {
         return None;

@@ -1,5 +1,5 @@
 use chordai_core::analysis::{analyze, chroma, key, tempo};
-use chordai_core::audio::{from_pcm, Audio};
+use chordai_core::audio::{Audio, from_pcm};
 
 const RATE: u32 = 44_100;
 

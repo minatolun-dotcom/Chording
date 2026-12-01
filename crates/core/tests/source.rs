@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use chordai_core::source::{classify_url, copy_local, download, UrlKind};
+use chordai_core::source::{UrlKind, classify_url, copy_local, download};
 
 fn temp_path(name: &str) -> PathBuf {
     std::env::temp_dir().join(format!("chordai-source-{}-{name}", std::process::id()))
@@ -24,7 +24,10 @@ fn classifies_supported_url_kinds() {
         classify_url("https://soundcloud.com/artist/track"),
         UrlKind::SoundCloud
     );
-    assert_eq!(classify_url("ftp://example.com/song.mp3"), UrlKind::Unsupported);
+    assert_eq!(
+        classify_url("ftp://example.com/song.mp3"),
+        UrlKind::Unsupported
+    );
     assert_eq!(classify_url("not a url"), UrlKind::Unsupported);
 }
 

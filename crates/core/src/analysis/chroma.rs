@@ -1,5 +1,5 @@
-use rustfft::num_complex::Complex;
 use rustfft::FftPlanner;
+use rustfft::num_complex::Complex;
 
 use crate::audio::Audio;
 
@@ -19,10 +19,7 @@ pub fn compute(audio: &Audio) -> Chroma {
     let mut planner = FftPlanner::<f32>::new();
     let fft = planner.plan_fft_forward(FFT_SIZE);
     let window: Vec<f32> = (0..FFT_SIZE)
-        .map(|i| {
-            0.5 - 0.5
-                * (2.0 * std::f32::consts::PI * i as f32 / (FFT_SIZE - 1) as f32).cos()
-        })
+        .map(|i| 0.5 - 0.5 * (2.0 * std::f32::consts::PI * i as f32 / (FFT_SIZE - 1) as f32).cos())
         .collect();
 
     let mut frames = Vec::new();
@@ -34,14 +31,14 @@ pub fn compute(audio: &Audio) -> Chroma {
         fft.process(&mut buffer);
 
         let mut bins = [0.0f32; 12];
-        for k in 1..FFT_SIZE / 2 {
+        for (k, value) in buffer.iter().enumerate().take(FFT_SIZE / 2).skip(1) {
             let frequency = k as f32 * audio.sample_rate as f32 / FFT_SIZE as f32;
             if frequency < 40.0 || frequency > 5000.0 {
                 continue;
             }
             let midi = 69.0 + 12.0 * (frequency / 440.0).log2();
             let class = (midi.round() as i32).rem_euclid(12) as usize;
-            bins[class] += buffer[k].norm();
+            bins[class] += value.norm();
         }
 
         let norm = bins.iter().map(|v| v * v).sum::<f32>().sqrt();

@@ -74,7 +74,10 @@ pub fn show(app: &mut ChordaiApp, ui: &mut egui::Ui) {
             match dictionary::fingering(&name, &app.instrument) {
                 Some(fingering) => draw_fretboard(ui, &fingering),
                 None => {
-                    ui.label(format!("No fingering found for {name} on {}.", app.instrument));
+                    ui.label(format!(
+                        "No fingering found for {name} on {}.",
+                        app.instrument
+                    ));
                 }
             }
         });
@@ -86,8 +89,7 @@ fn draw_fretboard(ui: &mut egui::Ui, fingering: &Fingering) {
     if strings == 0 {
         return;
     }
-    let (response, painter) =
-        ui.allocate_painter(egui::vec2(280.0, 210.0), egui::Sense::hover());
+    let (response, painter) = ui.allocate_painter(egui::vec2(280.0, 210.0), egui::Sense::hover());
     let rect = response.rect;
     let text_color = ui.visuals().text_color();
     let line_stroke = egui::Stroke::new(1.5, ui.visuals().widgets.noninteractive.fg_stroke.color);
@@ -99,14 +101,12 @@ fn draw_fretboard(ui: &mut egui::Ui, fingering: &Fingering) {
     let bottom = rect.bottom() - 14.0;
     let string_gap = (right - left) / (strings.saturating_sub(1)).max(1) as f32;
 
-    let highest_fret = fingering
-        .frets
-        .iter()
-        .flatten()
-        .copied()
-        .max()
-        .unwrap_or(0);
-    let first_fret = if highest_fret <= 5 { 1 } else { highest_fret - 4 };
+    let highest_fret = fingering.frets.iter().flatten().copied().max().unwrap_or(0);
+    let first_fret = if highest_fret <= 5 {
+        1
+    } else {
+        highest_fret - 4
+    };
     let visible_frets = 5;
     let fret_gap = (bottom - top) / visible_frets as f32;
 
@@ -123,12 +123,7 @@ fn draw_fretboard(ui: &mut egui::Ui, fingering: &Fingering) {
         } else {
             line_stroke
         };
-        let width = if fret == 0 && first_fret == 1 {
-            right - left
-        } else {
-            right - left
-        };
-        painter.line_segment([egui::pos2(left, y), egui::pos2(left + width, y)], stroke);
+        painter.line_segment([egui::pos2(left, y), egui::pos2(right, y)], stroke);
     }
     if first_fret > 1 {
         painter.text(

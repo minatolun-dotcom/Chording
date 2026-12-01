@@ -1,4 +1,4 @@
-use chordai_core::analysis::chroma::{compute, Chroma};
+use chordai_core::analysis::chroma::{Chroma, compute};
 use chordai_core::audio::from_pcm;
 
 #[test]
@@ -25,5 +25,10 @@ fn c_sine_peaks_in_chroma_bin_zero() {
 #[test]
 fn silence_is_all_zero() {
     let chroma = compute(&from_pcm(vec![0.0; 44_100], 44_100));
-    assert!(chroma.frames.iter().all(|frame| frame.iter().all(|v| *v == 0.0)));
+    assert!(
+        chroma
+            .frames
+            .iter()
+            .all(|frame| frame.iter().all(|v| *v == 0.0))
+    );
 }

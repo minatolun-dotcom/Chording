@@ -117,6 +117,13 @@ impl ChordaiApp {
     }
 }
 
+#[cfg(not(target_os = "android"))]
+impl Default for ChordaiApp {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// Format an analysis as `(start, end, chord)` rows with `m:ss` times.
 pub fn segments_to_rows(analysis: &Analysis) -> Vec<(String, String, String)> {
     analysis
@@ -170,10 +177,7 @@ impl eframe::App for ChordaiApp {
                     (Screen::Dictionary, "Chords"),
                     (Screen::About, "About"),
                 ] {
-                    if ui
-                        .selectable_label(self.screen == screen, label)
-                        .clicked()
-                    {
+                    if ui.selectable_label(self.screen == screen, label).clicked() {
                         self.screen = screen;
                     }
                 }

@@ -91,8 +91,8 @@ fn http_client() -> Result<reqwest::blocking::Client, SourceError> {
 }
 
 fn resolve_youtube(raw: &str) -> Result<String, SourceError> {
-    let video_id =
-        youtube_video_id(raw).ok_or_else(|| SourceError::new("could not parse YouTube video id"))?;
+    let video_id = youtube_video_id(raw)
+        .ok_or_else(|| SourceError::new("could not parse YouTube video id"))?;
     let runtime = tokio::runtime::Runtime::new()
         .map_err(|err| SourceError::new(format!("tokio runtime: {err}")))?;
     runtime.block_on(async move {
@@ -136,7 +136,11 @@ fn resolve_soundcloud(raw: &str) -> Result<String, SourceError> {
             .find(|transcoding| transcoding.format.protocol == "progressive")
             .or_else(|| track.track.media.transcodings.first())
             .ok_or_else(|| SourceError::new("SoundCloud track has no playable stream"))?;
-        let separator = if transcoding.url.contains('?') { '&' } else { '?' };
+        let separator = if transcoding.url.contains('?') {
+            '&'
+        } else {
+            '?'
+        };
         Ok(format!(
             "{}{separator}client_id={client_id}",
             transcoding.url

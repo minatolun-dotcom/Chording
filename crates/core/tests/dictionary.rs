@@ -4,9 +4,11 @@ use chordai_core::dictionary;
 fn apk_data_parses() {
     assert!(dictionary::chords().len() > 100);
     assert!(dictionary::keys().len() >= 12);
-    assert!(dictionary::tunings()
-        .iter()
-        .any(|t| t.instrument == "guitar"));
+    assert!(
+        dictionary::tunings()
+            .iter()
+            .any(|t| t.instrument == "guitar")
+    );
 }
 
 #[test]

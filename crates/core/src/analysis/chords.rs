@@ -17,11 +17,26 @@ struct Template {
 }
 
 const TEMPLATES: [Template; 5] = [
-    Template { intervals: &[0, 4, 7], suffix: "" },
-    Template { intervals: &[0, 3, 7], suffix: "m" },
-    Template { intervals: &[0, 4, 7, 11], suffix: "maj7" },
-    Template { intervals: &[0, 3, 7, 10], suffix: "m7" },
-    Template { intervals: &[0, 4, 7, 10], suffix: "7" },
+    Template {
+        intervals: &[0, 4, 7],
+        suffix: "",
+    },
+    Template {
+        intervals: &[0, 3, 7],
+        suffix: "m",
+    },
+    Template {
+        intervals: &[0, 4, 7, 11],
+        suffix: "maj7",
+    },
+    Template {
+        intervals: &[0, 3, 7, 10],
+        suffix: "m7",
+    },
+    Template {
+        intervals: &[0, 4, 7, 10],
+        suffix: "7",
+    },
 ];
 
 fn similarity(frame: &[f32; 12], intervals: &[u8]) -> f32 {
@@ -40,7 +55,7 @@ fn classify(frame: &[f32; 12]) -> Option<(String, f32)> {
     }
 
     let mut best: Option<(String, f32)> = None;
-    for root in 0..12 {
+    for (root, root_name) in ROOTS.iter().enumerate() {
         for template in TEMPLATES.iter() {
             let intervals: Vec<u8> = template
                 .intervals
@@ -48,8 +63,11 @@ fn classify(frame: &[f32; 12]) -> Option<(String, f32)> {
                 .map(|i| (usize::from(*i) + root) as u8 % 12)
                 .collect();
             let score = similarity(frame, &intervals);
-            let label = format!("{}{}", ROOTS[root], template.suffix);
-            if best.as_ref().is_none_or(|(_, best_score)| score > *best_score) {
+            let label = format!("{root_name}{}", template.suffix);
+            if best
+                .as_ref()
+                .is_none_or(|(_, best_score)| score > *best_score)
+            {
                 best = Some((label, score));
             }
         }
