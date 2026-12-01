@@ -47,10 +47,11 @@ pub fn detect_bpm(audio: &Audio) -> Option<f32> {
         if correlation <= 0.0 {
             continue;
         }
+        let overlap = (onset.len() - lag) as f32;
         let bpm = 60.0 * frame_rate / lag as f32;
         // Mild preference for tempos around 120 BPM avoids octave errors.
         let prior = (-0.5 * ((bpm / 120.0).log2() / 0.9).powi(2)).exp();
-        let score = correlation * prior;
+        let score = correlation / overlap * prior;
         if best.is_none_or(|(_, best_score)| score > best_score) {
             best = Some((lag, score));
         }

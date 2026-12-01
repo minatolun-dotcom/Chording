@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use chordai_core::library::Library;
+use chordai_core::library::{Library, title_from_inbox_stem};
 use chordai_core::theory::{Analysis, ChordSegment};
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -127,10 +127,37 @@ fn inbox_scan_imports_once() {
     let inbox = dir.path().join("inbox");
     std::fs::create_dir_all(&inbox).unwrap();
     std::fs::write(inbox.join("Track One.mp3"), b"audio").unwrap();
+    std::fs::write(inbox.join("Track Two.mp3.part"), b"partial").unwrap();
+    std::fs::write(inbox.join(".hidden.mp3"), b"hidden").unwrap();
 
     let mut library = Library::open(&root).unwrap();
     assert_eq!(library.scan_inbox(&inbox).unwrap(), 1);
     assert_eq!(library.scan_inbox(&inbox).unwrap(), 0);
     assert_eq!(library.entries().len(), 1);
     assert!(library.entries()[0].title.contains("Track One"));
+}
+
+#[test]
+fn picker_uuid_suffix_is_not_the_title() {
+    let uuid = "550e8400-e29b-41d4-a716-446655440000";
+    assert_eq!(
+        title_from_inbox_stem(&format!("Track One__{uuid}")),
+        "Track One"
+    );
+    // A double underscore that is not a UUID stays part of the title.
+    assert_eq!(title_from_inbox_stem("mix__final"), "mix__final");
+}
+
+#[test]
+fn corrupt_index_is_moved_aside() {
+    let dir = TempDir::new("corrupt-index");
+    let root = dir.path().join("library");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("library.json"), b"{ not valid json").unwrap();
+
+    let library = Library::open(&root).unwrap();
+    assert!(library.entries().is_empty());
+    let backup = library.recovered_from().expect("the bad index is reported");
+    assert!(backup.is_file());
+    assert!(!root.join("library.json").exists());
 }

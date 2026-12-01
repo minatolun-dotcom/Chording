@@ -59,6 +59,8 @@ impl From<serde_json::Error> for LibraryError {
 pub struct Library {
     root: PathBuf,
     entries: Vec<LibraryEntry>,
+    /// Set when an unreadable `library.json` was moved aside during `open`.
+    recovered_from: Option<PathBuf>,
 }
 
 fn write_atomic(path: &Path, data: &[u8]) -> Result<(), LibraryError> {
@@ -69,10 +71,30 @@ fn write_atomic(path: &Path, data: &[u8]) -> Result<(), LibraryError> {
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_else(|| "index".to_string());
-    let temporary = path.with_file_name(format!("{file_name}.tmp"));
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let temporary = path.with_file_name(format!("{file_name}.{stamp}.tmp"));
     std::fs::write(&temporary, data)?;
-    std::fs::rename(&temporary, path)?;
+    std::fs::rename(&temporary, path).inspect_err(|_| {
+        let _ = std::fs::remove_file(&temporary);
+    })?;
     Ok(())
+}
+
+/// Recover the user-visible title from an inbox file stem.
+///
+/// The Android picker stores files as `<display name>__<uuid>`, so strip the
+/// UUID suffix when it is present.
+pub fn title_from_inbox_stem(stem: &str) -> String {
+    if let Some((base, suffix)) = stem.rsplit_once("__")
+        && !base.trim().is_empty()
+        && Uuid::parse_str(suffix).is_ok()
+    {
+        return base.to_string();
+    }
+    stem.to_string()
 }
 
 impl Library {
@@ -80,15 +102,37 @@ impl Library {
         std::fs::create_dir_all(root.join("audio"))?;
         std::fs::create_dir_all(root.join("analyses"))?;
         let index = root.join(INDEX_FILE);
+        let mut recovered_from = None;
         let entries = if index.is_file() {
-            serde_json::from_str(&std::fs::read_to_string(&index)?)?
+            let text = std::fs::read_to_string(&index)?;
+            match serde_json::from_str::<Vec<LibraryEntry>>(&text) {
+                Ok(entries) => entries,
+                Err(_) => {
+                    // Keep the unreadable index for forensics and start clean rather
+                    // than leaving the app without a library forever.
+                    let stamp = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map(|duration| duration.as_secs())
+                        .unwrap_or(0);
+                    let backup = root.join(format!("{INDEX_FILE}.corrupt-{stamp}"));
+                    let _ = std::fs::rename(&index, &backup);
+                    recovered_from = Some(backup);
+                    Vec::new()
+                }
+            }
         } else {
             Vec::new()
         };
         Ok(Self {
             root: root.to_path_buf(),
             entries,
+            recovered_from,
         })
+    }
+
+    /// The bad index that was moved aside, if this library was recovered.
+    pub fn recovered_from(&self) -> Option<&Path> {
+        self.recovered_from.as_deref()
     }
 
     pub fn entries(&self) -> &[LibraryEntry] {
@@ -131,12 +175,16 @@ impl Library {
         self.entries.push(LibraryEntry {
             id: id.clone(),
             title: title.to_string(),
-            audio_file,
+            audio_file: audio_file.clone(),
             analysis_file: None,
             origin: origin.to_string(),
             created,
         });
-        self.save()?;
+        if let Err(err) = self.save() {
+            self.entries.pop();
+            let _ = remove_if_present(&self.root.join(&audio_file));
+            return Err(err);
+        }
         Ok(id)
     }
 
@@ -160,14 +208,23 @@ impl Library {
             )));
         };
         let entry = self.entries.remove(position);
+        // Persist the removal first: a crash afterwards leaves orphan files, which
+        // is recoverable, instead of an index pointing at deleted files.
+        if let Err(err) = self.save() {
+            self.entries.insert(position, entry);
+            return Err(err);
+        }
         remove_if_present(&self.root.join(&entry.audio_file))?;
         if let Some(analysis_file) = &entry.analysis_file {
             remove_if_present(&self.root.join(analysis_file))?;
         }
-        self.save()
+        Ok(())
     }
 
     /// Import every regular file currently in `inbox`, moving it out afterwards.
+    ///
+    /// Temporary files (`.part`) and hidden files are ignored so an in-progress
+    /// picker copy or download is never imported half-written.
     pub fn scan_inbox(&mut self, inbox: &Path) -> Result<usize, LibraryError> {
         if !inbox.is_dir() {
             return Ok(0);
@@ -178,9 +235,16 @@ impl Library {
             if !path.is_file() {
                 continue;
             }
+            let name = path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            if name.starts_with('.') || name.ends_with(".part") {
+                continue;
+            }
             let title = path
                 .file_stem()
-                .map(|name| name.to_string_lossy().into_owned())
+                .map(|stem| title_from_inbox_stem(&stem.to_string_lossy()))
                 .unwrap_or_else(|| "Untitled".to_string());
             self.add(&title, &path, "inbox")?;
             std::fs::remove_file(&path)?;

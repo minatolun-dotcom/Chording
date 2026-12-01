@@ -14,13 +14,22 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.util.UUID;
 
-/** Launches the Storage Access Framework picker and copies the result into files/inbox. */
+/**
+ * Launches the Storage Access Framework picker and copies the result into the
+ * inbox directory passed by the Rust side (or files/library/inbox as a fallback).
+ */
 public class ImportActivity extends Activity {
     private static final int PICK_AUDIO = 1001;
+    private static final String EXTRA_INBOX_PATH = "inbox_path";
+
+    private String inboxPath;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
+        setTheme(android.R.style.Theme_Translucent_NoTitleBar);
         super.onCreate(savedInstanceState);
+        inboxPath = getIntent().getStringExtra(EXTRA_INBOX_PATH);
+
         Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
         intent.addCategory(Intent.CATEGORY_OPENABLE);
         intent.setType("audio/*");
@@ -46,14 +55,23 @@ public class ImportActivity extends Activity {
             return;
         }
 
-        File inbox = new File(getFilesDir(), "inbox");
-        if (!inbox.exists() && !inbox.mkdirs()) {
+        File inbox = inboxDirectory();
+        if (inbox == null || (!inbox.exists() && !inbox.mkdirs())) {
             finish();
             return;
         }
-        File destination = new File(inbox, UUID.randomUUID().toString() + extensionFor(uri));
+
+        String extension = extensionFor(uri);
+        String displayName = displayNameFor(uri);
+        String base = sanitize(displayName);
+        // Unique storage name, human title preserved: Rust strips "__<uuid>".
+        String fileName = base + "__" + UUID.randomUUID().toString() + extension;
+        File destination = new File(inbox, fileName);
+        File partial = new File(inbox, fileName + ".part");
+
+        boolean copied = false;
         try (InputStream input = getContentResolver().openInputStream(uri);
-             OutputStream output = new FileOutputStream(destination)) {
+             OutputStream output = new FileOutputStream(partial)) {
             if (input == null) {
                 finish();
                 return;
@@ -63,40 +81,81 @@ public class ImportActivity extends Activity {
             while ((read = input.read(buffer)) != -1) {
                 output.write(buffer, 0, read);
             }
+            copied = true;
         } catch (Exception error) {
-            destination.delete();
+            partial.delete();
         } finally {
+            if (copied) {
+                if (!partial.renameTo(destination)) {
+                    partial.delete();
+                }
+            }
             finish();
         }
+    }
+
+    private File inboxDirectory() {
+        if (inboxPath != null && !inboxPath.isEmpty()) {
+            return new File(inboxPath);
+        }
+        return new File(getFilesDir(), "library/inbox");
+    }
+
+    private String sanitize(String name) {
+        if (name == null || name.isEmpty()) {
+            return "import";
+        }
+        StringBuilder builder = new StringBuilder();
+        for (int i = 0; i < name.length() && builder.length() < 80; i++) {
+            char c = name.charAt(i);
+            if (Character.isLetterOrDigit(c) || c == ' ' || c == '-' || c == '_'
+                    || c == '(' || c == ')' || c == '[' || c == ']') {
+                builder.append(c);
+            } else {
+                builder.append('_');
+            }
+        }
+        String cleaned = builder.toString().trim();
+        while (cleaned.startsWith(".")) {
+            cleaned = cleaned.substring(1).trim();
+        }
+        return cleaned.isEmpty() ? "import" : cleaned;
     }
 
     private String extensionFor(Uri uri) {
         String mime = getContentResolver().getType(uri);
         if (mime != null) {
             String extension = MimeTypeMap.getSingleton().getExtensionFromMimeType(mime);
-            if (extension != null) {
-                return "." + extension;
+            if (extension != null && extension.matches("[A-Za-z0-9]{1,8}")) {
+                return "." + extension.toLowerCase();
             }
         }
 
-        String displayName = null;
+        String displayName = displayNameFor(uri);
+        int dot = displayName.lastIndexOf('.');
+        if (dot >= 0 && dot < displayName.length() - 1) {
+            String candidate = displayName.substring(dot + 1);
+            if (candidate.matches("[A-Za-z0-9]{1,8}")) {
+                return "." + candidate.toLowerCase();
+            }
+        }
+        return ".audio";
+    }
+
+    private String displayNameFor(Uri uri) {
         try (Cursor cursor = getContentResolver().query(
                 uri, new String[]{OpenableColumns.DISPLAY_NAME}, null, null, null)) {
             if (cursor != null && cursor.moveToFirst()) {
                 int index = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME);
                 if (index >= 0) {
-                    displayName = cursor.getString(index);
+                    String name = cursor.getString(index);
+                    if (name != null) {
+                        return name;
+                    }
                 }
             }
         } catch (Exception ignored) {
         }
-
-        if (displayName != null) {
-            int dot = displayName.lastIndexOf('.');
-            if (dot >= 0 && dot < displayName.length() - 1) {
-                return displayName.substring(dot);
-            }
-        }
-        return ".audio";
+        return "import";
     }
 }

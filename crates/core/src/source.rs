@@ -2,9 +2,14 @@
 
 use std::fmt;
 use std::fs::File;
+use std::io::{Read, Write};
 use std::path::Path;
+use std::time::Duration;
 
 use url::Url;
+
+/// Refuse to download more than this in one go.
+const MAX_DOWNLOAD_BYTES: u64 = 512 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UrlKind {
@@ -78,6 +83,18 @@ fn youtube_video_id(raw: &str) -> Option<String> {
             .filter(|id| !id.is_empty())
             .map(str::to_string);
     }
+    // /shorts/<id>, /embed/<id>, /live/<id>
+    let mut segments = url.path_segments()?;
+    match segments.next() {
+        Some("shorts" | "embed" | "live") => {
+            return segments
+                .next()
+                .filter(|id| !id.is_empty())
+                .map(str::to_string);
+        }
+        Some("watch") => {}
+        _ => {}
+    }
     url.query_pairs()
         .find(|(key, _)| key == "v")
         .map(|(_, value)| value.into_owned())
@@ -86,6 +103,8 @@ fn youtube_video_id(raw: &str) -> Option<String> {
 fn http_client() -> Result<reqwest::blocking::Client, SourceError> {
     reqwest::blocking::Client::builder()
         .user_agent("chordai-rs/0.1")
+        .connect_timeout(Duration::from_secs(20))
+        .timeout(Duration::from_secs(900))
         .build()
         .map_err(SourceError::from)
 }
@@ -162,11 +181,50 @@ pub fn download(raw: &str, dest: &Path) -> Result<(), SourceError> {
     if let Some(parent) = dest.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let client = http_client()?;
-    let mut response = client.get(&resolved).send()?.error_for_status()?;
-    let mut file = File::create(dest)?;
-    std::io::copy(&mut response, &mut file)?;
-    Ok(())
+    let file_name = dest
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "download".to_string());
+    let partial = dest.with_file_name(format!("{file_name}.part"));
+
+    let result = (|| -> Result<(), SourceError> {
+        let client = http_client()?;
+        let mut response = client.get(&resolved).send()?.error_for_status()?;
+        if response
+            .content_length()
+            .is_some_and(|length| length > MAX_DOWNLOAD_BYTES)
+        {
+            return Err(SourceError::new("file is too large to download"));
+        }
+
+        let mut file = File::create(&partial)?;
+        let mut buffer = [0u8; 64 * 1024];
+        let mut copied: u64 = 0;
+        loop {
+            let read = response.read(&mut buffer)?;
+            if read == 0 {
+                break;
+            }
+            copied += read as u64;
+            if copied > MAX_DOWNLOAD_BYTES {
+                return Err(SourceError::new("file is too large to download"));
+            }
+            file.write_all(&buffer[..read])?;
+        }
+        file.sync_all()?;
+        Ok(())
+    })();
+
+    match result {
+        Ok(()) => {
+            std::fs::rename(&partial, dest)?;
+            Ok(())
+        }
+        Err(err) => {
+            let _ = std::fs::remove_file(&partial);
+            Err(err)
+        }
+    }
 }
 
 /// Copy a local file into the library, creating parent dirs.

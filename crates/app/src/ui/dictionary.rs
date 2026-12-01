@@ -1,9 +1,25 @@
 use std::collections::BTreeSet;
+use std::sync::OnceLock;
 
 use chordai_core::dictionary::{self, Fingering};
 use eframe::egui;
 
 use crate::app::ChordaiApp;
+
+/// Unique, sorted chord names. Built once instead of per frame.
+fn chord_names() -> &'static [String] {
+    static NAMES: OnceLock<Vec<String>> = OnceLock::new();
+    NAMES.get_or_init(|| {
+        let mut seen = BTreeSet::new();
+        let mut names: Vec<String> = dictionary::chords()
+            .iter()
+            .filter(|chord| seen.insert(chord.name.clone()))
+            .map(|chord| chord.name.clone())
+            .collect();
+        names.sort();
+        names
+    })
+}
 
 pub fn show(app: &mut ChordaiApp, ui: &mut egui::Ui) {
     ui.heading("Chord dictionary");
@@ -27,60 +43,69 @@ pub fn show(app: &mut ChordaiApp, ui: &mut egui::Ui) {
         ui.label("Search");
         ui.add(
             egui::TextEdit::singleline(&mut app.chord_query)
-                .hint_text("C, Am, maj7…")
+                .hint_text("C, Am, M7…")
                 .desired_width(160.0),
         );
     });
 
     let query = app.chord_query.trim().to_lowercase();
-    let mut names = Vec::new();
-    let mut seen = BTreeSet::new();
-    for chord in dictionary::chords() {
-        if (query.is_empty() || chord.name.to_lowercase().contains(&query))
-            && seen.insert(chord.name.clone())
-        {
-            names.push(chord.name.clone());
-        }
-        if names.len() >= 250 {
-            break;
-        }
-    }
+    let names: Vec<String> = chord_names()
+        .iter()
+        .filter(|name| query.is_empty() || name.to_lowercase().contains(&query))
+        .take(250)
+        .cloned()
+        .collect();
 
     ui.separator();
-    ui.horizontal_top(|ui| {
-        egui::ScrollArea::vertical()
-            .id_salt("chord_list")
-            .max_height(360.0)
-            .max_width(220.0)
-            .show(ui, |ui| {
-                for name in &names {
-                    let selected = app.selected_chord.as_deref() == Some(name.as_str());
-                    if ui.selectable_label(selected, name).clicked() {
-                        app.selected_chord = Some(name.clone());
-                    }
-                }
-                if names.is_empty() {
-                    ui.label("No matching chord.");
-                }
-            });
-
+    // Side by side needs room for the 220pt list and the fretboard; on a phone
+    // in portrait stack them instead of pushing the fretboard off-screen.
+    if ui.available_width() >= 520.0 {
+        ui.horizontal_top(|ui| {
+            chord_list(app, ui, &names, 360.0);
+            ui.separator();
+            chord_detail(app, ui);
+        });
+    } else {
+        chord_list(app, ui, &names, 180.0);
         ui.separator();
-        ui.vertical(|ui| {
-            let Some(name) = app.selected_chord.clone() else {
-                ui.label("Pick a chord to see its fingering.");
-                return;
-            };
-            ui.heading(&name);
-            match dictionary::fingering(&name, &app.instrument) {
-                Some(fingering) => draw_fretboard(ui, &fingering),
-                None => {
-                    ui.label(format!(
-                        "No fingering found for {name} on {}.",
-                        app.instrument
-                    ));
+        chord_detail(app, ui);
+    }
+}
+
+fn chord_list(app: &mut ChordaiApp, ui: &mut egui::Ui, names: &[String], height: f32) {
+    egui::ScrollArea::vertical()
+        .id_salt("chord_list")
+        .max_height(height)
+        .max_width(220.0)
+        .show(ui, |ui| {
+            for name in names {
+                let selected = app.selected_chord.as_deref() == Some(name.as_str());
+                if ui.selectable_label(selected, name).clicked() {
+                    app.selected_chord = Some(name.clone());
                 }
             }
+            if names.is_empty() {
+                ui.label("No matching chord.");
+            }
         });
+}
+
+fn chord_detail(app: &mut ChordaiApp, ui: &mut egui::Ui) {
+    ui.vertical(|ui| {
+        let Some(name) = app.selected_chord.clone() else {
+            ui.label("Pick a chord to see its fingering.");
+            return;
+        };
+        ui.heading(&name);
+        match dictionary::fingering(&name, &app.instrument) {
+            Some(fingering) => draw_fretboard(ui, &fingering),
+            None => {
+                ui.label(format!(
+                    "No fingering found for {name} on {}.",
+                    app.instrument
+                ));
+            }
+        }
     });
 }
 
@@ -89,7 +114,10 @@ fn draw_fretboard(ui: &mut egui::Ui, fingering: &Fingering) {
     if strings == 0 {
         return;
     }
-    let (response, painter) = ui.allocate_painter(egui::vec2(280.0, 210.0), egui::Sense::hover());
+    let (response, painter) = ui.allocate_painter(
+        egui::vec2(ui.available_width().clamp(180.0, 280.0), 210.0),
+        egui::Sense::hover(),
+    );
     let rect = response.rect;
     let text_color = ui.visuals().text_color();
     let line_stroke = egui::Stroke::new(1.5, ui.visuals().widgets.noninteractive.fg_stroke.color);

@@ -11,7 +11,7 @@ behaviour. Nothing from it is loaded at runtime.
 
 ## What is included
 
-- Chord timeline with start/end times and confidence
+- Chord timeline with start and end times
 - Key and BPM detection
 - Chord dictionary with generated guitar/other fingerings and fretboard diagrams
 - URL import: direct audio URLs, YouTube, and SoundCloud
@@ -51,9 +51,9 @@ docs/               Design, plan, and verification notes
 
 ## Toolchain
 
-- Rust 1.85+ with the Android targets
-  (`armv7-linux-androideabi`, `aarch64-linux-android`); this repo was developed
-  with 1.100.0.
+- Rust 1.95+ with the Android targets
+  (`armv7-linux-androideabi`, `aarch64-linux-android`). This was verified with
+  Rust 1.100.0, which `rust-toolchain.toml` pins.
 - Android SDK with platform 35 and build-tools 36.
 - Android NDK 29.0.14206865.
 - A JDK 17-compatible `javac` for D8. Newer JDKs work if `javac --release 17` is
@@ -125,6 +125,13 @@ release builds installable. Replace the signing configuration in
   need adjustment.
 - YouTube and SoundCloud resolution depends on those services and on network
   access. A direct audio URL is the reliable fallback.
-- Downloads and analysis currently run synchronously on the UI thread.
+- Android target 35 blocks cleartext HTTP, so use `https://` direct URLs (the
+  manifest does not opt into cleartext traffic).
+- egui's default fonts do not include CJK glyphs; Unicode titles are stored
+  correctly but may render as boxes. Bundle a fallback font before relying on
+  them visually.
+- Downloads, decoding, waveform rendering, and analysis run on background threads;
+  the UI shows a spinner and disables duplicate actions while they run. There is
+  no cancellation yet.
 - No Android device was available during development, so on-device install,
   picker behaviour, and phone-sized layout are unverified.

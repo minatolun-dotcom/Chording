@@ -1,7 +1,7 @@
 use chordai_core::library::LibraryEntry;
 use eframe::egui;
 
-use crate::app::{ChordaiApp, segments_to_rows, waveform_preview};
+use crate::app::{ChordaiApp, segments_to_rows};
 
 pub fn show(app: &mut ChordaiApp, ui: &mut egui::Ui) {
     ui.heading("Analysis");
@@ -22,11 +22,19 @@ pub fn show(app: &mut ChordaiApp, ui: &mut egui::Ui) {
 
     ui.label(&entry.title);
     ui.horizontal(|ui| {
-        if ui.button("Analyse").clicked() {
+        let busy = app.is_busy();
+        if ui
+            .add_enabled(!busy, egui::Button::new("Analyse"))
+            .clicked()
+        {
             analyse(app, &entry);
         }
         if ui.button("Recompute waveform").clicked() {
-            app.waveform = waveform_preview(&app.root.join(&entry.audio_file));
+            let path = app.root.join(&entry.audio_file);
+            app.spawn_waveform(path);
+        }
+        if busy {
+            ui.spinner();
         }
     });
 
@@ -76,30 +84,9 @@ pub fn show(app: &mut ChordaiApp, ui: &mut egui::Ui) {
 }
 
 fn analyse(app: &mut ChordaiApp, entry: &LibraryEntry) {
+    app.set_status("Analysing…");
     let path = app.root.join(&entry.audio_file);
-    let audio = match chordai_core::audio::decode(&path) {
-        Ok(audio) => audio,
-        Err(err) => {
-            app.set_status(format!("Could not decode audio: {err}"));
-            return;
-        }
-    };
-    let analysis = chordai_core::analysis::analyze(&audio);
-    let stored = app
-        .library
-        .as_mut()
-        .map(|library| library.set_analysis(&entry.id, &analysis));
-    match stored {
-        Some(Ok(())) => app.set_status(format!(
-            "Analysed {} segments in {:.1}s.",
-            analysis.segments.len(),
-            analysis.duration
-        )),
-        Some(Err(err)) => app.set_status(format!("Could not save analysis: {err}")),
-        None => app.set_status("Library is not available."),
-    }
-    app.analysis = Some(analysis);
-    app.waveform = waveform_preview(&path);
+    app.start_analysis(&entry.id, path);
 }
 
 fn format_duration(seconds: f32) -> String {

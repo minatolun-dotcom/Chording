@@ -67,3 +67,31 @@ fn copies_local_file() {
     std::fs::remove_file(from).unwrap();
     std::fs::remove_file(to).unwrap();
 }
+
+#[test]
+fn interrupted_download_leaves_no_partial_file() {
+    use std::io::{Read as _, Write as _};
+
+    // Raw socket: declare a longer body than we send, then close. This proves a
+    // mid-stream failure is cleaned up without waiting for the client timeout.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let handle = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut buffer = [0u8; 1024];
+        let _ = stream.read(&mut buffer);
+        let _ = stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\nshort");
+    });
+
+    let dest = temp_path("interrupted.mp3");
+    let result = download(&format!("http://{address}/song.mp3"), &dest);
+    handle.join().unwrap();
+    assert!(result.is_err());
+    assert!(!dest.exists());
+    let part = dest.with_file_name(format!(
+        "{}.part",
+        dest.file_name().unwrap().to_string_lossy()
+    ));
+    assert!(!part.exists());
+}

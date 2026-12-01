@@ -19,16 +19,24 @@ pub fn show(app: &mut ChordaiApp, ui: &mut egui::Ui) {
         if ui.button("Refresh inbox").clicked() {
             scan_inbox(app);
         }
+        if app.is_busy() {
+            ui.spinner();
+            ui.weak("working…");
+        }
     });
 
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.label("Audio URL:");
+        let width = ui.available_width().min(360.0);
         ui.add(
             egui::TextEdit::singleline(&mut app.url_input)
                 .hint_text("https://… or a YouTube / SoundCloud link")
-                .desired_width(360.0),
+                .desired_width(width),
         );
-        if ui.button("Add URL").clicked() {
+        if ui
+            .add_enabled(!app.is_busy(), egui::Button::new("Add URL"))
+            .clicked()
+        {
             add_url(app);
         }
     });
@@ -117,23 +125,8 @@ fn add_url(app: &mut ChordaiApp) {
         return;
     }
     let destination = inbox.join(file_name_for_url(&url));
-    match chordai_core::source::download(&url, &destination) {
-        Ok(()) => {
-            let result = app
-                .library
-                .as_mut()
-                .map(|library| library.scan_inbox(&inbox));
-            match result {
-                Some(Ok(imported)) => {
-                    app.url_input.clear();
-                    app.set_status(format!("Downloaded and imported {imported} file(s)."));
-                }
-                Some(Err(err)) => app.set_status(format!("Import failed: {err}")),
-                None => app.set_status("Library is not available."),
-            }
-        }
-        Err(err) => app.set_status(format!("Download failed: {err}")),
-    }
+    app.set_status("Downloading…");
+    app.start_download(url, destination, inbox);
 }
 
 fn file_name_for_url(url: &str) -> String {
@@ -168,7 +161,7 @@ fn pick_file_android(app: &mut ChordaiApp) {
         app.set_status("Android app handle is unavailable.");
         return;
     };
-    match crate::android::launch_picker(&android_app) {
+    match crate::android::launch_picker(&android_app, &app.inbox()) {
         Ok(()) => app.set_status("Opening the file picker…"),
         Err(err) => app.set_status(err),
     }
