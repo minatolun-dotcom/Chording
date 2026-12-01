@@ -1,29 +1,399 @@
 pub mod analysis;
 pub mod dictionary;
 pub mod library;
+pub mod theme;
 
-use eframe::egui;
+use std::time::Duration;
 
-use crate::app::ChordaiApp;
+use eframe::egui::{
+    self, Align, Align2, Color32, CornerRadius, Id, Layout, Margin, Order, Pos2, Rect, RichText,
+    Sense, Stroke, StrokeKind, Vec2,
+};
 
-pub fn about(_app: &mut ChordaiApp, ui: &mut egui::Ui) {
-    ui.heading("About Chord ai RS");
-    ui.add_space(8.0);
-    ui.label(
-        "A small Rust reimplementation of Chord ai: import audio, detect chords, key and BPM, \
-         and browse a chord dictionary with generated fingerings.",
+use crate::app::{ChordaiApp, Screen};
+use theme::Icon;
+
+pub fn app_bar(app: &mut ChordaiApp, ui: &mut egui::Ui) {
+    theme::centered_row(ui, |ui| match app.screen {
+        Screen::Analysis => song_bar(app, ui),
+        _ => tab_bar(app, ui),
+    });
+}
+
+fn tab_bar(_app: &mut ChordaiApp, ui: &mut egui::Ui) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        theme::mark(ui, 28.0);
+        ui.label(
+            RichText::new("Chord ai")
+                .font(theme::medium(16.0))
+                .color(theme::CREAM),
+        );
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.label(
+                RichText::new("on-device")
+                    .font(theme::regular(11.0))
+                    .color(theme::MUTED.gamma_multiply(0.8)),
+            );
+        });
+    });
+}
+
+fn song_bar(app: &mut ChordaiApp, ui: &mut egui::Ui) {
+    let entry = app
+        .selected_id
+        .as_ref()
+        .and_then(|id| app.library.as_ref().and_then(|library| library.entry(id)))
+        .map(|entry| (entry.title.clone(), source_label(&entry.origin)));
+    let (title, origin) = entry.unwrap_or_else(|| ("Song".to_string(), String::new()));
+
+    ui.horizontal(|ui| {
+        if theme::icon_button(ui, Icon::Back, theme::INK).clicked() {
+            app.go_back();
+        }
+        ui.add_space(2.0);
+        let bar_width = ui.available_width();
+        ui.vertical(|ui| {
+            ui.set_max_width((bar_width - 130.0).max(80.0));
+            ui.spacing_mut().item_spacing.y = 0.0;
+            ui.add(
+                egui::Label::new(
+                    RichText::new(title)
+                        .font(theme::medium(15.0))
+                        .color(theme::INK),
+                )
+                .truncate(),
+            );
+            if !origin.is_empty() {
+                ui.label(
+                    RichText::new(origin)
+                        .font(theme::regular(11.0))
+                        .color(theme::MUTED),
+                );
+            }
+        });
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if app.is_busy() {
+                ui.spinner();
+            } else if app.analysis.is_some()
+                && theme::quiet_button(ui, "Re-analyse", theme::CREAM).clicked()
+            {
+                app.reanalyse();
+            }
+        });
+    });
+}
+
+pub fn bottom_nav(app: &mut ChordaiApp, ui: &mut egui::Ui) {
+    theme::centered_row(ui, |ui| {
+        let width = ui.available_width();
+        ui.spacing_mut().item_spacing.x = 0.0;
+        for (screen, icon, label) in [
+            (Screen::Library, Icon::Waveform, "Songs"),
+            (Screen::Dictionary, Icon::Grid, "Chords"),
+            (Screen::About, Icon::Sliders, "Settings"),
+        ] {
+            let response = nav_item(ui, icon, label, app.screen == screen, width / 3.0);
+            if response.clicked() {
+                app.screen = screen;
+                app.confirm_delete = None;
+            }
+        }
+    });
+}
+
+fn nav_item(
+    ui: &mut egui::Ui,
+    icon: Icon,
+    label: &str,
+    active: bool,
+    width: f32,
+) -> egui::Response {
+    let (rect, response) =
+        ui.allocate_exact_size(Vec2::new(width, theme::NAV_HEIGHT), Sense::click());
+    let color = if active { theme::CREAM } else { theme::MUTED };
+    let painter = ui.painter();
+    let icon_center = Pos2::new(rect.center().x, rect.top() + 19.0);
+    if active {
+        painter.rect_filled(
+            Rect::from_center_size(icon_center, Vec2::new(42.0, 27.0)),
+            CornerRadius::same(14),
+            theme::SURFACE_2,
+        );
+    }
+    theme::draw_icon(
+        painter,
+        icon,
+        Rect::from_center_size(icon_center, Vec2::splat(22.0)),
+        color,
     );
+    painter.text(
+        Pos2::new(rect.center().x, rect.top() + 45.0),
+        Align2::CENTER_CENTER,
+        label,
+        theme::medium(10.5),
+        color,
+    );
+    response
+}
+
+/// A small snackbar above the navigation bar, styled like the rest of the app.
+pub fn toast(app: &mut ChordaiApp, ui: &mut egui::Ui, show_nav: bool) {
+    if app.status == "Ready." || app.status_at.elapsed() > Duration::from_secs(6) {
+        return;
+    }
+    let bottom = app.insets.bottom
+        + if show_nav {
+            theme::NAV_HEIGHT + 12.0
+        } else {
+            16.0
+        };
+    let width = (ui.available_width() - 2.0 * theme::GUTTER).clamp(200.0, theme::MAX_COLUMN);
+    egui::Area::new(Id::unique("status_toast"))
+        .order(Order::Foreground)
+        .anchor(Align2::CENTER_BOTTOM, Vec2::new(0.0, -bottom))
+        .interactable(false)
+        .show(ui.ctx(), |ui| {
+            ui.set_width(width);
+            egui::Frame::default()
+                .fill(theme::SURFACE_2)
+                .stroke(Stroke::new(1.0, theme::LINE))
+                .corner_radius(CornerRadius::same(14))
+                .inner_margin(Margin {
+                    left: 14,
+                    right: 14,
+                    top: 11,
+                    bottom: 11,
+                })
+                .show(ui, |ui| {
+                    ui.set_width(width - 28.0);
+                    ui.horizontal(|ui| {
+                        if app.is_busy() {
+                            ui.spinner();
+                        } else {
+                            let (rect, _) =
+                                ui.allocate_exact_size(Vec2::splat(18.0), Sense::hover());
+                            theme::draw_icon(
+                                ui.painter(),
+                                if app.status.contains("fail")
+                                    || app.status.contains("Could not")
+                                    || app.status.contains("unexpectedly")
+                                {
+                                    Icon::Close
+                                } else {
+                                    Icon::Check
+                                },
+                                rect,
+                                theme::CREAM,
+                            );
+                        }
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(&app.status)
+                                    .font(theme::regular(13.0))
+                                    .color(theme::INK),
+                            )
+                            .wrap(),
+                        );
+                    });
+                });
+        });
+}
+
+fn source_label(origin: &str) -> String {
+    match origin {
+        "local" => "From this device".to_string(),
+        "inbox" => "Imported".to_string(),
+        other => other.to_string(),
+    }
+}
+
+pub fn about(app: &mut ChordaiApp, ui: &mut egui::Ui) {
+    let count = app
+        .library
+        .as_ref()
+        .map(|library| library.entries().len())
+        .unwrap_or(0);
+    let storage = app.root.display().to_string();
+
     ui.add_space(8.0);
-    ui.strong("Included");
-    ui.label("• Chord timeline, key and BPM");
-    ui.label("• Chord diagrams and dictionary");
-    ui.label("• URL import (direct audio, YouTube, SoundCloud) and a file picker");
-    ui.label("• A persistent local library");
-    ui.add_space(8.0);
-    ui.strong("Not included");
-    ui.label("• Microphone / real-time recognition");
-    ui.label("• Lyrics and stem separation");
-    ui.label("• MIDI export and exact Chord ai ML parity");
-    ui.add_space(8.0);
-    ui.label("Analysis is deterministic DSP: chroma features plus template matching.");
+    theme::title(ui, "Settings");
+    ui.add_space(2.0);
+    theme::caption(ui, "A songbook that runs entirely on this device.");
+    ui.add_space(18.0);
+
+    theme::card(ui, |ui| {
+        theme::section(ui, "Library");
+        ui.add_space(6.0);
+        info_row(ui, "Songs", count.to_string());
+        ui.add_space(8.0);
+        ui.label(
+            RichText::new("Storage")
+                .font(theme::medium(11.5))
+                .color(theme::MUTED),
+        );
+        ui.add(
+            egui::Label::new(
+                RichText::new(storage)
+                    .font(theme::regular(11.5))
+                    .color(theme::INK),
+            )
+            .wrap(),
+        );
+        ui.add_space(12.0);
+        if theme::secondary_button(ui, "Rescan import inbox", ui.available_width()).clicked() {
+            app.scan_inbox();
+        }
+    });
+
+    ui.add_space(14.0);
+    theme::card(ui, |ui| {
+        theme::section(ui, "Analysis");
+        ui.add_space(6.0);
+        theme::body(
+            ui,
+            "Chords, key and tempo come from deterministic signal processing: a chromagram, \
+             chord templates and a key profile. No audio is uploaded and no model file is used.",
+        );
+        ui.add_space(10.0);
+        bullet(ui, true, "Chords, key and tempo");
+        bullet(ui, true, "Chord diagrams and a searchable dictionary");
+        bullet(ui, true, "Audio files and links, kept in a local library");
+    });
+
+    ui.add_space(14.0);
+    theme::card(ui, |ui| {
+        theme::section(ui, "Not in this build");
+        ui.add_space(4.0);
+        theme::body(
+            ui,
+            "The original app adds these with on-device models. This rewrite keeps the parts \
+             that can be rebuilt from plain DSP.",
+        );
+        ui.add_space(10.0);
+        bullet(ui, false, "Microphone and live recognition");
+        bullet(ui, false, "Lyrics and karaoke alignment");
+        bullet(ui, false, "Stem separation");
+        bullet(ui, false, "MIDI export");
+    });
+
+    ui.add_space(14.0);
+    theme::card(ui, |ui| {
+        theme::section(ui, "About this build");
+        ui.add_space(6.0);
+        info_row(
+            ui,
+            "Version",
+            format!("{} · Rust + egui", env!("CARGO_PKG_VERSION")),
+        );
+        ui.add_space(8.0);
+        theme::body(
+            ui,
+            "A recreation of Chord ai for Android, made to study how the app works. \
+             Not affiliated with Machinita Technologies.",
+        );
+        ui.add_space(8.0);
+        ui.label(
+            RichText::new("Figtree is bundled under the SIL Open Font License.")
+                .font(theme::regular(11.5))
+                .color(theme::MUTED),
+        );
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new("github.com/minatolun-dotcom/Chording")
+                .font(theme::regular(11.5))
+                .color(theme::CREAM_DIM),
+        );
+    });
+}
+
+fn info_row(ui: &mut egui::Ui, label: &str, value: String) {
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new(label)
+                .font(theme::regular(13.0))
+                .color(theme::MUTED),
+        );
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.label(
+                RichText::new(value)
+                    .font(theme::medium(13.0))
+                    .color(theme::INK),
+            );
+        });
+    });
+}
+
+fn bullet(ui: &mut egui::Ui, included: bool, text: &str) {
+    ui.horizontal(|ui| {
+        let (rect, _) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::hover());
+        theme::draw_icon(
+            ui.painter(),
+            if included { Icon::Check } else { Icon::Minus },
+            rect,
+            if included { theme::CREAM } else { theme::MUTED },
+        );
+        ui.label(
+            RichText::new(text)
+                .font(theme::regular(13.5))
+                .color(if included { theme::INK } else { theme::MUTED }),
+        );
+    });
+}
+
+/// The chord diagram used in empty states and the dictionary header.
+pub fn chord_sketch(ui: &mut egui::Ui, height: f32) {
+    let width = ui.available_width().min(220.0);
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
+    let painter = ui.painter();
+    let board = Rect::from_center_size(rect.center(), Vec2::new(width * 0.7, height * 0.66));
+    let line = Stroke::new(1.0, theme::MUTED.gamma_multiply(0.55));
+    for string in 0..6 {
+        let x = board.left() + board.width() * string as f32 / 5.0;
+        painter.line_segment(
+            [Pos2::new(x, board.top()), Pos2::new(x, board.bottom())],
+            line,
+        );
+    }
+    for fret in 0..=4 {
+        let y = board.top() + board.height() * fret as f32 / 4.0;
+        painter.line_segment(
+            [Pos2::new(board.left(), y), Pos2::new(board.right(), y)],
+            line,
+        );
+    }
+    painter.rect_stroke(
+        Rect::from_min_max(
+            Pos2::new(board.left() - 10.0, board.top() - 10.0),
+            Pos2::new(board.right() + 10.0, board.bottom() + 10.0),
+        ),
+        CornerRadius::same(16),
+        Stroke::new(1.0, theme::LINE),
+        StrokeKind::Outside,
+    );
+    for (string, fret) in [(1, 1), (3, 2), (4, 0)] {
+        let x = board.left() + board.width() * string as f32 / 5.0;
+        if fret == 0 {
+            painter.circle_stroke(
+                Pos2::new(x, board.top() - 16.0),
+                4.0,
+                Stroke::new(1.2, theme::CREAM),
+            );
+        } else {
+            let y = board.top() + board.height() * (fret as f32 - 0.5) / 4.0;
+            painter.circle_filled(Pos2::new(x, y), 7.0, theme::CREAM);
+        }
+    }
+    painter.text(
+        Pos2::new(rect.center().x, board.bottom() + 26.0),
+        Align2::CENTER_CENTER,
+        "C",
+        theme::light(20.0),
+        theme::CREAM,
+    );
+}
+
+#[allow(dead_code)]
+fn color_alpha(color: Color32, alpha: u8) -> Color32 {
+    Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), alpha)
 }

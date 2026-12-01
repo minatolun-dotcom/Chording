@@ -9,7 +9,8 @@ Plan: `docs/superpowers/plans/2026-11-30-chordai-rust-android.md`
 | --- | --- | --- |
 | Formatting | `cargo fmt --all -- --check` | PASS |
 | Lints | `cargo clippy --workspace --all-targets -- -D warnings` | PASS |
-| Tests | `cargo test --workspace` | PASS (31 tests) |
+| Tests | `cargo test --workspace` | PASS (35 tests, 1 ignored) |
+| Headless UI preview | `CHORDAI_PREVIEW_DIR=/tmp/chordai-previews cargo test -p chordai-app render_screens -- --ignored` | PASS (14 PPM screenshots) |
 | Android release APK | `cargo apk2 build --release -p chordai-app --lib` | PASS |
 | APK manifest | `aapt2 dump badging target/release/apk/chordai-rs.apk` | PASS |
 
@@ -17,7 +18,7 @@ Test suites:
 
 | Suite | Tests |
 | --- | --- |
-| `chordai-app` unit tests | 2 |
+| `chordai-app` unit tests (rows, screen smoke, picker path, flat roots, chord coverage, trailing silence) | 6 |
 | `chordai-core` unit tests (detector labels, incomplete chords, smoothing, sevenths) | 4 |
 | `chordai-core::analysis` | 5 |
 | `chordai-core::audio` | 3 |
@@ -26,13 +27,39 @@ Test suites:
 | `chordai-core::library` | 6 |
 | `chordai-core::source` | 5 |
 
+## UI verification
+
+The updated phone-first UI was rendered with the CPU rasteriser in
+`crates/app/src/preview.rs`, which runs the real egui code and tessellates it
+without a display server. All four screens were checked at 390x844, and the
+songs and song screens at 320x640, 390x1700, and 820x600. Empty library, empty
+analysis, filtered chord search, and long/unicode titles were included. No
+clipping or overlap was visible in the generated screenshots. The screenshots
+are written to `CHORDAI_PREVIEW_DIR` and are not committed.
+
+## UI review fixes
+
+A review of the phone-first UI work found four issues, all fixed:
+
+- **Safe-area insets.** `system_insets` now returns `None` while the Android
+  decor view is unattached; `ChordaiApp` retries from `draw` instead of treating
+  missing insets as zero, and the fallback reserves top and bottom bars.
+- **Flat-root chords.** Roots are normalised to the sharp chips (`Bb` → `A#`),
+  so all 17 spellings in the dictionary are reachable; a test checks every
+  chord has a chip.
+- **Download toast.** The resume inbox check skips `.part` and hidden files,
+  matching the library scanner, so a download no longer triggers "inbox empty".
+- **Trailing silence.** The timeline and chord cards use the last segment after
+  the final chord ends instead of jumping back to the first chord.
+
 ## APK facts
 
-- Package: `com.chordairust.app`
+- Package: `com.chordairust.app`, `versionName` 0.2.0
 - `minSdkVersion` 29, `targetSdkVersion` 35
 - Native ABIs: `arm64-v8a`, `armeabi-v7a`
 - Activities: `android.app.NativeActivity` and `.ImportActivity` (`exported=false`)
 - Permission: `android.permission.INTERNET`
+- Theme `@style/Theme.Chordai` and launcher icons in all five mipmap densities
 - Output: `target/release/apk/chordai-rs.apk`
 - Signed with the repo-local `crates/app/debug.keystore` (local builds only)
 
@@ -76,14 +103,25 @@ bindings. The build enables `rquickjs-sys`'s `bindgen` feature and supplies
 `BINDGEN_EXTRA_CLANG_ARGS_<target>` pointing at the NDK sysroot (see README). Both
 Android targets compiled and linked successfully with this setup.
 
+The host has both Arch `cargo` 1.100.1 and rustup's pinned 1.100.0 toolchain; only
+the rustup toolchain has the Android targets installed, so `~/.cargo/bin` must come
+first on `PATH` for an APK build. The host JDK is 27, whose `javac` emits class
+file major version 71 and is rejected by D8. For this verification a temporary
+`JAVA_HOME` shim was used: a `bin/javac` wrapper calling the real JDK 27 `javac`
+with `--release 17`, plus symlinks for the other JDK tools (`jar` is also used by
+cargo-apk2). With that shim the Java sources, dexing, resource linking, native
+libraries, signing, and zipalign verification all completed.
+
 ## Not verified
 
 - **No Android device was attached.** `adb install`, launching the app, the SAF
   picker round-trip, the Intent-extra path handoff, on-device analysis, and
   phone-sized layout were not run.
 - **No display server was available** (`DISPLAY` and `WAYLAND_DISPLAY` unset, no
-  Xvfb). `cargo run -p chordai-app` compiles but cannot open a window here, so the
-  desktop UI was not manually smoke-tested. UI tests cover `segments_to_rows`.
+  Xvfb). `cargo run -p chordai-app` compiles but cannot open a window here. The
+  screens were checked with the headless rasteriser instead; real GPU rendering,
+  scrolling, touch gestures, and the on-device status/navigation bar insets read
+  by `android::system_insets` were not exercised.
 - **Network resolvers were not exercised.** Tests cover URL classification and
   local/HTTP direct downloads. YouTube and SoundCloud resolution require live
   network access and were not called.

@@ -1,0 +1,461 @@
+//! A small CPU rasteriser for egui, used only by tests.
+//!
+//! It exists so the phone layout can be checked without a GPU or a display:
+//! the test runs the real UI, tessellates it, and writes a PPM screenshot.
+
+use std::collections::HashMap;
+use std::path::Path;
+
+use eframe::egui::epaint::{ClippedPrimitive, ImageData, Primitive, TextureId};
+use eframe::egui::{self, Pos2, Rect, Vec2};
+
+use crate::app::ChordaiApp;
+use crate::ui::theme;
+
+#[derive(Default)]
+struct Texture {
+    size: [usize; 2],
+    pixels: Vec<[u8; 4]>,
+}
+
+pub(crate) struct Preview {
+    ctx: egui::Context,
+    textures: HashMap<TextureId, Texture>,
+    pixels_per_point: f32,
+    downsample: usize,
+}
+
+impl Preview {
+    pub(crate) fn new(pixels_per_point: f32, downsample: usize) -> Self {
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        Self {
+            ctx,
+            textures: HashMap::new(),
+            pixels_per_point,
+            downsample,
+        }
+    }
+
+    /// Run the UI several times so the font atlas and scroll areas settle, then
+    /// write a PPM of the last frame.
+    pub(crate) fn capture(&mut self, app: &mut ChordaiApp, logical: Vec2, path: &Path) {
+        for _ in 0..3 {
+            let _ = self.run(app, logical);
+        }
+        let primitives = self.run(app, logical);
+        let (width, height, rgb) = render(
+            &primitives,
+            &self.textures,
+            logical,
+            self.pixels_per_point,
+            self.downsample,
+        );
+        let mut ppm = Vec::with_capacity(width * height * 3 + 32);
+        ppm.extend_from_slice(format!("P6\n{width} {height}\n255\n").as_bytes());
+        ppm.extend_from_slice(&rgb);
+        std::fs::write(path, ppm).expect("write preview");
+    }
+
+    fn run(&mut self, app: &mut ChordaiApp, logical: Vec2) -> Vec<ClippedPrimitive> {
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, logical)),
+            ..Default::default()
+        };
+        let mut output = self.ctx.run_ui(input, |ui| app.draw(ui));
+        for (id, deltas) in &output.textures_delta.set {
+            for delta in deltas {
+                let ImageData::Color(image) = &delta.image;
+                let pixels: Vec<[u8; 4]> = image
+                    .pixels
+                    .iter()
+                    .map(|pixel| [pixel.r(), pixel.g(), pixel.b(), pixel.a()])
+                    .collect();
+                match delta.pos {
+                    None => {
+                        self.textures.insert(
+                            *id,
+                            Texture {
+                                size: image.size,
+                                pixels,
+                            },
+                        );
+                    }
+                    Some([x, y]) => {
+                        if let Some(target) = self.textures.get_mut(id) {
+                            for row in 0..image.size[1] {
+                                let source = row * image.size[0];
+                                let destination = (y + row) * target.size[0] + x;
+                                let count = image.size[0];
+                                target.pixels[destination..destination + count]
+                                    .copy_from_slice(&pixels[source..source + count]);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        output.textures_delta.clear();
+        self.ctx.tessellate(output.shapes, self.pixels_per_point)
+    }
+}
+
+fn render(
+    primitives: &[ClippedPrimitive],
+    textures: &HashMap<TextureId, Texture>,
+    logical: Vec2,
+    ppp: f32,
+    downsample: usize,
+) -> (usize, usize, Vec<u8>) {
+    let width = (logical.x * ppp) as usize;
+    let height = (logical.y * ppp) as usize;
+    let background = [
+        theme::BG.r() as f32 / 255.0,
+        theme::BG.g() as f32 / 255.0,
+        theme::BG.b() as f32 / 255.0,
+    ];
+    let mut buffer = vec![background; width * height];
+
+    for primitive in primitives {
+        let Primitive::Mesh(mesh) = &primitive.primitive else {
+            continue;
+        };
+        let clip = primitive.clip_rect;
+        let clip_min_x = (clip.min.x * ppp).floor().clamp(0.0, width as f32) as i32;
+        let clip_max_x = (clip.max.x * ppp).ceil().clamp(0.0, width as f32) as i32;
+        let clip_min_y = (clip.min.y * ppp).floor().clamp(0.0, height as f32) as i32;
+        let clip_max_y = (clip.max.y * ppp).ceil().clamp(0.0, height as f32) as i32;
+        let texture = textures.get(&mesh.texture_id);
+
+        for triangle in mesh.indices.as_chunks::<3>().0 {
+            let vertex = [
+                mesh.vertices[triangle[0] as usize],
+                mesh.vertices[triangle[1] as usize],
+                mesh.vertices[triangle[2] as usize],
+            ];
+            let p = [
+                Pos2::new(vertex[0].pos.x * ppp, vertex[0].pos.y * ppp),
+                Pos2::new(vertex[1].pos.x * ppp, vertex[1].pos.y * ppp),
+                Pos2::new(vertex[2].pos.x * ppp, vertex[2].pos.y * ppp),
+            ];
+            let area =
+                (p[1].x - p[0].x) * (p[2].y - p[0].y) - (p[2].x - p[0].x) * (p[1].y - p[0].y);
+            if area.abs() < 1.0e-6 {
+                continue;
+            }
+            let sign = area.signum();
+            let min_x = p
+                .iter()
+                .map(|position| position.x)
+                .fold(f32::INFINITY, f32::min)
+                .floor()
+                .max(clip_min_x as f32) as i32;
+            let max_x = p
+                .iter()
+                .map(|position| position.x)
+                .fold(f32::NEG_INFINITY, f32::max)
+                .ceil()
+                .min(clip_max_x as f32) as i32;
+            let min_y = p
+                .iter()
+                .map(|position| position.y)
+                .fold(f32::INFINITY, f32::min)
+                .floor()
+                .max(clip_min_y as f32) as i32;
+            let max_y = p
+                .iter()
+                .map(|position| position.y)
+                .fold(f32::NEG_INFINITY, f32::max)
+                .ceil()
+                .min(clip_max_y as f32) as i32;
+
+            for y in min_y..max_y {
+                for x in min_x..max_x {
+                    let point = Pos2::new(x as f32 + 0.5, y as f32 + 0.5);
+                    let weights = [
+                        sign * edge(p[1], p[2], point) / area.abs(),
+                        sign * edge(p[2], p[0], point) / area.abs(),
+                        sign * edge(p[0], p[1], point) / area.abs(),
+                    ];
+                    if weights.iter().any(|weight| *weight < -0.0005) {
+                        continue;
+                    }
+                    let sum: f32 = weights.iter().sum();
+                    if sum <= 0.0 {
+                        continue;
+                    }
+                    let weights = weights.map(|weight| weight / sum);
+
+                    let uv = [
+                        vertex[0].uv.x * weights[0]
+                            + vertex[1].uv.x * weights[1]
+                            + vertex[2].uv.x * weights[2],
+                        vertex[0].uv.y * weights[0]
+                            + vertex[1].uv.y * weights[1]
+                            + vertex[2].uv.y * weights[2],
+                    ];
+                    let color = [
+                        vertex[0].color.r() as f32 * weights[0]
+                            + vertex[1].color.r() as f32 * weights[1]
+                            + vertex[2].color.r() as f32 * weights[2],
+                        vertex[0].color.g() as f32 * weights[0]
+                            + vertex[1].color.g() as f32 * weights[1]
+                            + vertex[2].color.g() as f32 * weights[2],
+                        vertex[0].color.b() as f32 * weights[0]
+                            + vertex[1].color.b() as f32 * weights[1]
+                            + vertex[2].color.b() as f32 * weights[2],
+                        vertex[0].color.a() as f32 * weights[0]
+                            + vertex[1].color.a() as f32 * weights[1]
+                            + vertex[2].color.a() as f32 * weights[2],
+                    ];
+
+                    let texel = texture.map_or([255.0, 255.0, 255.0, 255.0], |texture| {
+                        let tx = (uv[0] * texture.size[0] as f32)
+                            .clamp(0.0, texture.size[0] as f32 - 1.0)
+                            as usize;
+                        let ty = (uv[1] * texture.size[1] as f32)
+                            .clamp(0.0, texture.size[1] as f32 - 1.0)
+                            as usize;
+                        let pixel = texture.pixels[ty * texture.size[0] + tx];
+                        [
+                            pixel[0] as f32,
+                            pixel[1] as f32,
+                            pixel[2] as f32,
+                            pixel[3] as f32,
+                        ]
+                    });
+
+                    // egui colours and the font atlas are premultiplied sRGBA.
+                    let source = [
+                        color[0] * texel[0] / (255.0 * 255.0),
+                        color[1] * texel[1] / (255.0 * 255.0),
+                        color[2] * texel[2] / (255.0 * 255.0),
+                        color[3] * texel[3] / (255.0 * 255.0),
+                    ];
+                    let destination = &mut buffer[y as usize * width + x as usize];
+                    for channel in 0..3 {
+                        destination[channel] =
+                            source[channel] + destination[channel] * (1.0 - source[3]);
+                    }
+                }
+            }
+        }
+    }
+
+    let scale = downsample.max(1);
+    let out_width = width / scale;
+    let out_height = height / scale;
+    let mut rgb = Vec::with_capacity(out_width * out_height * 3);
+    for out_y in 0..out_height {
+        for out_x in 0..out_width {
+            let mut sum = [0.0f32; 3];
+            for sample_y in 0..scale {
+                for sample_x in 0..scale {
+                    let pixel =
+                        buffer[(out_y * scale + sample_y) * width + out_x * scale + sample_x];
+                    for channel in 0..3 {
+                        sum[channel] += pixel[channel];
+                    }
+                }
+            }
+            for value in sum {
+                rgb.push(
+                    (value / (scale * scale) as f32 * 255.0)
+                        .clamp(0.0, 255.0)
+                        .round() as u8,
+                );
+            }
+        }
+    }
+    (out_width, out_height, rgb)
+}
+
+fn edge(a: Pos2, b: Pos2, point: Pos2) -> f32 {
+    (b.x - a.x) * (point.y - a.y) - (b.y - a.y) * (point.x - a.x)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use chordai_core::theory::{Analysis, ChordSegment};
+
+    use super::*;
+    use crate::android::Insets;
+    use crate::app::Screen;
+
+    fn analysis() -> Analysis {
+        Analysis {
+            segments: vec![
+                ChordSegment {
+                    start: 0.0,
+                    end: 11.0,
+                    chord: "Bm".into(),
+                    confidence: 0.88,
+                },
+                ChordSegment {
+                    start: 11.0,
+                    end: 23.0,
+                    chord: "G".into(),
+                    confidence: 0.74,
+                },
+                ChordSegment {
+                    start: 23.0,
+                    end: 35.0,
+                    chord: "D".into(),
+                    confidence: 0.81,
+                },
+                ChordSegment {
+                    start: 35.0,
+                    end: 47.0,
+                    chord: "A".into(),
+                    confidence: 0.69,
+                },
+                ChordSegment {
+                    start: 47.0,
+                    end: 62.0,
+                    chord: "Bm".into(),
+                    confidence: 0.9,
+                },
+                ChordSegment {
+                    start: 62.0,
+                    end: 78.0,
+                    chord: "G".into(),
+                    confidence: 0.77,
+                },
+                ChordSegment {
+                    start: 78.0,
+                    end: 94.0,
+                    chord: "D".into(),
+                    confidence: 0.83,
+                },
+                ChordSegment {
+                    start: 94.0,
+                    end: 110.0,
+                    chord: "A".into(),
+                    confidence: 0.71,
+                },
+                ChordSegment {
+                    start: 110.0,
+                    end: 132.0,
+                    chord: "Em".into(),
+                    confidence: 0.6,
+                },
+                ChordSegment {
+                    start: 132.0,
+                    end: 156.0,
+                    chord: "F#m".into(),
+                    confidence: 0.66,
+                },
+                ChordSegment {
+                    start: 156.0,
+                    end: 180.0,
+                    chord: "Bm".into(),
+                    confidence: 0.86,
+                },
+            ],
+            key: Some("D".into()),
+            bpm: Some(104.0),
+            duration: 180.0,
+        }
+    }
+
+    #[test]
+    #[ignore = "writes PPM screenshots when CHORDAI_PREVIEW_DIR is set"]
+    fn render_screens() {
+        let Ok(directory) = std::env::var("CHORDAI_PREVIEW_DIR") else {
+            return;
+        };
+        let directory = PathBuf::from(directory);
+        std::fs::create_dir_all(&directory).expect("preview directory");
+
+        let root = std::env::temp_dir().join(format!("chordai-preview-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("preview library");
+        let seed = root.join("seed.wav");
+        std::fs::write(&seed, b"RIFF").expect("seed");
+
+        let phone = Vec2::new(390.0, 844.0);
+        let mut preview = Preview::new(2.0, 2);
+
+        let mut empty = ChordaiApp::with_root(root.join("empty"), Insets::default());
+        preview.capture(&mut empty, phone, &directory.join("songs-empty.ppm"));
+
+        let mut app = ChordaiApp::with_root(root.join("songs"), Insets::default());
+        let id = app
+            .library
+            .as_mut()
+            .expect("library")
+            .add(
+                "Midnight City Lights (Extended Dance Remix)",
+                &seed,
+                "local",
+            )
+            .expect("entry");
+        app.library
+            .as_mut()
+            .expect("library")
+            .add("Slow Sunday Morning", &seed, "soundcloud")
+            .expect("entry");
+        preview.capture(&mut app, phone, &directory.join("songs.ppm"));
+        preview.capture(
+            &mut app,
+            Vec2::new(390.0, 1700.0),
+            &directory.join("songs-tall.ppm"),
+        );
+        preview.capture(
+            &mut app,
+            Vec2::new(320.0, 640.0),
+            &directory.join("songs-small.ppm"),
+        );
+        preview.capture(
+            &mut app,
+            Vec2::new(820.0, 600.0),
+            &directory.join("songs-wide.ppm"),
+        );
+
+        app.screen = Screen::Dictionary;
+        preview.capture(&mut app, phone, &directory.join("chords.ppm"));
+        preview.capture(
+            &mut app,
+            Vec2::new(320.0, 640.0),
+            &directory.join("chords-small.ppm"),
+        );
+        app.chord_root = Some("B".to_string());
+        app.chord_query = "m7".to_string();
+        preview.capture(&mut app, phone, &directory.join("chords-filtered.ppm"));
+
+        app.screen = Screen::About;
+        preview.capture(&mut app, phone, &directory.join("settings.ppm"));
+
+        app.screen = Screen::Analysis;
+        app.selected_id = Some(id);
+        app.analysis = Some(analysis());
+        app.waveform = (0..600)
+            .map(|index| ((index as f32) * 0.13).sin().abs() * (1.0 - index as f32 / 700.0))
+            .collect();
+        app.cursor_time = Some(42.0);
+        preview.capture(&mut app, phone, &directory.join("song.ppm"));
+        preview.capture(
+            &mut app,
+            Vec2::new(390.0, 1700.0),
+            &directory.join("song-tall.ppm"),
+        );
+        preview.capture(
+            &mut app,
+            Vec2::new(320.0, 640.0),
+            &directory.join("song-small.ppm"),
+        );
+        preview.capture(
+            &mut app,
+            Vec2::new(820.0, 600.0),
+            &directory.join("song-wide.ppm"),
+        );
+
+        app.cursor_time = None;
+        app.analysis = None;
+        preview.capture(&mut app, phone, &directory.join("song-empty.ppm"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

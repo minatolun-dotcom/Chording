@@ -2,6 +2,9 @@ pub mod android;
 pub mod app;
 pub mod ui;
 
+#[cfg(test)]
+mod preview;
+
 pub use app::ChordaiApp;
 
 #[cfg(target_os = "android")]
@@ -20,17 +23,29 @@ fn android_main(app: AndroidApp) {
     eframe::run_native(
         "Chord ai RS",
         options,
-        Box::new(move |_cc| Ok(Box::new(ChordaiApp::new(Some(app.clone()))))),
+        Box::new(move |cc| {
+            ui::theme::install(&cc.egui_ctx);
+            Ok(Box::new(ChordaiApp::new(Some(app.clone()))))
+        }),
     )
     .unwrap();
 }
 
 #[cfg(not(target_os = "android"))]
 pub fn run() {
+    let options = eframe::NativeOptions {
+        viewport: eframe::egui::ViewportBuilder::default()
+            .with_inner_size([420.0, 900.0])
+            .with_min_inner_size([320.0, 560.0]),
+        ..Default::default()
+    };
     eframe::run_native(
         "Chord ai RS",
-        eframe::NativeOptions::default(),
-        Box::new(|_cc| Ok(Box::new(ChordaiApp::new()))),
+        options,
+        Box::new(|cc| {
+            ui::theme::install(&cc.egui_ctx);
+            Ok(Box::new(ChordaiApp::new()))
+        }),
     )
     .unwrap();
 }

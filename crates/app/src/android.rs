@@ -1,8 +1,137 @@
 use std::path::{Path, PathBuf};
 
+/// System-bar insets, already converted to egui points.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Insets {
+    pub top: f32,
+    pub right: f32,
+    pub bottom: f32,
+    pub left: f32,
+}
+
 /// The directory where the Android picker drops imported files.
 pub fn inbox_path(root: &Path) -> PathBuf {
     root.join("inbox")
+}
+
+/// Read the status/navigation bar insets from the Android window.
+///
+/// Android 15 draws every `targetSdk 35` app edge to edge, so the app has to
+/// keep its own content out of the system bars. Older releases inset the
+/// NativeActivity surface themselves, which is why this returns zero there.
+///
+/// Returns `None` when the decor view has not been attached to a window yet —
+/// this happens during `onCreate`, so callers must retry after the first frame
+/// rather than treating the missing insets as zero.
+#[cfg(target_os = "android")]
+pub fn system_insets(app: &winit::platform::android::activity::AndroidApp) -> Option<Insets> {
+    use jni::objects::JObject;
+    use jni::refs::Global;
+    use jni::{jni_sig, jni_str};
+
+    let sdk = app.config().sdk_version();
+    if sdk < 35 {
+        return Some(Insets::default());
+    }
+
+    let density = (app.config().density().unwrap_or(160) as f32 / 160.0).max(1.0);
+    let vm_ptr = app.vm_as_ptr() as usize;
+    let activity_ptr = app.activity_as_ptr() as usize;
+    let fallback = Insets {
+        top: 24.0,
+        bottom: 24.0,
+        ..Insets::default()
+    };
+    if vm_ptr == 0 || activity_ptr == 0 {
+        return Some(fallback);
+    }
+
+    let outcome = std::panic::catch_unwind(
+        || -> Result<Option<(i32, i32, i32, i32)>, jni::errors::Error> {
+            let vm = unsafe { jni::JavaVM::from_raw(vm_ptr as *mut jni::sys::JavaVM) };
+            vm.attach_current_thread(
+                |env| -> Result<Option<(i32, i32, i32, i32)>, jni::errors::Error> {
+                    let raw_activity = activity_ptr as jni::sys::jobject;
+                    // SAFETY: `activity_as_ptr` returns a JNI reference owned by the activity.
+                    let activity = unsafe { env.as_cast_raw::<Global<JObject>>(&raw_activity)? };
+                    let window = env
+                        .call_method(
+                            &*activity,
+                            jni_str!("getWindow"),
+                            jni_sig!("()Landroid/view/Window;"),
+                            &[],
+                        )?
+                        .l()?;
+                    let decor = env
+                        .call_method(
+                            &window,
+                            jni_str!("getDecorView"),
+                            jni_sig!("()Landroid/view/View;"),
+                            &[],
+                        )?
+                        .l()?;
+                    let insets = env
+                        .call_method(
+                            &decor,
+                            jni_str!("getRootWindowInsets"),
+                            jni_sig!("()Landroid/view/WindowInsets;"),
+                            &[],
+                        )?
+                        .l()?;
+                    if insets.as_raw().is_null() {
+                        return Ok(None);
+                    }
+                    let top = env
+                        .call_method(
+                            &insets,
+                            jni_str!("getSystemWindowInsetTop"),
+                            jni_sig!("()I"),
+                            &[],
+                        )?
+                        .i()?;
+                    let right = env
+                        .call_method(
+                            &insets,
+                            jni_str!("getSystemWindowInsetRight"),
+                            jni_sig!("()I"),
+                            &[],
+                        )?
+                        .i()?;
+                    let bottom = env
+                        .call_method(
+                            &insets,
+                            jni_str!("getSystemWindowInsetBottom"),
+                            jni_sig!("()I"),
+                            &[],
+                        )?
+                        .i()?;
+                    let left = env
+                        .call_method(
+                            &insets,
+                            jni_str!("getSystemWindowInsetLeft"),
+                            jni_sig!("()I"),
+                            &[],
+                        )?
+                        .i()?;
+                    Ok(Some((top, right, bottom, left)))
+                },
+            )
+        },
+    );
+
+    match outcome {
+        Ok(Ok(Some((top, right, bottom, left)))) => Some(Insets {
+            top: (top as f32 / density).max(24.0),
+            right: (right as f32 / density).max(0.0),
+            bottom: (bottom as f32 / density).max(0.0),
+            left: (left as f32 / density).max(0.0),
+        }),
+        Ok(Ok(None)) => None,
+        _ => {
+            log::warn!("could not read Android system bar insets; using a safe fallback");
+            Some(fallback)
+        }
+    }
 }
 
 #[cfg(target_os = "android")]

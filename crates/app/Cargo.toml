@@ -1,6 +1,6 @@
 [package]
 name = "chordai-app"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 publish = false
 
@@ -42,6 +42,7 @@ package = "com.chordairust.app"
 apk_name = "chordai-rs"
 build_targets = ["armv7-linux-androideabi", "aarch64-linux-android"]
 java_sources = "java"
+resources = "res"
 use_aapt2 = true
 
 [package.metadata.android.sdk]
@@ -53,6 +54,8 @@ name = "android.permission.INTERNET"
 
 [package.metadata.android.application]
 label = "Chord ai RS"
+theme = "@style/Theme.Chordai"
+icon = "@mipmap/ic_launcher"
 has_code = true
 
 [[package.metadata.android.application.activity]]

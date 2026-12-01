@@ -2,47 +2,15 @@
 use std::path::PathBuf;
 
 use chordai_core::library::LibraryEntry;
-use eframe::egui;
+use eframe::egui::{
+    self, Align2, CornerRadius, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Vec2,
+};
 
 use crate::app::{ChordaiApp, Screen};
+use crate::ui::theme;
 
 pub fn show(app: &mut ChordaiApp, ui: &mut egui::Ui) {
-    ui.heading("Library");
-
-    ui.horizontal(|ui| {
-        if ui.button("Pick file").clicked() {
-            #[cfg(not(target_os = "android"))]
-            pick_file(app);
-            #[cfg(target_os = "android")]
-            pick_file_android(app);
-        }
-        if ui.button("Refresh inbox").clicked() {
-            scan_inbox(app);
-        }
-        if app.is_busy() {
-            ui.spinner();
-            ui.weak("working…");
-        }
-    });
-
-    ui.horizontal_wrapped(|ui| {
-        ui.label("Audio URL:");
-        let width = ui.available_width().min(360.0);
-        ui.add(
-            egui::TextEdit::singleline(&mut app.url_input)
-                .hint_text("https://… or a YouTube / SoundCloud link")
-                .desired_width(width),
-        );
-        if ui
-            .add_enabled(!app.is_busy(), egui::Button::new("Add URL"))
-            .clicked()
-        {
-            add_url(app);
-        }
-    });
-
-    // Android's picker drops files here; scanning is cheap when the inbox is empty.
-    scan_inbox(app);
+    app.scan_inbox_if_due();
 
     let entries: Vec<LibraryEntry> = app
         .library
@@ -50,68 +18,303 @@ pub fn show(app: &mut ChordaiApp, ui: &mut egui::Ui) {
         .map(|library| library.entries().to_vec())
         .unwrap_or_default();
 
-    ui.separator();
+    ui.add_space(8.0);
+    theme::title(ui, "Your songs");
+    ui.add_space(2.0);
+    theme::caption(
+        ui,
+        match entries.len() {
+            0 => "No songs yet".to_string(),
+            1 => "1 song on this device".to_string(),
+            count => format!("{count} songs on this device"),
+        },
+    );
+    ui.add_space(18.0);
+
+    import_card(app, ui);
+
+    ui.add_space(22.0);
     if entries.is_empty() {
-        ui.label("Nothing imported yet. Pick a file or paste an audio URL.");
+        empty_state(ui);
         return;
     }
 
-    let mut delete: Option<String> = None;
-    egui::ScrollArea::vertical().show(ui, |ui| {
-        for entry in &entries {
-            ui.horizontal(|ui| {
-                let selected = app.selected_id.as_deref() == Some(entry.id.as_str());
-                if ui.selectable_label(selected, &entry.title).clicked() {
-                    app.select_entry(&entry.id);
-                    app.screen = Screen::Analysis;
-                }
-                ui.weak(&entry.origin);
-                if entry.analysis_file.is_some() {
-                    ui.weak("analysed");
-                }
-                if ui.button("Delete").clicked() {
-                    delete = Some(entry.id.clone());
-                }
-            });
-        }
+    ui.horizontal(|ui| {
+        theme::section(ui, "Recent");
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            theme::caption(ui, "Newest first");
+        });
     });
+    ui.add_space(6.0);
 
-    if let Some(id) = delete {
-        let result = app.library.as_mut().map(|library| library.remove(&id));
-        match result {
-            Some(Ok(())) => {
-                if app.selected_id.as_deref() == Some(id.as_str()) {
-                    app.selected_id = None;
-                    app.analysis = None;
-                    app.waveform.clear();
-                }
-                app.set_status("Entry deleted.");
-            }
-            Some(Err(err)) => app.set_status(format!("Delete failed: {err}")),
-            None => app.set_status("Library is not available."),
-        }
+    for entry in entries.iter().rev() {
+        song_row(app, ui, entry);
+        ui.add_space(8.0);
     }
 }
 
-fn scan_inbox(app: &mut ChordaiApp) {
-    let inbox = app.inbox();
-    let result = app
-        .library
-        .as_mut()
-        .map(|library| library.scan_inbox(&inbox));
-    match result {
-        Some(Ok(imported)) if imported > 0 => {
-            app.set_status(format!("Imported {imported} file(s)."));
+fn import_card(app: &mut ChordaiApp, ui: &mut egui::Ui) {
+    let busy = app.is_busy();
+    theme::card(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("Add a song")
+                    .font(theme::semibold(17.0))
+                    .color(theme::CREAM),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if busy {
+                    ui.spinner();
+                    theme::caption(ui, "working…");
+                }
+            });
+        });
+        ui.add_space(2.0);
+        theme::caption(
+            ui,
+            "Choose an audio file, or paste a direct, YouTube or SoundCloud link.",
+        );
+        ui.add_space(12.0);
+
+        if theme::primary_button(ui, "Choose audio file", ui.available_width()).clicked() {
+            pick_file(app);
         }
-        Some(Err(err)) => app.set_status(format!("Inbox import failed: {err}")),
-        _ => {}
+
+        ui.add_space(10.0);
+        let gap = 10.0;
+        let input_width = (ui.available_width() - 64.0 - gap).max(120.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            theme::text_field(ui, &mut app.url_input, "Paste a link", input_width);
+            let fill = if busy { theme::SURFACE_2 } else { theme::CREAM };
+            let color = if busy { theme::MUTED } else { theme::NAVY };
+            let response = ui.add_sized(
+                Vec2::new(64.0, 48.0),
+                egui::Button::new(
+                    RichText::new("Add")
+                        .font(theme::semibold(14.0))
+                        .color(color),
+                )
+                .fill(fill)
+                .stroke(Stroke::NONE)
+                .corner_radius(CornerRadius::same(12)),
+            );
+            if response.clicked() && !busy {
+                add_url(app);
+            }
+        });
+        ui.add_space(8.0);
+        theme::caption(
+            ui,
+            "Audio is copied into this app's private storage. Links are downloaded first.",
+        );
+    });
+}
+
+fn empty_state(ui: &mut egui::Ui) {
+    theme::card(ui, |ui| {
+        crate::ui::chord_sketch(ui, 170.0);
+        ui.add_space(6.0);
+        ui.vertical_centered(|ui| {
+            ui.label(
+                RichText::new("Your first song goes here")
+                    .font(theme::semibold(17.0))
+                    .color(theme::INK),
+            );
+            ui.add_space(2.0);
+            ui.label(
+                RichText::new(
+                    "Import a track and this screen will show its chords, key and tempo.",
+                )
+                .font(theme::regular(13.5))
+                .color(theme::MUTED),
+            );
+        });
+    });
+}
+
+fn song_row(app: &mut ChordaiApp, ui: &mut egui::Ui, entry: &LibraryEntry) {
+    let width = ui.available_width();
+    let height = 76.0;
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
+    let trash_rect = Rect::from_center_size(
+        Pos2::new(rect.right() - 24.0, rect.center().y),
+        Vec2::splat(40.0),
+    );
+    let open_rect = Rect::from_min_max(rect.min, Pos2::new(trash_rect.left() - 4.0, rect.max.y));
+    let id = ui.scope_id().with(("song", &entry.id));
+    let open = ui.interact(open_rect, id.with("open"), Sense::click());
+    let trash = ui.interact(trash_rect, id.with("trash"), Sense::click());
+
+    let selected = app.selected_id.as_deref() == Some(entry.id.as_str());
+    let painter = ui.painter();
+    let fill = if selected || open.hovered() {
+        theme::SURFACE_2
+    } else {
+        theme::SURFACE
+    };
+    painter.rect_filled(rect, CornerRadius::same(16), fill);
+    if selected {
+        painter.rect_stroke(
+            rect,
+            CornerRadius::same(16),
+            Stroke::new(1.0, theme::CREAM.gamma_multiply(0.45)),
+            StrokeKind::Inside,
+        );
+    }
+
+    let cover_rect = Rect::from_min_size(
+        Pos2::new(rect.left() + 10.0, rect.center().y - 24.0),
+        Vec2::splat(48.0),
+    );
+    theme::paint_cover(painter, cover_rect, &entry.title);
+
+    let text_left = cover_rect.right() + 12.0;
+    let text_right = trash_rect.left() - 6.0;
+    let title = elide(
+        ui,
+        &entry.title,
+        theme::medium(15.0),
+        (text_right - text_left).max(40.0),
+    );
+    painter.text(
+        Pos2::new(text_left, rect.top() + 23.0),
+        Align2::LEFT_CENTER,
+        title,
+        theme::medium(15.0),
+        theme::INK,
+    );
+    let state = if entry.analysis_file.is_some() {
+        "Analysed"
+    } else {
+        "Not analysed"
+    };
+    painter.text(
+        Pos2::new(text_left, rect.top() + 45.0),
+        Align2::LEFT_CENTER,
+        format!("{} · {state}", source_label(&entry.origin)),
+        theme::regular(11.5),
+        theme::MUTED,
+    );
+
+    let chevron = Rect::from_center_size(
+        Pos2::new(trash_rect.left() - 12.0, rect.center().y),
+        Vec2::splat(18.0),
+    );
+    theme::draw_icon(
+        painter,
+        theme::Icon::ChevronRight,
+        chevron,
+        theme::MUTED.gamma_multiply(0.8),
+    );
+    if trash.hovered() {
+        painter.rect_filled(trash_rect, CornerRadius::same(12), theme::SURFACE_3);
+    }
+    theme::draw_icon(
+        ui.painter(),
+        theme::Icon::Trash,
+        Rect::from_center_size(trash_rect.center(), Vec2::splat(21.0)),
+        if trash.hovered() {
+            theme::DANGER
+        } else {
+            theme::MUTED
+        },
+    );
+
+    if open.clicked() {
+        app.select_entry(&entry.id);
+        app.screen = Screen::Analysis;
+    }
+    if trash.clicked() {
+        app.confirm_delete = if app.confirm_delete.as_deref() == Some(entry.id.as_str()) {
+            None
+        } else {
+            Some(entry.id.clone())
+        };
+    }
+
+    if app.confirm_delete.as_deref() == Some(entry.id.as_str()) {
+        ui.add_space(4.0);
+        delete_confirm(app, ui, entry);
+        ui.add_space(4.0);
+    }
+}
+
+fn delete_confirm(app: &mut ChordaiApp, ui: &mut egui::Ui, entry: &LibraryEntry) {
+    theme::inset(ui, |ui| {
+        ui.label(
+            RichText::new(format!("Delete “{}”?", entry.title))
+                .font(theme::medium(14.0))
+                .color(theme::INK),
+        );
+        ui.add_space(2.0);
+        theme::caption(ui, "The audio and its analysis will be removed.");
+        ui.add_space(10.0);
+        let width = (ui.available_width() - 10.0) / 2.0;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 10.0;
+            if theme::secondary_button(ui, "Keep", width).clicked() {
+                app.confirm_delete = None;
+            }
+            let delete = ui.add_sized(
+                Vec2::new(width, 46.0),
+                egui::Button::new(
+                    RichText::new("Delete")
+                        .font(theme::semibold(14.5))
+                        .color(theme::INK),
+                )
+                .fill(theme::DANGER)
+                .stroke(Stroke::NONE)
+                .corner_radius(CornerRadius::same(14)),
+            );
+            if delete.clicked() {
+                app.delete_entry(&entry.id);
+            }
+        });
+    });
+}
+
+fn elide(ui: &egui::Ui, text: &str, font: egui::FontId, width: f32) -> String {
+    if ui
+        .painter()
+        .layout_no_wrap(text.to_string(), font.clone(), theme::INK)
+        .size()
+        .x
+        <= width
+    {
+        return text.to_string();
+    }
+    let mut result = String::new();
+    for character in text.chars() {
+        let mut candidate = result.clone();
+        candidate.push(character);
+        candidate.push('…');
+        if ui
+            .painter()
+            .layout_no_wrap(candidate, font.clone(), theme::INK)
+            .size()
+            .x
+            > width
+        {
+            break;
+        }
+        result.push(character);
+    }
+    format!("{}…", result.trim_end())
+}
+
+fn source_label(origin: &str) -> String {
+    match origin {
+        "local" => "From this device".to_string(),
+        "inbox" => "Imported".to_string(),
+        other => other.to_string(),
     }
 }
 
 fn add_url(app: &mut ChordaiApp) {
     let url = app.url_input.trim().to_string();
     if url.is_empty() {
-        app.set_status("Enter an audio URL first.");
+        app.set_status("Paste a link first.");
         return;
     }
     if app.library.is_none() {
@@ -156,7 +359,7 @@ fn file_name_for_url(url: &str) -> String {
 }
 
 #[cfg(target_os = "android")]
-fn pick_file_android(app: &mut ChordaiApp) {
+fn pick_file(app: &mut ChordaiApp) {
     let Some(android_app) = app.android_app.clone() else {
         app.set_status("Android app handle is unavailable.");
         return;
@@ -190,6 +393,7 @@ fn pick_file(app: &mut ChordaiApp) {
         Some(Ok(id)) => {
             app.set_status(format!("Imported {title}."));
             app.select_entry(&id);
+            app.screen = Screen::Analysis;
         }
         Some(Err(err)) => app.set_status(format!("Import failed: {err}")),
         None => app.set_status("Library is not available."),

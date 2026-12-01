@@ -1,0 +1,852 @@
+//! Visual system for the Chord ai RS app.
+//!
+//! One palette, one type scale, one radius family, one button pair. The colours
+//! and shapes follow the original Chord ai: deep navy ground, cream chord names,
+//! slate panels and cream-filled chord pills.
+
+use std::sync::Arc;
+
+use chordai_core::dictionary::{self, Fingering};
+use eframe::egui::{
+    self, Align2, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Margin,
+    Painter, Pos2, Rect, Response, RichText, Sense, Stroke, StrokeKind, TextEdit, TextStyle, Ui,
+    Vec2,
+};
+
+// ---------------------------------------------------------------------------
+// Palette
+// ---------------------------------------------------------------------------
+
+pub const BG: Color32 = Color32::from_rgb(0x0F, 0x1D, 0x2B);
+pub const BG_DEEP: Color32 = Color32::from_rgb(0x09, 0x14, 0x1F);
+pub const SURFACE: Color32 = Color32::from_rgb(0x16, 0x2A, 0x3E);
+pub const SURFACE_2: Color32 = Color32::from_rgb(0x1E, 0x36, 0x4D);
+pub const SURFACE_3: Color32 = Color32::from_rgb(0x27, 0x42, 0x5B);
+pub const LINE: Color32 = Color32::from_rgb(0x2B, 0x45, 0x5D);
+pub const CREAM: Color32 = Color32::from_rgb(0xF5, 0xEC, 0xCB);
+pub const CREAM_DIM: Color32 = Color32::from_rgb(0xC9, 0xBF, 0x9F);
+pub const INK: Color32 = Color32::from_rgb(0xF1, 0xF6, 0xFA);
+pub const MUTED: Color32 = Color32::from_rgb(0x93, 0xA8, 0xBB);
+pub const NAVY: Color32 = Color32::from_rgb(0x10, 0x21, 0x30);
+pub const DANGER: Color32 = Color32::from_rgb(0xE2, 0x72, 0x5B);
+pub const CYAN: Color32 = Color32::from_rgb(0x99, 0xFF, 0xFF);
+
+/// Horizontal page gutter, in points.
+pub const GUTTER: f32 = 20.0;
+/// Widest reading column on tablets and in landscape.
+pub const MAX_COLUMN: f32 = 560.0;
+/// Fixed application bar height, above the system status bar.
+pub const APP_BAR: f32 = 52.0;
+/// Bottom navigation height, above the system navigation bar.
+pub const NAV_HEIGHT: f32 = 62.0;
+
+/// Panel side margin, clamped to what egui's `Margin` (i8) can hold.
+pub fn edge_margin(inset: f32) -> i8 {
+    (GUTTER + inset).round().clamp(0.0, 120.0) as i8
+}
+
+/// Centre a column of content at `MAX_COLUMN`; used inside scroll areas.
+pub fn centered(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
+    let available = ui.available_width();
+    let width = available.min(MAX_COLUMN);
+    let pad = ((available - width) * 0.5).max(0.0);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        ui.add_space(pad);
+        ui.vertical(|ui| {
+            ui.set_width(width);
+            add(ui);
+        });
+    });
+}
+
+/// Centre one row at `MAX_COLUMN`; used by the app bar and bottom navigation.
+pub fn centered_row(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
+    let available = ui.available_width();
+    let width = available.min(MAX_COLUMN);
+    let pad = ((available - width) * 0.5).max(0.0);
+    let height = ui.available_height();
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        ui.add_space(pad);
+        ui.allocate_ui_with_layout(
+            Vec2::new(width, height),
+            egui::Layout::left_to_right(egui::Align::Center),
+            add,
+        );
+    });
+}
+
+/// The app mark: three strings and a fret with two cream dots.
+pub fn mark(ui: &mut Ui, size: f32) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
+    let painter = ui.painter();
+    let inset = rect.shrink(size * 0.16);
+    for index in 0..3 {
+        let x = inset.left() + inset.width() * index as f32 / 2.0;
+        painter.line_segment(
+            [Pos2::new(x, inset.top()), Pos2::new(x, inset.bottom())],
+            Stroke::new(1.2, CREAM),
+        );
+    }
+    for index in 0..2 {
+        let y = inset.top() + inset.height() * (index as f32 + 0.5) / 2.0;
+        painter.line_segment(
+            [Pos2::new(inset.left(), y), Pos2::new(inset.right(), y)],
+            Stroke::new(1.0, CREAM.gamma_multiply(0.55)),
+        );
+    }
+    painter.circle_filled(
+        Pos2::new(
+            inset.left() + inset.width() * 0.5,
+            inset.top() + inset.height() * 0.25,
+        ),
+        size * 0.11,
+        CREAM,
+    );
+    painter.circle_filled(
+        Pos2::new(inset.right(), inset.top() + inset.height() * 0.75),
+        size * 0.09,
+        CREAM,
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Type
+// ---------------------------------------------------------------------------
+
+const FAMILY_LIGHT: &str = "figtree-light";
+const FAMILY_REGULAR: &str = "figtree-regular";
+const FAMILY_MEDIUM: &str = "figtree-medium";
+const FAMILY_SEMIBOLD: &str = "figtree-semibold";
+const FAMILY_BOLD: &str = "figtree-bold";
+
+fn family(name: &str) -> FontFamily {
+    FontFamily::Name(Arc::<str>::from(name))
+}
+
+pub fn light(size: f32) -> FontId {
+    FontId::new(size, family(FAMILY_LIGHT))
+}
+
+pub fn regular(size: f32) -> FontId {
+    FontId::new(size, family(FAMILY_REGULAR))
+}
+
+pub fn medium(size: f32) -> FontId {
+    FontId::new(size, family(FAMILY_MEDIUM))
+}
+
+pub fn semibold(size: f32) -> FontId {
+    FontId::new(size, family(FAMILY_SEMIBOLD))
+}
+
+pub fn bold(size: f32) -> FontId {
+    FontId::new(size, family(FAMILY_BOLD))
+}
+
+/// Install Figtree and the dark navy widget style. Safe to call once per context.
+pub fn install(ctx: &egui::Context) {
+    let mut fonts = FontDefinitions::default();
+    let faces = [
+        (
+            FAMILY_LIGHT,
+            &include_bytes!("../../assets/Figtree-300.ttf")[..],
+        ),
+        (
+            FAMILY_REGULAR,
+            &include_bytes!("../../assets/Figtree-400.ttf")[..],
+        ),
+        (
+            FAMILY_MEDIUM,
+            &include_bytes!("../../assets/Figtree-500.ttf")[..],
+        ),
+        (
+            FAMILY_SEMIBOLD,
+            &include_bytes!("../../assets/Figtree-600.ttf")[..],
+        ),
+        (
+            FAMILY_BOLD,
+            &include_bytes!("../../assets/Figtree-700.ttf")[..],
+        ),
+    ];
+    for (name, bytes) in faces {
+        fonts
+            .font_data
+            .insert(name.to_owned(), Arc::new(FontData::from_static(bytes)));
+    }
+
+    let fallback = fonts
+        .families
+        .get(&FontFamily::Proportional)
+        .cloned()
+        .unwrap_or_default();
+    for name in [
+        FAMILY_LIGHT,
+        FAMILY_REGULAR,
+        FAMILY_MEDIUM,
+        FAMILY_SEMIBOLD,
+        FAMILY_BOLD,
+    ] {
+        let mut chain = vec![name.to_owned()];
+        chain.extend(fallback.iter().cloned());
+        fonts.families.insert(family(name), chain);
+    }
+    let mut proportional = vec![FAMILY_REGULAR.to_owned()];
+    proportional.extend(fallback);
+    fonts
+        .families
+        .insert(FontFamily::Proportional, proportional);
+    ctx.set_fonts(fonts);
+    ctx.set_theme(egui::ThemePreference::Dark);
+
+    let mut visuals = egui::Visuals::dark();
+    visuals.dark_mode = true;
+    visuals.panel_fill = BG;
+    visuals.window_fill = SURFACE;
+    visuals.extreme_bg_color = SURFACE_2;
+    visuals.text_edit_bg_color = Some(SURFACE);
+    visuals.faint_bg_color = SURFACE;
+    visuals.override_text_color = Some(INK);
+    visuals.weak_text_color = Some(MUTED);
+    visuals.hyperlink_color = CREAM;
+    visuals.selection.bg_fill = CREAM;
+    visuals.selection.stroke = Stroke::new(1.0, NAVY);
+    visuals.window_corner_radius = CornerRadius::same(18);
+    visuals.window_stroke = Stroke::new(1.0, LINE);
+    visuals.menu_corner_radius = CornerRadius::same(14);
+    visuals.widgets.noninteractive.bg_fill = SURFACE;
+    visuals.widgets.noninteractive.weak_bg_fill = SURFACE;
+    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, LINE);
+    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, INK);
+    visuals.widgets.noninteractive.corner_radius = CornerRadius::same(12);
+    visuals.widgets.inactive.bg_fill = SURFACE_2;
+    visuals.widgets.inactive.weak_bg_fill = SURFACE_2;
+    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, LINE);
+    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, INK);
+    visuals.widgets.inactive.corner_radius = CornerRadius::same(12);
+    visuals.widgets.hovered.bg_fill = SURFACE_3;
+    visuals.widgets.hovered.weak_bg_fill = SURFACE_3;
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, CREAM_DIM);
+    visuals.widgets.hovered.fg_stroke = Stroke::new(1.0, INK);
+    visuals.widgets.hovered.corner_radius = CornerRadius::same(12);
+    visuals.widgets.active.bg_fill = CREAM;
+    visuals.widgets.active.weak_bg_fill = CREAM;
+    visuals.widgets.active.bg_stroke = Stroke::new(1.0, CREAM);
+    visuals.widgets.active.fg_stroke = Stroke::new(1.0, NAVY);
+    visuals.widgets.active.corner_radius = CornerRadius::same(12);
+    visuals.widgets.open = visuals.widgets.hovered;
+    ctx.all_styles_mut(|style| {
+        style.text_styles.insert(TextStyle::Small, regular(12.0));
+        style.text_styles.insert(TextStyle::Body, regular(15.0));
+        style.text_styles.insert(TextStyle::Button, medium(15.0));
+        style.text_styles.insert(TextStyle::Heading, light(28.0));
+        style
+            .text_styles
+            .insert(TextStyle::Monospace, regular(13.0));
+        style.spacing.item_spacing = Vec2::new(10.0, 10.0);
+        style.spacing.button_padding = Vec2::new(16.0, 12.0);
+        style.spacing.interact_size = Vec2::new(44.0, 44.0);
+        style.spacing.window_margin = Margin::same(0);
+        style.spacing.menu_margin = Margin::same(8);
+        style.visuals = visuals.clone();
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Text
+// ---------------------------------------------------------------------------
+
+pub fn title(ui: &mut Ui, text: impl Into<String>) {
+    ui.label(RichText::new(text.into()).font(light(32.0)).color(CREAM));
+}
+
+pub fn section(ui: &mut Ui, text: impl Into<String>) {
+    ui.add_space(4.0);
+    ui.label(RichText::new(text.into()).font(semibold(15.0)).color(INK));
+}
+
+pub fn caption(ui: &mut Ui, text: impl Into<String>) {
+    ui.label(RichText::new(text.into()).font(regular(12.5)).color(MUTED));
+}
+
+pub fn body(ui: &mut Ui, text: impl Into<String>) {
+    ui.label(
+        RichText::new(text.into())
+            .font(regular(14.5))
+            .color(INK)
+            .line_height(Some(21.0)),
+    );
+}
+
+pub fn label_value(ui: &mut Ui, label: &str, value: impl Into<String>) {
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = 2.0;
+        ui.label(RichText::new(label).font(medium(11.5)).color(MUTED));
+        ui.label(RichText::new(value.into()).font(medium(15.0)).color(INK));
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Surfaces and controls
+// ---------------------------------------------------------------------------
+
+pub fn card_frame() -> egui::Frame {
+    egui::Frame::default()
+        .fill(SURFACE)
+        .corner_radius(CornerRadius::same(18))
+        .inner_margin(Margin::same(16))
+}
+
+pub fn card<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> egui::InnerResponse<R> {
+    card_frame().show(ui, add)
+}
+
+pub fn inset<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> egui::InnerResponse<R> {
+    egui::Frame::default()
+        .fill(SURFACE_2)
+        .corner_radius(CornerRadius::same(14))
+        .inner_margin(Margin::same(12))
+        .show(ui, add)
+}
+
+pub fn primary_button(ui: &mut Ui, text: &str, width: f32) -> Response {
+    ui.add_sized(
+        Vec2::new(width, 48.0),
+        egui::Button::new(RichText::new(text).font(semibold(15.0)).color(NAVY))
+            .fill(CREAM)
+            .stroke(Stroke::NONE)
+            .corner_radius(CornerRadius::same(14)),
+    )
+}
+
+pub fn secondary_button(ui: &mut Ui, text: &str, width: f32) -> Response {
+    ui.add_sized(
+        Vec2::new(width, 46.0),
+        egui::Button::new(RichText::new(text).font(medium(14.5)).color(INK))
+            .fill(SURFACE_2)
+            .stroke(Stroke::new(1.0, LINE))
+            .corner_radius(CornerRadius::same(14)),
+    )
+}
+
+pub fn quiet_button(ui: &mut Ui, text: &str, color: Color32) -> Response {
+    ui.add(
+        egui::Button::new(RichText::new(text).font(medium(13.5)).color(color))
+            .fill(Color32::TRANSPARENT)
+            .stroke(Stroke::NONE)
+            .corner_radius(CornerRadius::same(10)),
+    )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Icon {
+    Back,
+    Plus,
+    Trash,
+    Refresh,
+    ChevronRight,
+    Search,
+    Gear,
+    Waveform,
+    Grid,
+    Sliders,
+    Folder,
+    Note,
+    Check,
+    Minus,
+    Close,
+    More,
+}
+
+pub fn icon_button(ui: &mut Ui, icon: Icon, tint: Color32) -> Response {
+    icon_button_sized(ui, icon, tint, 44.0)
+}
+
+pub fn icon_button_sized(ui: &mut Ui, icon: Icon, tint: Color32, size: f32) -> Response {
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
+    if response.is_pointer_button_down_on() {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(12), SURFACE_3);
+    } else if response.hovered() {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(12), SURFACE_2);
+    }
+    let glyph = Rect::from_center_size(rect.center(), Vec2::splat(24.0));
+    draw_icon(ui.painter(), icon, glyph, tint);
+    response
+}
+
+pub fn draw_icon(painter: &Painter, icon: Icon, rect: Rect, color: Color32) {
+    let stroke = Stroke::new(1.8, color);
+    let p = |x: f32, y: f32| {
+        Pos2::new(
+            rect.left() + rect.width() * x / 24.0,
+            rect.top() + rect.height() * y / 24.0,
+        )
+    };
+    match icon {
+        Icon::Back => {
+            painter.line_segment([p(15.0, 5.0), p(8.0, 12.0)], stroke);
+            painter.line_segment([p(8.0, 12.0), p(15.0, 19.0)], stroke);
+        }
+        Icon::ChevronRight => {
+            painter.line_segment([p(9.0, 5.0), p(16.0, 12.0)], stroke);
+            painter.line_segment([p(16.0, 12.0), p(9.0, 19.0)], stroke);
+        }
+        Icon::Plus => {
+            painter.line_segment([p(12.0, 5.0), p(12.0, 19.0)], stroke);
+            painter.line_segment([p(5.0, 12.0), p(19.0, 12.0)], stroke);
+        }
+        Icon::Close => {
+            painter.line_segment([p(6.0, 6.0), p(18.0, 18.0)], stroke);
+            painter.line_segment([p(18.0, 6.0), p(6.0, 18.0)], stroke);
+        }
+        Icon::Trash => {
+            painter.line_segment([p(4.5, 7.0), p(19.5, 7.0)], stroke);
+            painter.line_segment([p(9.5, 7.0), p(9.5, 4.5)], stroke);
+            painter.line_segment([p(14.5, 7.0), p(14.5, 4.5)], stroke);
+            painter.line_segment([p(9.5, 4.5), p(14.5, 4.5)], stroke);
+            painter.line_segment([p(6.5, 7.0), p(7.5, 20.0)], stroke);
+            painter.line_segment([p(17.5, 7.0), p(16.5, 20.0)], stroke);
+            painter.line_segment([p(7.5, 20.0), p(16.5, 20.0)], stroke);
+            painter.line_segment([p(10.5, 10.5), p(10.5, 17.0)], stroke);
+            painter.line_segment([p(13.5, 10.5), p(13.5, 17.0)], stroke);
+        }
+        Icon::Refresh => {
+            let mut points = Vec::new();
+            for step in 0..=12 {
+                let angle = -1.1 + step as f32 * (4.6 / 12.0);
+                points.push(Pos2::new(
+                    rect.center().x + angle.cos() * rect.width() * 0.30,
+                    rect.center().y + angle.sin() * rect.height() * 0.30,
+                ));
+            }
+            painter.add(egui::Shape::line(points, stroke));
+            let tip = Pos2::new(
+                rect.center().x + (-1.1_f32).cos() * rect.width() * 0.30,
+                rect.center().y + (-1.1_f32).sin() * rect.height() * 0.30,
+            );
+            painter.line_segment([tip, tip + Vec2::new(-5.0, -1.0)], stroke);
+            painter.line_segment([tip, tip + Vec2::new(1.5, -5.0)], stroke);
+        }
+        Icon::Search => {
+            painter.circle_stroke(p(10.5, 10.5), rect.width() * 0.22, Stroke::new(1.7, color));
+            painter.line_segment([p(15.5, 15.5), p(20.0, 20.0)], stroke);
+        }
+        Icon::Gear => {
+            painter.circle_stroke(rect.center(), rect.width() * 0.12, Stroke::new(1.7, color));
+            for step in 0..8 {
+                let angle = step as f32 * std::f32::consts::TAU / 8.0;
+                let inner = Vec2::new(angle.cos(), angle.sin()) * rect.width() * 0.24;
+                let outer = Vec2::new(angle.cos(), angle.sin()) * rect.width() * 0.36;
+                painter.line_segment(
+                    [rect.center() + inner, rect.center() + outer],
+                    Stroke::new(1.6, color),
+                );
+            }
+        }
+        Icon::Waveform => {
+            for (x, half) in [
+                (4.0, 3.0),
+                (8.0, 6.0),
+                (12.0, 9.0),
+                (16.0, 5.0),
+                (20.0, 2.5),
+            ] {
+                painter.line_segment(
+                    [p(x, 12.0 - half), p(x, 12.0 + half)],
+                    Stroke::new(2.0, color),
+                );
+            }
+        }
+        Icon::Grid => {
+            for y in [6.0, 12.0, 18.0] {
+                for x in [6.0, 12.0, 18.0] {
+                    painter.circle_filled(p(x, y), 1.7, color);
+                }
+            }
+        }
+        Icon::Sliders => {
+            for (y, knob) in [(7.0, 15.0), (12.0, 9.0), (17.0, 16.0)] {
+                painter.line_segment([p(4.0, y), p(20.0, y)], Stroke::new(1.6, color));
+                painter.circle_filled(p(knob, y), 2.4, color);
+            }
+        }
+        Icon::Folder => {
+            painter.add(egui::Shape::line(
+                vec![
+                    p(3.5, 19.0),
+                    p(3.5, 7.0),
+                    p(9.0, 7.0),
+                    p(11.0, 9.5),
+                    p(20.5, 9.5),
+                    p(20.5, 19.0),
+                    p(3.5, 19.0),
+                ],
+                stroke,
+            ));
+            painter.line_segment([p(3.5, 12.0), p(20.5, 12.0)], stroke);
+        }
+        Icon::Note => {
+            painter.circle_filled(p(9.0, 17.0), rect.width() * 0.11, color);
+            painter.line_segment([p(11.5, 16.5), p(11.5, 6.0)], stroke);
+            painter.line_segment([p(11.5, 6.0), p(17.0, 8.5)], stroke);
+        }
+        Icon::Check => {
+            painter.line_segment([p(5.0, 12.5), p(10.0, 17.5)], stroke);
+            painter.line_segment([p(10.0, 17.5), p(19.0, 6.5)], stroke);
+        }
+        Icon::Minus => {
+            painter.line_segment([p(5.0, 12.0), p(19.0, 12.0)], stroke);
+        }
+        Icon::More => {
+            for x in [7.0, 12.0, 17.0] {
+                painter.circle_filled(p(x, 12.0), 1.8, color);
+            }
+        }
+    }
+}
+
+/// A root / chord name chip. Returns the click response.
+pub fn chip(ui: &mut Ui, text: &str, selected: bool) -> Response {
+    let font = medium(13.0);
+    let color = if selected { NAVY } else { INK };
+    let galley = ui.painter().layout_no_wrap(text.to_owned(), font, color);
+    let width = (galley.size().x + 26.0).max(44.0);
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 38.0), Sense::click());
+    let painter = ui.painter();
+    if selected {
+        painter.rect_filled(rect, CornerRadius::same(19), CREAM);
+    } else {
+        painter.rect_filled(rect, CornerRadius::same(19), SURFACE_2);
+        painter.rect_stroke(
+            rect,
+            CornerRadius::same(19),
+            Stroke::new(1.0, LINE),
+            StrokeKind::Inside,
+        );
+    }
+    let pos = rect.center() - galley.size() * 0.5;
+    painter.galley(pos, galley, color);
+    response
+}
+
+/// A segmented control. Returns the newly selected index, if any.
+pub fn segmented(ui: &mut Ui, id_salt: &str, labels: &[&str], selected: usize) -> Option<usize> {
+    let width = ui.available_width();
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 44.0), Sense::hover());
+    ui.painter()
+        .rect_filled(rect, CornerRadius::same(14), SURFACE_2);
+    let count = labels.len().max(1) as f32;
+    let segment_width = (rect.width() - 8.0) / count;
+    let mut changed = None;
+    for (index, text) in labels.iter().enumerate() {
+        let segment = Rect::from_min_size(
+            Pos2::new(
+                rect.left() + 4.0 + index as f32 * segment_width,
+                rect.top() + 4.0,
+            ),
+            Vec2::new(segment_width, rect.height() - 8.0),
+        );
+        let response = ui.interact(
+            segment,
+            ui.scope_id().with((id_salt, index)),
+            Sense::click(),
+        );
+        if response.clicked() && index != selected {
+            changed = Some(index);
+        }
+        if index == selected {
+            ui.painter()
+                .rect_filled(segment, CornerRadius::same(11), CREAM);
+        }
+        ui.painter().text(
+            segment.center(),
+            Align2::CENTER_CENTER,
+            *text,
+            medium(13.5),
+            if index == selected { NAVY } else { MUTED },
+        );
+    }
+    changed
+}
+
+pub fn divider(ui: &mut Ui) {
+    let width = ui.available_width();
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 1.0), Sense::hover());
+    ui.painter().rect_filled(rect, 0, LINE);
+}
+
+pub fn key_badge(ui: &mut Ui, key: &str) {
+    let font = medium(12.5);
+    let galley = ui.painter().layout_no_wrap(key.to_owned(), font, NAVY);
+    let width = galley.size().x + 44.0;
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 34.0), Sense::hover());
+    let painter = ui.painter();
+    painter.rect_filled(rect, CornerRadius::same(17), CREAM);
+    let note_rect = Rect::from_center_size(
+        Pos2::new(rect.left() + 17.0, rect.center().y),
+        Vec2::splat(17.0),
+    );
+    draw_icon(painter, Icon::Note, note_rect, NAVY);
+    painter.galley(
+        Pos2::new(rect.left() + 31.0, rect.center().y - galley.size().y * 0.5),
+        galley,
+        NAVY,
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Fretboards
+// ---------------------------------------------------------------------------
+
+/// Open-string note names for an instrument, low string first.
+pub fn tuning_notes(instrument: &str) -> Vec<String> {
+    dictionary::tunings()
+        .iter()
+        .find(|tuning| tuning.instrument.eq_ignore_ascii_case(instrument))
+        .map(|tuning| {
+            tuning
+                .tuning
+                .split(',')
+                .map(|note| {
+                    note.trim()
+                        .trim_end_matches(|character: char| character.is_ascii_digit())
+                        .to_string()
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+pub fn fretboard(
+    ui: &mut Ui,
+    desired: Vec2,
+    fingering: Option<&Fingering>,
+    open_notes: &[String],
+) -> Response {
+    let (rect, response) = ui.allocate_exact_size(desired, Sense::hover());
+    draw_fretboard(ui.painter(), rect, fingering, open_notes);
+    response
+}
+
+pub fn draw_fretboard(
+    painter: &Painter,
+    rect: Rect,
+    fingering: Option<&Fingering>,
+    open_notes: &[String],
+) {
+    let strings = fingering
+        .map(|fingering| fingering.frets.len())
+        .unwrap_or_else(|| open_notes.len().max(4));
+    if strings == 0 {
+        return;
+    }
+    let notes_top = 13.0;
+    let notes_bottom = 14.0;
+    let left = rect.left() + 15.0;
+    let right = rect.right() - 5.0;
+    let top = rect.top() + notes_top;
+    let bottom = rect.bottom() - notes_bottom;
+    let width = (right - left).max(20.0);
+    let height = (bottom - top).max(30.0);
+    let string_gap = width / (strings.saturating_sub(1)).max(1) as f32;
+    let visible_frets = ((height / 19.0).floor() as u8).clamp(3, 5);
+    let line = Stroke::new(1.0, MUTED.gamma_multiply(0.55));
+    let strong = Stroke::new(2.6, CREAM);
+
+    let Some(fingering) = fingering else {
+        for string in 0..strings {
+            let x = left + string as f32 * string_gap;
+            painter.line_segment([Pos2::new(x, top), Pos2::new(x, bottom)], line);
+        }
+        for fret in 0..=visible_frets {
+            let y = top + fret as f32 * height / visible_frets as f32;
+            painter.line_segment([Pos2::new(left, y), Pos2::new(right, y)], line);
+        }
+        painter.text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            "No shape",
+            regular(10.0),
+            MUTED,
+        );
+        return;
+    };
+
+    let highest = fingering.frets.iter().flatten().copied().max().unwrap_or(0);
+    let lowest = fingering
+        .frets
+        .iter()
+        .flatten()
+        .copied()
+        .filter(|fret| *fret > 0)
+        .min()
+        .unwrap_or(1);
+    let first_fret = if highest <= visible_frets {
+        1
+    } else {
+        (highest + 1 - visible_frets).min(lowest).max(1)
+    };
+    let fret_gap = height / visible_frets as f32;
+
+    for string in 0..strings {
+        let x = left + string as f32 * string_gap;
+        painter.line_segment([Pos2::new(x, top), Pos2::new(x, bottom)], line);
+    }
+    for fret in 0..=visible_frets {
+        let y = top + fret as f32 * fret_gap;
+        if fret == 0 && first_fret == 1 {
+            painter.line_segment([Pos2::new(left, y), Pos2::new(right, y)], strong);
+        } else {
+            painter.line_segment([Pos2::new(left, y), Pos2::new(right, y)], line);
+        }
+    }
+    if first_fret > 1 {
+        painter.text(
+            Pos2::new(left - 3.0, top + fret_gap * 0.5),
+            Align2::RIGHT_CENTER,
+            format!("{first_fret}fr"),
+            regular(8.5),
+            MUTED,
+        );
+    }
+
+    let dot_radius = (string_gap * 0.30).clamp(3.0, 7.5);
+    for (string, fret) in fingering.frets.iter().enumerate() {
+        if string >= strings {
+            break;
+        }
+        let x = left + string as f32 * string_gap;
+        match fret {
+            None => {
+                let marker = 2.6;
+                painter.line_segment(
+                    [
+                        Pos2::new(x - marker, top - 8.0 - marker),
+                        Pos2::new(x + marker, top - 8.0 + marker),
+                    ],
+                    Stroke::new(1.2, MUTED),
+                );
+                painter.line_segment(
+                    [
+                        Pos2::new(x + marker, top - 8.0 - marker),
+                        Pos2::new(x - marker, top - 8.0 + marker),
+                    ],
+                    Stroke::new(1.2, MUTED),
+                );
+            }
+            Some(0) => {
+                painter.circle_stroke(Pos2::new(x, top - 8.0), 2.8, Stroke::new(1.2, CREAM_DIM));
+            }
+            Some(fret) if *fret >= first_fret && *fret < first_fret + visible_frets => {
+                let y = top + (*fret - first_fret) as f32 * fret_gap + fret_gap * 0.5;
+                painter.circle_filled(Pos2::new(x, y), dot_radius, CREAM);
+                if dot_radius >= 5.2 {
+                    painter.text(
+                        Pos2::new(x, y),
+                        Align2::CENTER_CENTER,
+                        fret.to_string(),
+                        semibold(8.5),
+                        NAVY,
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+
+    for (string, note) in open_notes.iter().enumerate().take(strings) {
+        let x = left + string as f32 * string_gap;
+        painter.text(
+            Pos2::new(x, bottom + 9.0),
+            Align2::CENTER_CENTER,
+            note,
+            regular(9.0),
+            MUTED,
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Misc
+// ---------------------------------------------------------------------------
+
+/// A generated cover: a faint fret grid and the title's initial.
+pub fn paint_cover(painter: &Painter, rect: Rect, title: &str) {
+    let hash = title.bytes().fold(0u32, |acc, byte| {
+        acc.wrapping_mul(31).wrapping_add(byte as u32)
+    });
+    let tint = match hash % 3 {
+        0 => SURFACE_2,
+        1 => Color32::from_rgb(0x22, 0x3A, 0x52),
+        _ => Color32::from_rgb(0x28, 0x3D, 0x4E),
+    };
+    painter.rect_filled(rect, CornerRadius::same(13), tint);
+    let grid = rect.shrink(rect.width() * 0.24);
+    for index in 1..3 {
+        let x = grid.left() + grid.width() * index as f32 / 3.0;
+        let y = grid.top() + grid.height() * index as f32 / 3.0;
+        painter.line_segment(
+            [Pos2::new(x, grid.top()), Pos2::new(x, grid.bottom())],
+            Stroke::new(1.0, CREAM.gamma_multiply(0.22)),
+        );
+        painter.line_segment(
+            [Pos2::new(grid.left(), y), Pos2::new(grid.right(), y)],
+            Stroke::new(1.0, CREAM.gamma_multiply(0.22)),
+        );
+    }
+    let initial = title
+        .chars()
+        .next()
+        .map(|character| character.to_uppercase().to_string())
+        .unwrap_or_else(|| "?".to_string());
+    painter.text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        initial,
+        light(rect.width() * 0.46),
+        CREAM,
+    );
+}
+
+pub fn text_field(ui: &mut Ui, text: &mut String, hint: &str, width: f32) -> Response {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 48.0), Sense::hover());
+    let painter = ui.painter();
+    painter.rect_filled(rect, CornerRadius::same(12), SURFACE_2);
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(12),
+        Stroke::new(1.0, LINE),
+        StrokeKind::Inside,
+    );
+    let response = ui.put(
+        rect.shrink2(Vec2::new(14.0, 6.0)),
+        TextEdit::singleline(text)
+            .hint_text(RichText::new(hint).color(MUTED).font(regular(14.0)))
+            .font(regular(14.5))
+            .text_color(INK)
+            .frame(egui::Frame::NONE)
+            .margin(Vec2::new(0.0, 8.0)),
+    );
+    if response.has_focus() {
+        ui.painter().rect_stroke(
+            rect,
+            CornerRadius::same(12),
+            Stroke::new(1.2, CREAM.gamma_multiply(0.7)),
+            StrokeKind::Inside,
+        );
+    }
+    response
+}
+
+/// `m:ss`
+pub fn format_time(seconds: f32) -> String {
+    let total = seconds.max(0.0) as u64;
+    format!("{}:{:02}", total / 60, total % 60)
+}
+
+pub fn min_chip_width() -> f32 {
+    44.0
+}

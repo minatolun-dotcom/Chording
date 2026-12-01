@@ -1,5 +1,6 @@
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::time::{Duration, Instant};
 
 use chordai_core::library::Library;
 use chordai_core::theory::Analysis;
@@ -8,7 +9,9 @@ use eframe::egui;
 #[cfg(target_os = "android")]
 use winit::platform::android::activity::AndroidApp;
 
+use crate::android::Insets;
 use crate::ui;
+use crate::ui::theme;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Screen {
@@ -41,10 +44,23 @@ pub struct ChordaiApp {
     pub(crate) screen: Screen,
     pub(crate) url_input: String,
     pub(crate) status: String,
+    pub(crate) status_at: Instant,
     pub(crate) instrument: String,
     pub(crate) chord_query: String,
+    /// `None` shows every root; otherwise a label from `C` to `B`.
+    pub(crate) chord_root: Option<String>,
     pub(crate) selected_chord: Option<String>,
     pub(crate) waveform: Vec<f32>,
+    /// Time the user last tapped on the chord timeline, if any.
+    pub(crate) cursor_time: Option<f32>,
+    /// Song id awaiting delete confirmation.
+    pub(crate) confirm_delete: Option<String>,
+    /// Last time the import inbox was inspected, throttles resume scans.
+    pub(crate) inbox_scan_at: Option<Instant>,
+    pub(crate) insets: Insets,
+    /// False while the Android decor view is not yet attached and the insets
+    /// are still the startup fallback.
+    pub(crate) insets_ready: bool,
     pub(crate) jobs: Vec<Job>,
     #[cfg(target_os = "android")]
     pub(crate) android_app: Option<AndroidApp>,
@@ -72,15 +88,56 @@ impl ChordaiApp {
         #[cfg(not(target_os = "android"))]
         let root = desktop_root();
 
-        Self::with_root(
+        #[cfg(target_os = "android")]
+        let insets = android_app.as_ref().and_then(crate::android::system_insets);
+        #[cfg(not(target_os = "android"))]
+        let insets = Some(Insets::default());
+
+        // `onCreate` runs before the decor view is attached, so the first read
+        // can fail. Start with safe padding and retry from `draw` later.
+        let (initial, ready) = match insets {
+            Some(insets) => (insets, true),
+            None => (
+                Insets {
+                    top: 24.0,
+                    bottom: 24.0,
+                    ..Insets::default()
+                },
+                false,
+            ),
+        };
+        let mut app = Self::with_root(
             root,
+            initial,
             #[cfg(target_os = "android")]
             android_app,
-        )
+        );
+        app.insets_ready = ready;
+        app
     }
 
-    fn with_root(
+    /// Replace the startup inset guess once Android's view is attached.
+    #[cfg(target_os = "android")]
+    fn refresh_insets(&mut self) {
+        if self.insets_ready {
+            return;
+        }
+        if let Some(insets) = self
+            .android_app
+            .as_ref()
+            .and_then(crate::android::system_insets)
+        {
+            self.insets = insets;
+            self.insets_ready = true;
+        }
+    }
+
+    #[cfg(not(target_os = "android"))]
+    fn refresh_insets(&mut self) {}
+
+    pub(crate) fn with_root(
         root: PathBuf,
+        insets: Insets,
         #[cfg(target_os = "android")] android_app: Option<AndroidApp>,
     ) -> Self {
         let (library, status) = match Library::open(&root) {
@@ -96,6 +153,11 @@ impl ChordaiApp {
             }
             Err(err) => (None, format!("Could not open library: {err}")),
         };
+        let status_at = if status == "Ready." {
+            Instant::now() - Duration::from_secs(10)
+        } else {
+            Instant::now()
+        };
         Self {
             root,
             library,
@@ -104,10 +166,17 @@ impl ChordaiApp {
             screen: Screen::Library,
             url_input: String::new(),
             status,
+            status_at,
             instrument: "guitar".to_string(),
             chord_query: String::new(),
+            chord_root: None,
             selected_chord: Some("C".to_string()),
             waveform: Vec::new(),
+            cursor_time: None,
+            confirm_delete: None,
+            inbox_scan_at: None,
+            insets,
+            insets_ready: true,
             jobs: Vec::new(),
             #[cfg(target_os = "android")]
             android_app,
@@ -116,6 +185,7 @@ impl ChordaiApp {
 
     pub(crate) fn set_status(&mut self, message: impl Into<String>) {
         self.status = message.into();
+        self.status_at = Instant::now();
     }
 
     pub(crate) fn is_busy(&self) -> bool {
@@ -129,6 +199,10 @@ impl ChordaiApp {
         self.selected_id = Some(id.to_string());
         self.analysis = None;
         self.waveform.clear();
+        self.cursor_time = None;
+        self.confirm_delete = None;
+        // A preview for the previous song must not land on this one.
+        self.jobs.retain(|job| !matches!(job, Job::Waveform { .. }));
 
         let (analysis_path, audio_path) =
             match self.library.as_ref().and_then(|library| library.entry(id)) {
@@ -147,9 +221,28 @@ impl ChordaiApp {
         {
             self.analysis = serde_json::from_str(&text).ok();
         }
-        if let Some(path) = audio_path {
-            self.spawn_waveform(path);
+        if let Some(first) = self
+            .analysis
+            .as_ref()
+            .and_then(|analysis| analysis.segments.first())
+        {
+            self.selected_chord = Some(first.chord.clone());
         }
+        let has_analysis = self.analysis.is_some();
+        if let Some(path) = audio_path {
+            if has_analysis {
+                self.spawn_waveform(path);
+            } else {
+                self.set_status("Analysing on this device…");
+                self.start_analysis(id, path);
+            }
+        }
+    }
+
+    pub(crate) fn waveform_pending(&self) -> bool {
+        self.jobs
+            .iter()
+            .any(|job| matches!(job, Job::Waveform { .. }))
     }
 
     pub(crate) fn spawn_waveform(&mut self, path: PathBuf) {
@@ -196,23 +289,45 @@ impl ChordaiApp {
             match job {
                 Job::Analyse { id, rx } => match rx.try_recv() {
                     Ok(Ok((analysis, waveform))) => {
+                        let selected = self.selected_id.as_deref() == Some(id.as_str());
                         let stored = self
                             .library
                             .as_mut()
                             .map(|library| library.set_analysis(&id, &analysis));
                         match stored {
-                            Some(Ok(())) => self.set_status(format!(
-                                "Analysed {} segments in {:.1}s.",
+                            Some(Ok(())) if selected => self.set_status(format!(
+                                "Analysed {} chord changes in {:.1}s.",
                                 analysis.segments.len(),
                                 analysis.duration
                             )),
+                            Some(Ok(())) => {}
                             Some(Err(err)) => {
                                 self.set_status(format!("Could not save analysis: {err}"))
                             }
                             None => self.set_status("Library is not available."),
                         }
+                        if !selected {
+                            continue;
+                        }
+                        let selected_is_present = self
+                            .selected_chord
+                            .as_deref()
+                            .map(|selected| {
+                                analysis
+                                    .segments
+                                    .iter()
+                                    .any(|segment| segment.chord == selected)
+                            })
+                            .unwrap_or(false);
+                        if !selected_is_present {
+                            self.selected_chord = analysis
+                                .segments
+                                .first()
+                                .map(|segment| segment.chord.clone());
+                        }
                         self.analysis = Some(analysis);
                         self.waveform = waveform;
+                        self.cursor_time = None;
                     }
                     Ok(Err(err)) => self.set_status(err),
                     Err(TryRecvError::Empty) => pending.push(Job::Analyse { id, rx }),
@@ -253,8 +368,172 @@ impl ChordaiApp {
         self.jobs = pending;
     }
 
+    pub(crate) fn reanalyse(&mut self) {
+        let Some(id) = self.selected_id.clone() else {
+            return;
+        };
+        let Some(entry) = self
+            .library
+            .as_ref()
+            .and_then(|library| library.entry(&id))
+            .cloned()
+        else {
+            self.set_status("That song is no longer in the library.");
+            return;
+        };
+        let path = self.root.join(&entry.audio_file);
+        self.set_status("Analysing on this device…");
+        self.start_analysis(&id, path);
+    }
+
+    /// Pick up files the Android picker copied after the app resumed.
+    ///
+    /// The check is throttled because it runs from inside a UI frame.
+    pub(crate) fn scan_inbox_if_due(&mut self) {
+        let due = self
+            .inbox_scan_at
+            .map(|at| at.elapsed() >= Duration::from_millis(1500))
+            .unwrap_or(true);
+        if !due {
+            return;
+        }
+        self.inbox_scan_at = Some(Instant::now());
+        let inbox = self.inbox();
+        // Match the library scanner: `.part` files belong to an in-progress
+        // download and must not produce an "inbox is empty" toast.
+        let has_files = std::fs::read_dir(&inbox)
+            .map(|entries| {
+                entries.flatten().any(|entry| {
+                    let name = entry.file_name();
+                    let name = name.to_string_lossy();
+                    entry.path().is_file() && !name.starts_with('.') && !name.ends_with(".part")
+                })
+            })
+            .unwrap_or(false);
+        if has_files {
+            self.scan_inbox();
+        }
+    }
+
+    pub(crate) fn scan_inbox(&mut self) {
+        let inbox = self.inbox();
+        let result = self
+            .library
+            .as_mut()
+            .map(|library| library.scan_inbox(&inbox));
+        match result {
+            Some(Ok(0)) => self.set_status("The import inbox is empty."),
+            Some(Ok(imported)) => self.set_status(format!("Imported {imported} file(s).")),
+            Some(Err(err)) => self.set_status(format!("Inbox import failed: {err}")),
+            None => self.set_status("Library is not available."),
+        }
+    }
+
+    pub(crate) fn delete_entry(&mut self, id: &str) {
+        let result = self.library.as_mut().map(|library| library.remove(id));
+        match result {
+            Some(Ok(())) => {
+                if self.selected_id.as_deref() == Some(id) {
+                    self.selected_id = None;
+                    self.analysis = None;
+                    self.waveform.clear();
+                    self.cursor_time = None;
+                }
+                self.confirm_delete = None;
+                self.set_status("Song deleted.");
+            }
+            Some(Err(err)) => self.set_status(format!("Delete failed: {err}")),
+            None => self.set_status("Library is not available."),
+        }
+    }
+
     pub(crate) fn inbox(&self) -> PathBuf {
         crate::android::inbox_path(&self.root)
+    }
+
+    pub(crate) fn go_back(&mut self) {
+        self.screen = Screen::Library;
+        self.confirm_delete = None;
+    }
+
+    pub(crate) fn draw(&mut self, ui: &mut egui::Ui) {
+        self.refresh_insets();
+        self.poll_jobs();
+        let show_nav = matches!(
+            self.screen,
+            Screen::Library | Screen::Dictionary | Screen::About
+        );
+        let left_margin = theme::edge_margin(self.insets.left);
+        let right_margin = theme::edge_margin(self.insets.right);
+
+        // Ground first: egui's own frame can otherwise show through around panels.
+        ui.painter().rect_filled(ui.max_rect(), 0.0, theme::BG);
+
+        if show_nav {
+            egui::Panel::bottom("bottom_nav")
+                .exact_size(theme::NAV_HEIGHT + self.insets.bottom)
+                .show_separator_line(false)
+                .frame(
+                    egui::Frame::default()
+                        .fill(theme::BG)
+                        .inner_margin(egui::Margin {
+                            left: left_margin,
+                            right: right_margin,
+                            top: 0,
+                            bottom: self.insets.bottom as i8,
+                        }),
+                )
+                .show(ui, |ui| ui::bottom_nav(self, ui));
+        }
+
+        egui::Panel::top("app_bar")
+            .exact_size(theme::APP_BAR + self.insets.top)
+            .show_separator_line(false)
+            .frame(
+                egui::Frame::default()
+                    .fill(theme::BG)
+                    .inner_margin(egui::Margin {
+                        left: left_margin,
+                        right: right_margin,
+                        top: self.insets.top as i8,
+                        bottom: 0,
+                    }),
+            )
+            .show(ui, |ui| ui::app_bar(self, ui));
+
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::default()
+                    .fill(theme::BG)
+                    .inner_margin(egui::Margin {
+                        left: left_margin,
+                        right: right_margin,
+                        top: 0,
+                        bottom: 0,
+                    }),
+            )
+            .show(ui, |ui| {
+                let id = match self.screen {
+                    Screen::Library => "library_scroll",
+                    Screen::Analysis => "analysis_scroll",
+                    Screen::Dictionary => "dictionary_scroll",
+                    Screen::About => "about_scroll",
+                };
+                egui::ScrollArea::vertical()
+                    .id_salt(id)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        theme::centered(ui, |ui| match self.screen {
+                            Screen::Library => ui::library::show(self, ui),
+                            Screen::Analysis => ui::analysis::show(self, ui),
+                            Screen::Dictionary => ui::dictionary::show(self, ui),
+                            Screen::About => ui::about(self, ui),
+                        });
+                        ui.add_space(24.0);
+                    });
+            });
+
+        ui::toast(self, ui, show_nav);
     }
 }
 
@@ -280,7 +559,7 @@ pub fn segments_to_rows(analysis: &Analysis) -> Vec<(String, String, String)> {
         .collect()
 }
 
-fn format_time(seconds: f32) -> String {
+pub(crate) fn format_time(seconds: f32) -> String {
     let total = seconds.max(0.0) as u64;
     format!("{}:{:02}", total / 60, total % 60)
 }
@@ -311,34 +590,7 @@ fn waveform_from_samples(samples: &[f32]) -> Vec<f32> {
 
 impl eframe::App for ChordaiApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        self.poll_jobs();
-        egui::Panel::top("navigation").show(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.heading("Chord ai RS");
-                ui.separator();
-                for (screen, label) in [
-                    (Screen::Library, "Library"),
-                    (Screen::Analysis, "Analysis"),
-                    (Screen::Dictionary, "Chords"),
-                    (Screen::About, "About"),
-                ] {
-                    if ui.selectable_label(self.screen == screen, label).clicked() {
-                        self.screen = screen;
-                    }
-                }
-            });
-        });
-
-        egui::Panel::bottom("status").show(ui, |ui| {
-            ui.label(&self.status);
-        });
-
-        egui::CentralPanel::default().show(ui, |ui| match self.screen {
-            Screen::Library => ui::library::show(self, ui),
-            Screen::Analysis => ui::analysis::show(self, ui),
-            Screen::Dictionary => ui::dictionary::show(self, ui),
-            Screen::About => ui::about(self, ui),
-        });
+        self.draw(ui);
     }
 }
 
@@ -374,5 +626,98 @@ mod tests {
                 ("1:05".to_string(), "1:10".to_string(), "F#m".to_string()),
             ]
         );
+    }
+
+    #[cfg(not(target_os = "android"))]
+    #[test]
+    fn every_screen_renders_without_panicking() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        use eframe::egui::{self, Pos2, Rect, Vec2};
+
+        let root = std::env::temp_dir().join(format!(
+            "chordai-ui-smoke-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&root).expect("create test library");
+        let seed = root.join("seed.wav");
+        std::fs::write(&seed, b"RIFF").expect("seed file");
+
+        let mut app = ChordaiApp::with_root(root.clone(), Insets::default());
+        let id = app
+            .library
+            .as_mut()
+            .expect("library opens")
+            .add("Test song", &seed, "local")
+            .expect("entry is copied");
+
+        let ctx = egui::Context::default();
+        crate::ui::theme::install(&ctx);
+        let draw = |app: &mut ChordaiApp| {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(360.0, 780.0))),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| app.draw(ui));
+            output.textures_delta.clear();
+        };
+
+        draw(&mut app);
+        assert_eq!(app.library.as_ref().unwrap().entries().len(), 1);
+
+        app.screen = Screen::Dictionary;
+        draw(&mut app);
+        app.chord_query = "maj7".to_string();
+        app.chord_root = Some("C".to_string());
+        draw(&mut app);
+
+        app.screen = Screen::About;
+        draw(&mut app);
+
+        app.selected_id = Some(id);
+        app.analysis = Some(Analysis {
+            segments: vec![
+                ChordSegment {
+                    start: 0.0,
+                    end: 12.0,
+                    chord: "C".into(),
+                    confidence: 0.9,
+                },
+                ChordSegment {
+                    start: 12.0,
+                    end: 24.0,
+                    chord: "Am".into(),
+                    confidence: 0.72,
+                },
+                ChordSegment {
+                    start: 24.0,
+                    end: 40.0,
+                    chord: "F".into(),
+                    confidence: 0.65,
+                },
+                ChordSegment {
+                    start: 40.0,
+                    end: 180.0,
+                    chord: "G".into(),
+                    confidence: 0.8,
+                },
+            ],
+            key: Some("C".into()),
+            bpm: Some(98.0),
+            duration: 180.0,
+        });
+        app.waveform = (0..600)
+            .map(|index| ((index as f32) * 0.11).sin().abs())
+            .collect();
+        app.cursor_time = Some(42.0);
+        app.screen = Screen::Analysis;
+        draw(&mut app);
+        draw(&mut app);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

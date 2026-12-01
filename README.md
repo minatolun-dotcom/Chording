@@ -17,6 +17,28 @@ behaviour. Nothing from it is loaded at runtime.
 - URL import: direct audio URLs, YouTube, and SoundCloud
 - Android file picker (SAF) and a desktop file picker
 - A persistent library (`library.json`, `audio/`, `analyses/`)
+- A dark navy / cream mobile UI modelled on Chordai: bottom tabs, waveform
+  timeline with cream chord pills, chord diagram cards, and a searchable chord
+  grid. Figtree is bundled, so the typography does not depend on system fonts.
+
+## Look and feel
+
+The app is designed as a phone app first:
+
+- **Songs** - an import card, generated cover tiles, and a library list. Picked or
+  downloaded songs are analysed when opened.
+- **Song** - key/tempo/length strip, a scrollable chord timeline over the
+  waveform with a time ruler and cursor, three chord diagrams for what is playing
+  next, and the full progression.
+- **Chords** - search, a five-way instrument switch (guitar, bass, uke,
+  mandolin, banjo), root chips, one large fretboard card, and a chord grid.
+- **Settings** - library count and storage path, inbox rescan, and an explanation
+  of the on-device analysis.
+
+Navigation is a bottom bar with an active pill. The bar is hidden on the song
+screen, which uses a back arrow and a Re-analyse action instead. The Android
+build supplies a matching dark theme and launcher icon in `crates/app/res/`, and
+handles Android 15 edge-to-edge insets from Rust.
 
 ## What was intentionally left out
 
@@ -42,9 +64,13 @@ crates/core/        Pure Rust engine (no Android dependencies)
   src/library.rs    JSON-backed persistent library
   data/             JSON extracted from the reference APK
 crates/app/         eframe UI and Android entry point
-  src/app.rs        App state, navigation, segments_to_rows()
-  src/ui/           Library, analysis, dictionary, about screens
-  src/android.rs    JNI bridge that starts the picker
+  src/app.rs        App state, navigation, jobs, auto-analysis, segments_to_rows()
+  src/ui/theme.rs   Palette, Figtree fonts, cards, chips, fretboard painting
+  src/ui/           Songs, song, chord dictionary, settings screens
+  src/android.rs    JNI bridge for the picker and window insets
+  src/preview.rs    Test-only CPU renderer that writes phone-layout screenshots
+  assets/           Figtree TTFs and the OFL licence
+  res/              Android theme colours/styles and launcher icon
   java/             ImportActivity.java
 docs/               Design, plan, and verification notes
 ```
@@ -76,6 +102,15 @@ export BINDGEN_EXTRA_CLANG_ARGS_armv7_linux_androideabi="--target=armv7a-linux-a
 export BINDGEN_EXTRA_CLANG_ARGS_aarch64_linux_android="--target=aarch64-linux-android29 --sysroot=$SYSROOT -isystem $SYSROOT/usr/include -isystem $SYSROOT/usr/include/aarch64-linux-android -D__ANDROID_API__=29"
 ```
 
+If the host JDK is newer than 17, `javac` may emit class files that D8 cannot read
+(`Unsupported class file major version 71` with JDK 27). Point `JAVA_HOME` at a
+small shim directory whose `bin/javac` runs the real compiler with `--release 17`
+and whose other tools (`jar` in particular) are symlinks to the real JDK `bin/`.
+
+Also make sure the rustup toolchain from `rust-toolchain.toml` is on `PATH`
+(`$HOME/.cargo/bin` first): a system `cargo` without the Android targets will fail
+with `can't find crate for core`.
+
 If your `/tmp` is small, also set `TMPDIR` and
 `JAVA_TOOL_OPTIONS=-Djava.io.tmpdir=<a roomy directory>`.
 
@@ -90,6 +125,13 @@ cargo run -p chordai-app
 
 Desktop data lives in `~/.local/share/chordai-rs` by default. Override it with
 `CHORDAI_DATA_DIR=/some/dir`.
+
+To render the phone layout without a display server (the test writes PPM files):
+
+```bash
+CHORDAI_PREVIEW_DIR=/tmp/chordai-previews \
+  cargo test -p chordai-app render_screens -- --ignored
+```
 
 Android release APK:
 
@@ -127,11 +169,12 @@ release builds installable. Replace the signing configuration in
   access. A direct audio URL is the reliable fallback.
 - Android target 35 blocks cleartext HTTP, so use `https://` direct URLs (the
   manifest does not opt into cleartext traffic).
-- egui's default fonts do not include CJK glyphs; Unicode titles are stored
-  correctly but may render as boxes. Bundle a fallback font before relying on
-  them visually.
+- Figtree covers Latin text. CJK titles are stored correctly but may render as
+  boxes; add a fallback font in `theme::install` before relying on them visually.
 - Downloads, decoding, waveform rendering, and analysis run on background threads;
   the UI shows a spinner and disables duplicate actions while they run. There is
   no cancellation yet.
-- No Android device was available during development, so on-device install,
-  picker behaviour, and phone-sized layout are unverified.
+- The UI was checked with the headless renderer at 320x640, 390x844, 390x1700,
+  and 820x600, not on a physical phone. No Android device was available during
+  development, so on-device install, picker behaviour, and real touch feel remain
+  unverified.
