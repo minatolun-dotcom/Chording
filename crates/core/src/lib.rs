@@ -1,4 +1,4 @@
-//! Pure Rust engine for the Chord ai RS app.
+//! Pure Rust engine for the Chording app.
 
 pub mod analysis;
 pub mod audio;

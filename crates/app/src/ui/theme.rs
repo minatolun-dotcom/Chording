@@ -1,7 +1,7 @@
-//! Visual system for the Chord ai RS app.
+//! Visual system for the Chording app.
 //!
 //! One palette, one type scale, one radius family, one button pair. The colours
-//! and shapes follow the original Chord ai: deep navy ground, cream chord names,
+//! and shapes follow the original Chordai product: deep navy ground, cream chord names,
 //! slate panels and cream-filled chord pills.
 
 use std::sync::Arc;
@@ -339,6 +339,21 @@ pub fn quiet_button(ui: &mut Ui, text: &str, color: Color32) -> Response {
     )
 }
 
+/// A small segmented-control button for settings that fit on one line.
+pub fn segment_button(ui: &mut Ui, text: &str, selected: bool, width: f32) -> Response {
+    ui.add_sized(
+        Vec2::new(width, 30.0),
+        egui::Button::new(RichText::new(text).font(medium(13.0)).color(if selected {
+            NAVY
+        } else {
+            INK
+        }))
+        .fill(if selected { CREAM } else { SURFACE_2 })
+        .stroke(Stroke::new(1.0, if selected { CREAM } else { LINE }))
+        .corner_radius(CornerRadius::same(9)),
+    )
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Icon {
     Back,
@@ -357,6 +372,10 @@ pub enum Icon {
     Minus,
     Close,
     More,
+    Play,
+    Pause,
+    SkipBack,
+    SkipForward,
 }
 
 pub fn icon_button(ui: &mut Ui, icon: Icon, tint: Color32) -> Response {
@@ -389,6 +408,49 @@ pub fn draw_icon(painter: &Painter, icon: Icon, rect: Rect, color: Color32) {
         Icon::Back => {
             painter.line_segment([p(15.0, 5.0), p(8.0, 12.0)], stroke);
             painter.line_segment([p(8.0, 12.0), p(15.0, 19.0)], stroke);
+        }
+        Icon::Play => {
+            painter.add(egui::Shape::convex_polygon(
+                vec![p(8.0, 5.0), p(19.0, 12.0), p(8.0, 19.0)],
+                color,
+                Stroke::NONE,
+            ));
+        }
+        Icon::Pause => {
+            painter.rect_filled(
+                Rect::from_min_max(p(8.0, 5.0), p(11.0, 19.0)),
+                CornerRadius::same(1),
+                color,
+            );
+            painter.rect_filled(
+                Rect::from_min_max(p(14.0, 5.0), p(17.0, 19.0)),
+                CornerRadius::same(1),
+                color,
+            );
+        }
+        Icon::SkipBack => {
+            painter.add(egui::Shape::convex_polygon(
+                vec![p(20.0, 5.0), p(9.0, 12.0), p(20.0, 19.0)],
+                color,
+                Stroke::NONE,
+            ));
+            painter.rect_filled(
+                Rect::from_min_max(p(5.0, 5.0), p(8.0, 19.0)),
+                CornerRadius::same(1),
+                color,
+            );
+        }
+        Icon::SkipForward => {
+            painter.add(egui::Shape::convex_polygon(
+                vec![p(4.0, 5.0), p(15.0, 12.0), p(4.0, 19.0)],
+                color,
+                Stroke::NONE,
+            ));
+            painter.rect_filled(
+                Rect::from_min_max(p(16.0, 5.0), p(19.0, 19.0)),
+                CornerRadius::same(1),
+                color,
+            );
         }
         Icon::ChevronRight => {
             painter.line_segment([p(9.0, 5.0), p(16.0, 12.0)], stroke);

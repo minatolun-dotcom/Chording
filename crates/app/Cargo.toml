@@ -41,7 +41,7 @@ keystore_password = "android"
 
 [package.metadata.android]
 package = "com.chordairust.app"
-apk_name = "chordai-rs"
+apk_name = "Chording"
 build_targets = ["armv7-linux-androideabi", "aarch64-linux-android"]
 java_sources = "java"
 resources = "res"
@@ -55,7 +55,7 @@ target_sdk_version = 35
 name = "android.permission.INTERNET"
 
 [package.metadata.android.application]
-label = "Chord ai RS"
+label = "Chording"
 theme = "@style/Theme.Chordai"
 icon = "@mipmap/ic_launcher"
 has_code = true

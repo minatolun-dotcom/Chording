@@ -357,6 +357,7 @@ mod tests {
             key: Some("D".into()),
             bpm: Some(104.0),
             beat_phase: Some(0.25),
+            complexity: chordai_core::analysis::ChordComplexity::Precise,
             duration: 180.0,
         }
     }

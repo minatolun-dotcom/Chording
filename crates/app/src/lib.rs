@@ -22,7 +22,7 @@ fn android_main(app: AndroidApp) {
         ..Default::default()
     };
     eframe::run_native(
-        "Chord ai RS",
+        "Chording",
         options,
         Box::new(move |cc| {
             ui::theme::install(&cc.egui_ctx);
@@ -41,7 +41,7 @@ pub fn run() {
         ..Default::default()
     };
     eframe::run_native(
-        "Chord ai RS",
+        "Chording",
         options,
         Box::new(|cc| {
             ui::theme::install(&cc.egui_ctx);

@@ -26,7 +26,7 @@ fn tab_bar(_app: &mut ChordaiApp, ui: &mut egui::Ui) {
         ui.spacing_mut().item_spacing.x = 8.0;
         theme::mark(ui, 28.0);
         ui.label(
-            RichText::new("Chord ai")
+            RichText::new("Chording")
                 .font(theme::medium(16.0))
                 .color(theme::CREAM),
         );
@@ -268,9 +268,9 @@ pub fn about(app: &mut ChordaiApp, ui: &mut egui::Ui) {
         ui.add_space(6.0);
         theme::body(
             ui,
-            "Basic shows only major and minor triads, which is easier to read while learning. \
-             Precise also labels sevenths, suspended, diminished, augmented and sixth chords. \
-             Changing this re-analyses the open song.",
+            "Basic uses the original app's short list: major and minor triads, sevenths, \
+             diminished, augmented, suspended and half-diminished. Precise also labels \
+             sus2 and sixth chords. Changing this re-analyses the open song immediately.",
         );
         ui.add_space(10.0);
         ui.horizontal(|ui| {
@@ -323,7 +323,7 @@ pub fn about(app: &mut ChordaiApp, ui: &mut egui::Ui) {
         ui.add_space(8.0);
         theme::body(
             ui,
-            "A recreation of Chord ai for Android, made to study how the app works. \
+            "Chording is a recreation of Chord ai for Android, made to study how the app works. \
              Not affiliated with Machinita Technologies.",
         );
         ui.add_space(8.0);

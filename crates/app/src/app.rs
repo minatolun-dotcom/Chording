@@ -76,6 +76,10 @@ pub struct ChordaiApp {
     pub(crate) complexity: ChordComplexity,
     /// Draw chords snapped to the detected beat grid when a tempo is known.
     pub(crate) snap_to_beat: bool,
+    /// Horizontal scroll of the beat timeline, in pixels.
+    pub(crate) timeline_scroll: f32,
+    /// Jump the timeline back to the playhead after a seek or a fresh play.
+    pub(crate) follow_cursor: bool,
     /// Audio playback for the selected song.
     pub(crate) player: Player,
     #[cfg(target_os = "android")]
@@ -205,6 +209,8 @@ impl ChordaiApp {
             jobs: Vec::new(),
             complexity,
             snap_to_beat: true,
+            timeline_scroll: 0.0,
+            follow_cursor: false,
             player,
             #[cfg(target_os = "android")]
             android_app,
@@ -234,8 +240,33 @@ impl ChordaiApp {
             return;
         }
         self.set_status(format!("Chord detail: {}.", complexity.label()));
-        if self.analysis.is_some() {
+        // Re-analyse even if the first pass is still running: that job was
+        // started with the old vocabulary and must not be allowed to finish
+        // over the new one.
+        if self.selected_id.is_some() {
             self.reanalyse();
+        }
+    }
+
+    fn entry_ids(&self) -> Vec<String> {
+        self.library
+            .as_ref()
+            .map(|library| {
+                library
+                    .entries()
+                    .iter()
+                    .map(|entry| entry.id.clone())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Open the most recently added song and start its analysis immediately.
+    fn open_newest_import(&mut self, before: &[String]) {
+        let new_id = newest_import(self.library.as_ref(), before);
+        if let Some(id) = new_id {
+            self.select_entry(&id);
+            self.screen = Screen::Analysis;
         }
     }
 
@@ -257,13 +288,17 @@ impl ChordaiApp {
         };
         let from = self.cursor_time.unwrap_or(0.0);
         match self.player.play(&path, from) {
-            Ok(()) => self.set_status("Playing."),
+            Ok(()) => {
+                self.follow_cursor = true;
+                self.set_status("Playing.");
+            }
             Err(error) => self.set_status(error),
         }
     }
 
     pub(crate) fn seek_playback(&mut self, seconds: f32) {
         self.cursor_time = Some(seconds);
+        self.follow_cursor = true;
         if self.player.is_playing() {
             self.player.seek(seconds);
         }
@@ -305,6 +340,8 @@ impl ChordaiApp {
         self.waveform.clear();
         self.cursor_time = None;
         self.confirm_delete = None;
+        self.timeline_scroll = 0.0;
+        self.follow_cursor = false;
         // A preview for the previous song must not land on this one.
         self.jobs.retain(|job| !matches!(job, Job::Waveform { .. }));
 
@@ -324,6 +361,15 @@ impl ChordaiApp {
             && let Ok(text) = std::fs::read_to_string(path)
         {
             self.analysis = serde_json::from_str(&text).ok();
+        }
+        // A cached timeline made with the old chord vocabulary must not be
+        // shown as if it matched the setting the user just changed.
+        if self
+            .analysis
+            .as_ref()
+            .is_some_and(|analysis| analysis.complexity != self.complexity)
+        {
+            self.analysis = None;
         }
         if let Some(first) = self
             .analysis
@@ -447,6 +493,7 @@ impl ChordaiApp {
                 },
                 Job::Download { inbox, rx } => match rx.try_recv() {
                     Ok(Ok(())) => {
+                        let before = self.entry_ids();
                         let result = self
                             .library
                             .as_mut()
@@ -457,6 +504,9 @@ impl ChordaiApp {
                                 self.set_status(format!(
                                     "Downloaded and imported {imported} file(s)."
                                 ));
+                                if imported > 0 {
+                                    self.open_newest_import(&before);
+                                }
                             }
                             Some(Err(err)) => self.set_status(format!("Import failed: {err}")),
                             None => self.set_status("Library is not available."),
@@ -487,6 +537,7 @@ impl ChordaiApp {
             return;
         };
         let path = self.root.join(&entry.audio_file);
+        self.jobs.retain(|job| !matches!(job, Job::Analyse { .. }));
         self.set_status("Analysing on this device…");
         self.start_analysis(&id, path);
     }
@@ -522,13 +573,17 @@ impl ChordaiApp {
 
     pub(crate) fn scan_inbox(&mut self) {
         let inbox = self.inbox();
+        let before = self.entry_ids();
         let result = self
             .library
             .as_mut()
             .map(|library| library.scan_inbox(&inbox));
         match result {
             Some(Ok(0)) => self.set_status("The import inbox is empty."),
-            Some(Ok(imported)) => self.set_status(format!("Imported {imported} file(s).")),
+            Some(Ok(imported)) => {
+                self.set_status(format!("Imported {imported} file(s)."));
+                self.open_newest_import(&before);
+            }
             Some(Err(err)) => self.set_status(format!("Inbox import failed: {err}")),
             None => self.set_status("Library is not available."),
         }
@@ -676,6 +731,17 @@ pub(crate) fn format_time(seconds: f32) -> String {
     format!("{}:{:02}", total / 60, total % 60)
 }
 
+/// Id of the last entry added since `before`, or `None` when nothing is new.
+/// The library keeps entries in import order, so `created` breaks ties.
+pub(crate) fn newest_import(library: Option<&Library>, before: &[String]) -> Option<String> {
+    library?
+        .entries()
+        .iter()
+        .filter(|entry| !before.contains(&entry.id))
+        .max_by_key(|entry| entry.created)
+        .map(|entry| entry.id.clone())
+}
+
 pub(crate) fn waveform_preview(path: &Path) -> Vec<f32> {
     match chordai_core::audio::decode(path) {
         Ok(audio) => waveform_from_samples(&audio.samples),
@@ -729,6 +795,127 @@ mod tests {
         assert_eq!(app.complexity, ChordComplexity::Basic);
         assert!(app.snap_to_beat);
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_new_import_opens_the_last_added_song() {
+        let root = std::env::temp_dir().join(format!(
+            "chordai-import-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&root).expect("library dir");
+        std::fs::write(root.join("first.mp3"), b"RIFF").expect("first source");
+        std::fs::write(root.join("last.mp3"), b"RIFF").expect("last source");
+        let mut app = ChordaiApp::with_root(root.clone(), Insets::default());
+        let first = app
+            .library
+            .as_mut()
+            .expect("library")
+            .add("First", &root.join("first.mp3"), "local")
+            .expect("first entry");
+        let last = app
+            .library
+            .as_mut()
+            .expect("library")
+            .add("Last", &root.join("last.mp3"), "local")
+            .expect("last entry");
+
+        assert_eq!(newest_import(app.library.as_ref(), &[]), Some(last.clone()));
+        assert_eq!(
+            newest_import(app.library.as_ref(), std::slice::from_ref(&first)),
+            Some(last.clone())
+        );
+        assert_eq!(
+            newest_import(app.library.as_ref(), &[first.clone(), last.clone()]),
+            None
+        );
+
+        app.open_newest_import(&[first]);
+        assert_eq!(app.selected_id.as_deref(), Some(last.as_str()));
+        assert_eq!(app.screen, Screen::Analysis);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn switching_complexity_reanalyses_the_open_song() {
+        let root = std::env::temp_dir().join(format!(
+            "chordai-switch-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&root).expect("library dir");
+        std::fs::write(root.join("song.mp3"), b"RIFF").expect("song source");
+        let mut app = ChordaiApp::with_root(root.clone(), Insets::default());
+        let id = app
+            .library
+            .as_mut()
+            .expect("library")
+            .add("Song", &root.join("song.mp3"), "local")
+            .expect("entry");
+        app.selected_id = Some(id);
+        app.analysis = Some(Analysis {
+            segments: Vec::new(),
+            complexity: ChordComplexity::Precise,
+            duration: 10.0,
+            ..Default::default()
+        });
+
+        app.set_complexity(ChordComplexity::Basic);
+        assert_eq!(app.complexity, ChordComplexity::Basic);
+        assert_eq!(app.jobs.len(), 1);
+        assert!(matches!(app.jobs[0], Job::Analyse { .. }));
+        assert!(root.join("settings.json").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cached_analysis_from_the_other_complexity_is_discarded() {
+        let root = std::env::temp_dir().join(format!(
+            "chordai-cache-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&root).expect("library dir");
+        std::fs::write(root.join("settings.json"), r#"{"complexity":"Basic"}"#)
+            .expect("settings file");
+        std::fs::write(root.join("song.mp3"), b"RIFF").expect("song source");
+        let mut app = ChordaiApp::with_root(root.clone(), Insets::default());
+        assert_eq!(app.complexity, ChordComplexity::Basic);
+
+        let id = app
+            .library
+            .as_mut()
+            .expect("library")
+            .add("Song", &root.join("song.mp3"), "local")
+            .expect("entry");
+        let stored = Analysis {
+            segments: Vec::new(),
+            complexity: ChordComplexity::Precise,
+            duration: 10.0,
+            ..Default::default()
+        };
+        app.library
+            .as_mut()
+            .expect("library")
+            .set_analysis(&id, &stored)
+            .expect("cached analysis");
+
+        app.select_entry(&id);
+        assert!(
+            app.analysis.is_none(),
+            "a Precise timeline must not be shown as Basic"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -842,6 +1029,7 @@ mod tests {
             key: Some("C".into()),
             bpm: Some(98.0),
             beat_phase: Some(0.0),
+            complexity: ChordComplexity::Precise,
             duration: 180.0,
         });
         app.waveform = (0..600)

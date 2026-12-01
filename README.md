@@ -1,4 +1,4 @@
-# Chord ai RS
+# Chording
 
 A forkable, all-Rust re-creation of the [Chordai](https://chordai.net) Android app.
 It imports audio, detects a chord timeline plus key and BPM, and shows chord
@@ -11,29 +11,31 @@ behaviour. Nothing from it is loaded at runtime.
 
 ## What is included
 
-- Chord timeline with start and end times, an optional beat-snapped view and a
-  play/pause control that follows the song
+- Beat-width chord timeline that scrolls smoothly during playback, with chord
+  names overlaid exactly where each chord enters the waveform
+- Simple media controls: play/pause, back and forward ten seconds, and a seek bar
 - Key and BPM detection, with an estimated beat phase for the timeline grid
-- Basic/Precise chord detail setting (triads only, or sevenths/sus/dim/aug/6ths)
+- Basic/Precise chord detail switch on the song screen, using the reference
+  app's basic chord list; switching re-analyses the song immediately
 - Chord dictionary with generated guitar/other fingerings and fretboard diagrams
 - URL import: direct audio URLs, YouTube, and SoundCloud
 - Local and downloaded audio in MP3, M4A/AAC, WAV, FLAC, OGG and AIFF
 - Android file picker (SAF) and a desktop file picker
 - A persistent library (`library.json`, `audio/`, `analyses/`)
-- A dark navy / cream mobile UI modelled on Chordai: bottom tabs, waveform
-  timeline with cream chord pills, chord diagram cards, and a searchable chord
-  grid. Figtree is bundled, so the typography does not depend on system fonts.
+- A dark navy / cream mobile UI modelled on Chordai: bottom tabs, a waveform
+  timeline with cream chord pills, and a searchable chord grid. Figtree is
+  bundled, so the typography does not depend on system fonts.
 
 ## Look and feel
 
 The app is designed as a phone app first:
 
-- **Songs** - an import card, generated cover tiles, and a library list. Picked or
-  downloaded songs are analysed when opened.
-- **Song** - key/tempo/length strip, a Play/Pause button, a scrollable chord
-  timeline over the waveform with a time ruler, an optional beat grid with snap,
-  and a cursor; three chord diagrams for what is playing next, and the full
-  progression. Tapping the timeline seeks the playback position.
+- **Songs** - an import card, generated cover tiles, and a library list. Adding
+  audio opens the song screen and analyses it automatically.
+- **Song** - key/tempo/length strip, a Basic/Precise switch, icon media controls,
+  and a horizontally scrolling, beat-width timeline. Chord names sit directly
+  above the waveform at their entry point, with a time ruler, an optional beat
+  grid and a playhead. Tapping or dragging seeks playback.
 - **Chords** - search, a five-way instrument switch (guitar, bass, uke,
   mandolin, banjo), root chips, one large fretboard card, and a chord grid.
 - **Settings** - library count and storage path, inbox rescan, Basic/Precise
@@ -141,8 +143,8 @@ Android release APK:
 
 ```bash
 cargo apk2 build --release -p chordai-app --lib
-# output: target/release/apk/chordai-rs.apk
-adb install -r target/release/apk/chordai-rs.apk
+# output: target/release/apk/Chording.apk
+adb install -r target/release/apk/Chording.apk
 ```
 
 The checked-in `crates/app/debug.keystore` (password `android`) only makes local

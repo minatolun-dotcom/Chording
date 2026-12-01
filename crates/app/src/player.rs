@@ -13,19 +13,49 @@ mod android {
     use jni::{JValue, jni_sig, jni_str};
     use winit::platform::android::activity::AndroidApp;
 
-    fn with_env<T>(
+    /// JNI `FindClass` uses the *system* class loader when called from an
+    /// attached native thread, so it cannot see the app's own `AudioPlayer`
+    /// class. Run every call on Java's main thread, where the app class loader
+    /// is active, and wait for the result.
+    fn with_env<T: Send + 'static>(
         app: Option<&AndroidApp>,
-        call: impl FnOnce(&mut jni::Env<'_>) -> Result<T, jni::errors::Error>,
+        call: impl FnOnce(&mut jni::Env<'_>) -> Result<T, jni::errors::Error> + Send + 'static,
     ) -> Option<T> {
-        let vm_ptr = app.map(|app| app.vm_as_ptr() as usize).unwrap_or(0);
-        if vm_ptr == 0 {
+        let app = app?;
+        if app.vm_as_ptr().is_null() {
             return None;
         }
-        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let vm = unsafe { jni::JavaVM::from_raw(vm_ptr as *mut jni::sys::JavaVM) };
-            vm.attach_current_thread(|env| call(env)).ok()
+        // One handle posts the work, a second one lives inside the closure.
+        // Reusing the same binding would move it while it is borrowed.
+        let caller = app.clone();
+        let worker = app.clone();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        caller.run_on_java_main_thread(Box::new(move || {
+            let result = (|| -> Result<T, jni::errors::Error> {
+                let vm =
+                    unsafe { jni::JavaVM::from_raw(worker.vm_as_ptr() as *mut jni::sys::JavaVM) };
+                vm.attach_current_thread(|env| {
+                    let outcome = call(env);
+                    // A failed FindClass/method call leaves a pending Java
+                    // exception on the main thread. Describe and clear it so
+                    // it cannot surface on an unrelated frame later.
+                    if env.exception_check() {
+                        env.exception_describe();
+                        env.exception_clear();
+                    }
+                    outcome
+                })
+            })();
+            if let Err(error) = &result {
+                log::error!("JNI call to the Android audio player failed: {error:?}");
+            }
+            let _ = sender.send(result.ok());
         }));
-        outcome.ok().flatten()
+        // Never block the UI forever if the Java looper is shutting down.
+        receiver
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .ok()
+            .flatten()
     }
 
     pub(super) struct Backend {
@@ -39,20 +69,28 @@ mod android {
 
         pub(super) fn open(&self, path: &Path) -> Result<(), String> {
             let path = path.to_string_lossy().into_owned();
-            let opened = with_env(self.app.as_ref(), |env| {
+            let error = with_env(self.app.as_ref(), move |env| {
                 let value = env.new_string(path)?;
-                env.call_static_method(
-                    jni_str!("com/chordairust/app/AudioPlayer"),
-                    jni_str!("open"),
-                    jni_sig!("(Ljava/lang/String;)Z"),
-                    &[JValue::from(&value)],
-                )?
-                .z()
+                let returned = env
+                    .call_static_method(
+                        jni_str!("com/chordairust/app/AudioPlayer"),
+                        jni_str!("open"),
+                        jni_sig!("(Ljava/lang/String;)Ljava/lang/String;"),
+                        &[JValue::from(&value)],
+                    )?
+                    .l()?;
+                if returned.as_raw().is_null() {
+                    return Ok(None);
+                }
+                let string = unsafe { jni::objects::JString::from_raw(env, returned.as_raw()) };
+                Ok(Some(string.try_to_string(env)?))
             });
-            if opened == Some(true) {
-                Ok(())
-            } else {
-                Err("Android could not open that audio file".to_string())
+            match error {
+                Some(None) => Ok(()),
+                Some(Some(message)) => {
+                    Err(format!("Android could not open that audio file: {message}"))
+                }
+                None => Err("Android could not reach the audio player".to_string()),
             }
         }
 
@@ -104,7 +142,7 @@ mod android {
 
         pub(super) fn seek(&self, seconds: f32) {
             let milliseconds = (seconds.max(0.0) * 1000.0) as i32;
-            let _ = with_env(self.app.as_ref(), |env| {
+            let _ = with_env(self.app.as_ref(), move |env| {
                 env.call_static_method(
                     jni_str!("com/chordairust/app/AudioPlayer"),
                     jni_str!("seekTo"),

@@ -2,6 +2,8 @@ package com.chordairust.app;
 
 import android.media.MediaPlayer;
 
+import java.io.File;
+
 /**
  * Playback control for the Rust UI. All state is static and synchronised so the
  * JNI calls coming from Rust frames cannot race each other.
@@ -12,17 +14,36 @@ public final class AudioPlayer {
     private AudioPlayer() {
     }
 
-    public static synchronized boolean open(String path) {
+    /** Returns null on success, or a short reason the UI can show to the user. */
+    public static synchronized String open(String path) {
         stop();
+        File file = new File(path);
+        if (!file.exists()) {
+            return "the file no longer exists";
+        }
+        if (!file.canRead()) {
+            return "the file cannot be read";
+        }
+        if (file.length() == 0) {
+            return "the file is empty";
+        }
+
+        MediaPlayer media = new MediaPlayer();
         try {
-            MediaPlayer media = new MediaPlayer();
-            media.setDataSource(path);
+            media.setDataSource(file.getAbsolutePath());
             media.prepare();
             player = media;
-            return true;
+            return null;
         } catch (Exception error) {
+            try {
+                media.release();
+            } catch (Exception ignored) {
+            }
             player = null;
-            return false;
+            String detail = error.getMessage();
+            return detail == null || detail.isEmpty()
+                    ? error.getClass().getSimpleName()
+                    : detail;
         }
     }
 
@@ -85,15 +106,17 @@ public final class AudioPlayer {
     }
 
     public static synchronized void stop() {
-        if (player != null) {
-            try {
-                if (player.isPlaying()) {
-                    player.stop();
-                }
-                player.release();
-            } catch (Exception ignored) {
-            }
-            player = null;
+        if (player == null) {
+            return;
         }
+        try {
+            player.reset();
+        } catch (Exception ignored) {
+        }
+        try {
+            player.release();
+        } catch (Exception ignored) {
+        }
+        player = null;
     }
 }

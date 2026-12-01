@@ -8,6 +8,25 @@ pub struct Chord {
     pub notes: Vec<String>,
 }
 
+/// How detailed the detected chord labels should be.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ChordComplexity {
+    /// Major and minor triads only — easier to read while learning a song.
+    Basic,
+    /// Triads plus sevenths, suspended, diminished, augmented and sixth chords.
+    #[default]
+    Precise,
+}
+
+impl ChordComplexity {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Basic => "Basic",
+            Self::Precise => "Precise",
+        }
+    }
+}
+
 /// A key from the APK's `keys_list.json`, including its diatonic chords.
 #[derive(Debug, Clone, Deserialize)]
 pub struct KeyInfo {
@@ -43,5 +62,9 @@ pub struct Analysis {
     /// Time in seconds of the first detected beat, used to draw a beat grid.
     #[serde(default)]
     pub beat_phase: Option<f32>,
+    /// Chord vocabulary used for this analysis, so a changed setting can
+    /// trigger a re-analysis when the song is opened again.
+    #[serde(default)]
+    pub complexity: ChordComplexity,
     pub duration: f32,
 }

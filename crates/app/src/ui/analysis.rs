@@ -1,18 +1,20 @@
-//! The song view: key and tempo, the chord timeline, live chord diagrams and the
-//! chord progression. This is the screen the original app opens a song into.
+//! The song view: key and tempo, playback controls, and a beat-synced timeline
+//! with the chords overlaid exactly where they enter. This is the screen the
+//! original app opens a song into.
 
-use chordai_core::dictionary::{self, Fingering};
+use chordai_core::analysis::ChordComplexity;
 use chordai_core::library::LibraryEntry;
 use chordai_core::theory::{Analysis, ChordSegment};
 use eframe::egui::{
-    self, Align, Align2, CornerRadius, Layout, Pos2, Rect, RichText, Sense, Stroke, StrokeKind,
-    Vec2,
+    self, Align, Align2, CornerRadius, Layout, Pos2, Rect, RichText, Sense, Stroke, Vec2,
 };
 
 use crate::app::ChordaiApp;
 use crate::ui::theme::{self, Icon};
 
-const PX_PER_SECOND: f32 = 6.0;
+/// One beat is always this wide, so the timeline scrolls at a uniform musical
+/// speed instead of stretching to fit the whole song.
+const PX_PER_BEAT: f32 = 42.0;
 const TIMELINE_HEIGHT: f32 = 168.0;
 
 pub fn show(app: &mut ChordaiApp, ui: &mut egui::Ui) {
@@ -41,32 +43,26 @@ pub fn show(app: &mut ChordaiApp, ui: &mut egui::Ui) {
     };
 
     meta_card(ui, &analysis);
-    ui.add_space(10.0);
+    ui.add_space(8.0);
+    detail_toggle(app, ui);
+    ui.add_space(8.0);
     play_bar(app, ui, &entry, &analysis);
     ui.add_space(12.0);
 
-    if let Some(time) = timeline(
-        ui,
-        &analysis,
-        &app.waveform,
-        app.cursor_time,
-        app.waveform_pending(),
-        &mut app.snap_to_beat,
-    ) {
+    // Read whole-app helpers first: they borrow `app` as a whole, which would
+    // conflict with the timeline's field-level mutable borrows below.
+    let cursor = app.cursor_time;
+    let pending = app.waveform_pending();
+    let mut state = TimelineState {
+        snap: &mut app.snap_to_beat,
+        scroll: &mut app.timeline_scroll,
+        follow: &mut app.follow_cursor,
+        playing: app.player.is_playing(),
+    };
+    let clicked = timeline(ui, &analysis, &app.waveform, cursor, pending, &mut state);
+    if let Some(time) = clicked {
         app.seek_playback(time);
     }
-    ui.add_space(16.0);
-
-    let cursor = app.cursor_time.unwrap_or(0.0);
-    let current = current_segment(&analysis, cursor);
-    let current_chord = current.map(|segment| segment.chord.clone());
-    if let Some(chord) = current_chord.clone() {
-        app.selected_chord = Some(chord);
-    }
-    chord_row(app, ui, &analysis, current_chord.as_deref());
-    ui.add_space(18.0);
-
-    progression(app, ui, &analysis);
 
     // The analysis lives in `app` for persistence, so put it back after the frame.
     app.analysis = Some(analysis);
@@ -195,34 +191,78 @@ fn key_label(key: &str) -> String {
     }
 }
 
-fn play_bar(app: &mut ChordaiApp, ui: &mut egui::Ui, entry: &LibraryEntry, analysis: &Analysis) {
+/// The Basic / Precise switch belongs next to the chords it changes, so it is
+/// shown on the song screen as well as in About. Switching re-analyses the song.
+fn detail_toggle(app: &mut ChordaiApp, ui: &mut egui::Ui) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        theme::caption(ui, "Chord detail");
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let precise = theme::segment_button(
+                ui,
+                "Precise",
+                app.complexity == ChordComplexity::Precise,
+                82.0,
+            );
+            ui.add_space(6.0);
+            let basic =
+                theme::segment_button(ui, "Basic", app.complexity == ChordComplexity::Basic, 70.0);
+            if basic.clicked() {
+                app.set_complexity(ChordComplexity::Basic);
+            }
+            if precise.clicked() {
+                app.set_complexity(ChordComplexity::Precise);
+            }
+        });
+    });
+}
+
+fn play_bar(app: &mut ChordaiApp, ui: &mut egui::Ui, _entry: &LibraryEntry, analysis: &Analysis) {
     let playing = app.player.is_playing();
     ui.horizontal(|ui| {
-        if theme::primary_button(ui, if playing { "Pause" } else { "Play" }, 106.0).clicked() {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        let back = theme::icon_button_sized(ui, Icon::SkipBack, theme::CREAM, 40.0)
+            .on_hover_text("Back 10 seconds");
+        let toggle = theme::icon_button_sized(
+            ui,
+            if playing { Icon::Pause } else { Icon::Play },
+            theme::CREAM,
+            48.0,
+        )
+        .on_hover_text(if playing { "Pause" } else { "Play" });
+        let forward = theme::icon_button_sized(ui, Icon::SkipForward, theme::CREAM, 40.0)
+            .on_hover_text("Forward 10 seconds");
+        if back.clicked() {
+            let from = app.cursor_time.unwrap_or(0.0) - 10.0;
+            app.seek_playback(from.max(0.0));
+        }
+        if toggle.clicked() {
             app.toggle_play();
         }
-        ui.add_space(10.0);
-        ui.vertical(|ui| {
-            ui.spacing_mut().item_spacing.y = 0.0;
-            let cursor = app.cursor_time.unwrap_or(0.0).min(analysis.duration);
-            ui.label(
-                RichText::new(format!(
-                    "{} / {}",
-                    theme::format_time(cursor),
-                    theme::format_time(analysis.duration)
-                ))
-                .font(theme::medium(13.5))
-                .color(theme::INK),
-            );
-            ui.add(
-                egui::Label::new(
-                    RichText::new(&entry.title)
-                        .font(theme::regular(11.5))
-                        .color(theme::MUTED),
-                )
-                .truncate(),
-            );
-        });
+        if forward.clicked() {
+            let from = app.cursor_time.unwrap_or(0.0) + 10.0;
+            app.seek_playback(from.min(analysis.duration));
+        }
+        ui.add_space(8.0);
+        ui.label(
+            RichText::new(theme::format_time(app.cursor_time.unwrap_or(0.0)))
+                .font(theme::regular(12.0))
+                .color(theme::MUTED),
+        );
+        let mut position = app.cursor_time.unwrap_or(0.0).clamp(0.0, analysis.duration);
+        let before = position;
+        ui.add_sized(
+            [ui.available_width().max(60.0), 20.0],
+            egui::Slider::new(&mut position, 0.0..=analysis.duration.max(0.1)).show_value(false),
+        );
+        if (position - before).abs() > 1e-3 {
+            app.seek_playback(position);
+        }
+        ui.label(
+            RichText::new(theme::format_time(analysis.duration))
+                .font(theme::regular(12.0))
+                .color(theme::MUTED),
+        );
     });
 }
 
@@ -236,6 +276,14 @@ fn snap_time(time: f32, analysis: &Analysis) -> f32 {
     (phase + ((time - phase) / period).round() * period).max(0.0)
 }
 
+/// Mutable timeline state, grouped so the draw helper stays readable.
+struct TimelineState<'a> {
+    snap: &'a mut bool,
+    scroll: &'a mut f32,
+    follow: &'a mut bool,
+    playing: bool,
+}
+
 /// The scrolling timeline. Returns a new cursor time when the user taps it.
 fn timeline(
     ui: &mut egui::Ui,
@@ -243,17 +291,26 @@ fn timeline(
     waveform: &[f32],
     cursor: Option<f32>,
     waveform_pending: bool,
-    snap: &mut bool,
+    state: &mut TimelineState<'_>,
 ) -> Option<f32> {
     let mut clicked = None;
+    let beat_period = analysis
+        .bpm
+        .filter(|bpm| *bpm > 0.0)
+        .map(|bpm| 60.0 / bpm)
+        .unwrap_or(1.0);
     theme::card(ui, |ui| {
         ui.horizontal(|ui| {
             theme::section(ui, "Timeline");
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if analysis.bpm.is_some() {
-                    let label = if *snap { "Snap: beat" } else { "Snap: off" };
+                    let label = if *state.snap {
+                        "Snap: beat"
+                    } else {
+                        "Snap: off"
+                    };
                     if theme::quiet_button(ui, label, theme::CREAM).clicked() {
-                        *snap = !*snap;
+                        *state.snap = !*state.snap;
                     }
                 } else {
                     theme::caption(ui, "Tap to move");
@@ -264,13 +321,22 @@ fn timeline(
 
         let viewport = ui.available_width().max(120.0);
         let duration = analysis.duration.max(1.0);
-        // Fit short songs; cap long ones at three screens so the overview stays useful.
-        let content = (duration * PX_PER_SECOND).max(viewport).min(viewport * 3.0);
+        let content = (duration / beat_period * PX_PER_BEAT).max(viewport);
         let scrollable = content > viewport + 0.5;
-        egui::ScrollArea::horizontal()
+        // Follow the playhead while playing, and jump to it once after a seek.
+        // At all other times keep whatever the user swiped to, so the timeline
+        // never snaps back under their finger.
+        let desired = if state.playing || *state.follow {
+            let cursor_x = cursor.unwrap_or(0.0) / beat_period * PX_PER_BEAT;
+            (cursor_x - viewport * 0.35).clamp(0.0, (content - viewport).max(0.0))
+        } else {
+            *state.scroll
+        };
+        let scroll_state = egui::ScrollArea::horizontal()
             .id_salt("chord_timeline")
             .auto_shrink([false, false])
             .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
+            .scroll_offset(Vec2::new(desired, 0.0))
             .show(ui, |ui| {
                 let (rect, response) =
                     ui.allocate_exact_size(Vec2::new(content, TIMELINE_HEIGHT), Sense::click());
@@ -283,7 +349,7 @@ fn timeline(
 
                 // Chord names sit above the waveform, exactly as in the original.
                 for segment in &analysis.segments {
-                    let (start, end) = if *snap {
+                    let (start, end) = if *state.snap {
                         (
                             snap_time(segment.start, analysis),
                             snap_time(segment.end, analysis),
@@ -291,8 +357,8 @@ fn timeline(
                     } else {
                         (segment.start, segment.end)
                     };
-                    let x0 = rect.left() + (start / duration) * rect.width();
-                    let x1 = rect.left() + (end / duration) * rect.width();
+                    let x0 = rect.left() + (start / beat_period) * PX_PER_BEAT;
+                    let x1 = rect.left() + (end / beat_period) * PX_PER_BEAT;
                     let width = (x1 - x0) - 3.0;
                     if width < 8.0 {
                         continue;
@@ -311,12 +377,18 @@ fn timeline(
                             theme::CREAM.gamma_multiply(0.82)
                         },
                     );
+                    painter.line_segment(
+                        [Pos2::new(x0, pill.bottom()), Pos2::new(x0, well_top)],
+                        Stroke::new(1.0, theme::CREAM.gamma_multiply(0.45)),
+                    );
                     if width >= 26.0 {
                         let label =
-                            clip_text(ui, &segment.chord, theme::semibold(12.5), width - 8.0);
+                            clip_text(ui, &segment.chord, theme::semibold(12.5), width - 14.0);
+                        // Left-align on the entry point instead of centring in
+                        // the pill: the name reads exactly where the chord hits.
                         painter.text(
-                            pill.center(),
-                            Align2::CENTER_CENTER,
+                            Pos2::new(x0 + 6.0, pill.center().y),
+                            Align2::LEFT_CENTER,
                             label,
                             theme::semibold(12.5),
                             theme::NAVY,
@@ -330,25 +402,44 @@ fn timeline(
                 );
                 painter.rect_filled(well, CornerRadius::same(10), theme::BG_DEEP);
 
+                // A small marker where each chord enters the waveform. It sits
+                // on top of the waveform so the overlay is unambiguous.
+                for segment in &analysis.segments {
+                    let (start, _) = if *state.snap {
+                        (
+                            snap_time(segment.start, analysis),
+                            snap_time(segment.end, analysis),
+                        )
+                    } else {
+                        (segment.start, segment.end)
+                    };
+                    let x = rect.left() + (start / beat_period) * PX_PER_BEAT;
+                    if x < well.left() + 4.0 || x > well.right() - 4.0 {
+                        continue;
+                    }
+                    painter.add(egui::Shape::convex_polygon(
+                        vec![
+                            Pos2::new(x - 4.0, well.top()),
+                            Pos2::new(x + 4.0, well.top()),
+                            Pos2::new(x, well.top() + 6.0),
+                        ],
+                        theme::CREAM.gamma_multiply(0.9),
+                        Stroke::NONE,
+                    ));
+                }
+
                 // Beat grid: faint beat lines, brighter bar lines. The phase
                 // comes from the onset envelope, so it is approximate.
-                if let Some(bpm) = analysis.bpm
-                    && bpm > 0.0
-                {
-                    let period = 60.0 / bpm;
+                if analysis.bpm.is_some() {
+                    let period = beat_period;
                     let phase = analysis.beat_phase.unwrap_or(0.0).rem_euclid(period);
-                    let stride = if period / duration * rect.width() < 14.0 {
-                        4
-                    } else {
-                        1
-                    };
                     let mut index = 0usize;
                     loop {
                         let time = phase + index as f32 * period;
                         if time > duration {
                             break;
                         }
-                        let x = rect.left() + (time / duration) * rect.width();
+                        let x = rect.left() + (time / period) * PX_PER_BEAT;
                         let color = if index.is_multiple_of(4) {
                             theme::CREAM.gamma_multiply(0.22)
                         } else {
@@ -358,7 +449,7 @@ fn timeline(
                             [Pos2::new(x, well.top()), Pos2::new(x, well.bottom())],
                             Stroke::new(1.0, color),
                         );
-                        index += stride;
+                        index += 1;
                     }
                 }
 
@@ -395,7 +486,7 @@ fn timeline(
                 let tick = tick_step(duration, rect.width());
                 let mut time = 0.0;
                 while time <= duration + 0.01 {
-                    let x = rect.left() + (time / duration) * rect.width();
+                    let x = rect.left() + (time / beat_period) * PX_PER_BEAT;
                     painter.line_segment(
                         [
                             Pos2::new(x, well_bottom + 1.0),
@@ -414,7 +505,7 @@ fn timeline(
                 }
 
                 if let Some(cursor) = cursor {
-                    let x = rect.left() + (cursor.clamp(0.0, duration) / duration) * rect.width();
+                    let x = rect.left() + (cursor.clamp(0.0, duration) / beat_period) * PX_PER_BEAT;
                     painter.line_segment(
                         [
                             Pos2::new(x, well_top - 2.0),
@@ -440,10 +531,15 @@ fn timeline(
                 if response.clicked()
                     && let Some(position) = response.interact_pointer_pos()
                 {
-                    let fraction = ((position.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
-                    clicked = Some(fraction * duration);
+                    let time = (position.x - rect.left()) / PX_PER_BEAT * beat_period;
+                    clicked = Some(time.clamp(0.0, duration));
                 }
-            });
+            })
+            .state;
+        *state.scroll = scroll_state.clamped_offset().x;
+        if !state.playing {
+            *state.follow = false;
+        }
         ui.add_space(2.0);
         theme::caption(
             ui,
@@ -466,190 +562,6 @@ fn tick_step(duration: f32, width: f32) -> f32 {
 }
 
 /// Three chord diagrams: the chord under the cursor and the two that follow it.
-fn chord_row(app: &mut ChordaiApp, ui: &mut egui::Ui, analysis: &Analysis, current: Option<&str>) {
-    let cursor = app.cursor_time.unwrap_or(0.0);
-    let shown = upcoming_chords(analysis, cursor, current);
-    if shown.is_empty() {
-        return;
-    }
-
-    ui.horizontal(|ui| {
-        theme::section(ui, "Chord shapes");
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if theme::quiet_button(ui, "Dictionary", theme::CREAM).clicked() {
-                if let Some(chord) = shown.first() {
-                    app.selected_chord = Some(chord.clone());
-                }
-                app.screen = crate::app::Screen::Dictionary;
-            }
-        });
-    });
-    ui.add_space(8.0);
-
-    let instrument = app.instrument.clone();
-    let open_notes = theme::tuning_notes(&instrument);
-    let gap = 10.0;
-    let width = ((ui.available_width() - 2.0 * gap) / 3.0).max(74.0);
-    let mut open: Option<String> = None;
-
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = gap;
-        for chord in &shown {
-            let fingering = dictionary::fingering(chord, &instrument);
-            let response = chord_card(
-                ui,
-                Vec2::new(width, 190.0),
-                chord,
-                fingering.as_ref(),
-                &open_notes,
-            );
-            if response.clicked() {
-                open = Some(chord.clone());
-            }
-        }
-    });
-
-    if let Some(chord) = open {
-        app.selected_chord = Some(chord);
-        app.screen = crate::app::Screen::Dictionary;
-    }
-}
-
-fn chord_card(
-    ui: &mut egui::Ui,
-    size: Vec2,
-    chord: &str,
-    fingering: Option<&Fingering>,
-    open_notes: &[String],
-) -> egui::Response {
-    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
-    let painter = ui.painter();
-    painter.rect_filled(rect, CornerRadius::same(16), theme::SURFACE);
-    painter.rect_stroke(
-        rect,
-        CornerRadius::same(16),
-        Stroke::new(
-            1.0,
-            if response.hovered() {
-                theme::CREAM.gamma_multiply(0.55)
-            } else {
-                theme::LINE
-            },
-        ),
-        StrokeKind::Inside,
-    );
-    painter.text(
-        Pos2::new(rect.center().x, rect.top() + 22.0),
-        Align2::CENTER_CENTER,
-        chord,
-        theme::semibold(19.0),
-        theme::CREAM,
-    );
-    let board = Rect::from_min_max(
-        Pos2::new(rect.left() + 10.0, rect.top() + 46.0),
-        Pos2::new(rect.right() - 10.0, rect.bottom() - 12.0),
-    );
-    theme::draw_fretboard(painter, board, fingering, open_notes);
-    response
-}
-
-fn progression(app: &mut ChordaiApp, ui: &mut egui::Ui, analysis: &Analysis) {
-    ui.horizontal(|ui| {
-        theme::section(ui, "Progression");
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            theme::caption(ui, format!("{} changes", analysis.segments.len()));
-        });
-    });
-    ui.add_space(8.0);
-
-    let mut seek: Option<f32> = None;
-    theme::card(ui, |ui| {
-        if analysis.segments.is_empty() {
-            theme::body(ui, "No chord changes were found in this track.");
-            return;
-        }
-        let shown = analysis.segments.len().min(48);
-        for (index, segment) in analysis.segments.iter().take(shown).enumerate() {
-            if index > 0 {
-                theme::divider(ui);
-            }
-            let response = row(ui, segment);
-            if response.clicked() {
-                seek = Some(segment.start);
-            }
-        }
-        if analysis.segments.len() > shown {
-            ui.add_space(8.0);
-            theme::caption(
-                ui,
-                format!(
-                    "and {} more changes — tap the timeline to reach them",
-                    analysis.segments.len() - shown
-                ),
-            );
-        }
-    });
-
-    if let Some(time) = seek {
-        app.cursor_time = Some(time);
-        if let Some(segment) = current_segment(analysis, time) {
-            app.selected_chord = Some(segment.chord.clone());
-        }
-    }
-}
-
-fn row(ui: &mut egui::Ui, segment: &ChordSegment) -> egui::Response {
-    let width = ui.available_width();
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 40.0), Sense::click());
-    let painter = ui.painter();
-    if response.hovered() {
-        painter.rect_filled(rect, CornerRadius::same(10), theme::SURFACE_2);
-    }
-    painter.text(
-        Pos2::new(rect.left() + 4.0, rect.center().y),
-        Align2::LEFT_CENTER,
-        theme::format_time(segment.start),
-        theme::regular(12.0),
-        theme::MUTED,
-    );
-    painter.text(
-        Pos2::new(rect.left() + 62.0, rect.center().y),
-        Align2::LEFT_CENTER,
-        &segment.chord,
-        theme::semibold(15.0),
-        theme::CREAM,
-    );
-
-    let track_left = rect.left() + 118.0;
-    let track_right = rect.right() - 54.0;
-    if track_right > track_left {
-        let track = Rect::from_min_max(
-            Pos2::new(track_left, rect.center().y - 2.0),
-            Pos2::new(track_right, rect.center().y + 2.0),
-        );
-        painter.rect_filled(track, CornerRadius::same(2), theme::SURFACE_3);
-        let filled = Rect::from_min_max(
-            track.min,
-            Pos2::new(
-                track.left() + track.width() * segment.confidence.clamp(0.0, 1.0),
-                track.max.y,
-            ),
-        );
-        painter.rect_filled(filled, CornerRadius::same(2), theme::CREAM_DIM);
-    }
-
-    painter.text(
-        Pos2::new(rect.right() - 4.0, rect.center().y),
-        Align2::RIGHT_CENTER,
-        format!("{:.0}s", (segment.end - segment.start).max(0.0)),
-        theme::regular(11.5),
-        theme::MUTED,
-    );
-    response
-}
-
-/// Index of the segment at `time`. Trailing silence belongs to the last
-/// segment, not to the one that started the song.
 fn segment_index_at(analysis: &Analysis, time: f32) -> Option<usize> {
     analysis
         .segments
@@ -664,11 +576,13 @@ fn segment_index_at(analysis: &Analysis, time: f32) -> Option<usize> {
         })
 }
 
+#[allow(dead_code)]
 fn current_segment(analysis: &Analysis, time: f32) -> Option<&ChordSegment> {
     segment_index_at(analysis, time).and_then(|index| analysis.segments.get(index))
 }
 
 /// The current chord followed by the next distinct chords, in play order.
+#[allow(dead_code)]
 fn upcoming_chords(analysis: &Analysis, time: f32, current: Option<&str>) -> Vec<String> {
     let start = segment_index_at(analysis, time).unwrap_or(0);
     let mut chords: Vec<String> = Vec::new();

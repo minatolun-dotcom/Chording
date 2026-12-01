@@ -106,20 +106,19 @@ fn silent_audio_has_no_beat_phase() {
 
 #[test]
 fn complexity_changes_chord_labels() {
-    let audio = sine_mix(&[261.63, 329.63, 392.00, 493.88], 3.0);
+    // C6 has a sixth: the reference app's basic vocabulary keeps the major
+    // triad, while the precise vocabulary names the sixth.
+    let audio = sine_mix(&[261.63, 329.63, 392.00, 440.00], 3.0);
     let basic = analyze_with(&audio, ChordComplexity::Basic);
     let precise = analyze_with(&audio, ChordComplexity::Precise);
     assert!(!basic.segments.is_empty());
+    assert_eq!(basic.complexity, ChordComplexity::Basic);
+    assert_eq!(precise.complexity, ChordComplexity::Precise);
     assert!(
         basic
             .segments
             .iter()
-            .all(|segment| !segment.chord.contains('7'))
+            .all(|segment| !segment.chord.contains('6'))
     );
-    assert!(
-        precise
-            .segments
-            .iter()
-            .any(|segment| segment.chord == "CM7")
-    );
+    assert!(precise.segments.iter().any(|segment| segment.chord == "C6"));
 }

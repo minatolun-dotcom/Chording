@@ -25,7 +25,10 @@ struct Template {
     suffix: &'static str,
 }
 
-const BASIC_TEMPLATES: [Template; 2] = [
+/// The reference app's `basic_list` resource: major/minor triads, dominant and
+/// major sevenths, diminished, augmented, suspended and half-diminished.
+/// `Precise` adds the remaining extensions (sus2, sixths, minor sevenths).
+const BASIC_TEMPLATES: [Template; 8] = [
     Template {
         intervals: &[0, 4, 7],
         suffix: "",
@@ -33,6 +36,30 @@ const BASIC_TEMPLATES: [Template; 2] = [
     Template {
         intervals: &[0, 3, 7],
         suffix: "m",
+    },
+    Template {
+        intervals: &[0, 4, 7, 10],
+        suffix: "7",
+    },
+    Template {
+        intervals: &[0, 4, 7, 11],
+        suffix: "M7",
+    },
+    Template {
+        intervals: &[0, 3, 6],
+        suffix: "dim",
+    },
+    Template {
+        intervals: &[0, 4, 8],
+        suffix: "aug",
+    },
+    Template {
+        intervals: &[0, 5, 7],
+        suffix: "sus4",
+    },
+    Template {
+        intervals: &[0, 3, 6, 10],
+        suffix: "m7b5",
     },
 ];
 
@@ -259,38 +286,54 @@ mod tests {
     }
 
     #[test]
-    fn complexity_controls_seventh_and_extended_labels() {
-        let mut seventh = [0.0f32; 12];
-        for interval in [0, 4, 7, 11] {
-            seventh[interval] = 1.0;
-        }
-        let norm = seventh.iter().map(|v| v * v).sum::<f32>().sqrt();
-        let seventh = seventh.map(|value| value / norm);
-
-        let chroma = |frame: [f32; 12]| Chroma {
-            frames: vec![frame; 20],
-            hop_seconds: 0.02,
+    fn complexity_controls_extended_labels() {
+        let chroma = |intervals: &[usize], value: f32| {
+            let mut frame = [0.0f32; 12];
+            for interval in intervals {
+                frame[*interval] = value;
+            }
+            let norm = frame.iter().map(|v| v * v).sum::<f32>().sqrt();
+            Chroma {
+                frames: vec![frame.map(|value| value / norm); 20],
+                hop_seconds: 0.02,
+            }
         };
-        let basic = detect_with(&chroma(seventh), ChordComplexity::Basic);
-        assert!(basic.iter().all(|segment| segment.chord != "CM7"));
-        let precise = detect_with(&chroma(seventh), ChordComplexity::Precise);
+        let label = |intervals: &[usize], complexity| {
+            let frames = chroma(intervals, 1.0);
+            detect_with(&frames, complexity)
+                .first()
+                .map(|segment| segment.chord.as_str().to_string())
+        };
+
+        // Both vocabularies know the reference app's basic chord types.
         assert_eq!(
-            precise.first().map(|segment| segment.chord.as_str()),
+            label(&[0, 4, 7, 11], ChordComplexity::Basic).as_deref(),
+            Some("CM7")
+        );
+        assert_eq!(
+            label(&[0, 4, 7, 11], ChordComplexity::Precise).as_deref(),
             Some("CM7")
         );
 
-        let mut suspended = [0.0f32; 12];
-        for interval in [0, 2, 7] {
-            suspended[interval] = 1.0;
-        }
-        let norm = suspended.iter().map(|v| v * v).sum::<f32>().sqrt();
-        let suspended = suspended.map(|value| value / norm);
-        let precise = detect_with(&chroma(suspended), ChordComplexity::Precise);
+        // A sus2 is a sus4 from another root, so the basic vocabulary keeps a
+        // valid sus4 spelling while the precise one can name it Csus2.
         assert_eq!(
-            precise.first().map(|segment| segment.chord.as_str()),
+            label(&[0, 2, 7], ChordComplexity::Precise).as_deref(),
             Some("Csus2")
         );
-        assert!(detect_with(&chroma(suspended), ChordComplexity::Basic).is_empty());
+        assert_eq!(
+            label(&[0, 2, 7], ChordComplexity::Basic).as_deref(),
+            Some("Gsus4")
+        );
+        // Sixths are precise-only: basic falls back to the major triad.
+        assert_eq!(
+            label(&[0, 4, 7, 9], ChordComplexity::Precise).as_deref(),
+            Some("C6")
+        );
+        assert_eq!(
+            label(&[0, 4, 7, 9], ChordComplexity::Basic).as_deref(),
+            Some("C")
+        );
     }
 
     #[test]
