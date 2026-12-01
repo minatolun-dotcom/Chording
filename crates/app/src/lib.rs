@@ -1,28 +1,10 @@
-use eframe::egui;
+pub mod app;
+pub mod ui;
+
+pub use app::ChordaiApp;
 
 #[cfg(target_os = "android")]
 use winit::platform::android::activity::AndroidApp;
-
-pub struct ChordaiApp {
-    #[cfg(target_os = "android")]
-    pub android_app: Option<AndroidApp>,
-}
-
-impl ChordaiApp {
-    fn new(#[cfg(target_os = "android")] android_app: Option<AndroidApp>) -> Self {
-        Self {
-            #[cfg(target_os = "android")]
-            android_app,
-        }
-    }
-}
-
-impl eframe::App for ChordaiApp {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        ui.heading("Chord ai RS");
-        ui.label("Chords, key and BPM from any song.");
-    }
-}
 
 #[cfg(target_os = "android")]
 #[unsafe(no_mangle)]
