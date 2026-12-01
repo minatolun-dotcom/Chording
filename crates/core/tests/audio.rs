@@ -35,6 +35,22 @@ fn decodes_mono_wav_to_44100_pcm() {
 }
 
 #[test]
+fn decodes_common_compressed_formats() {
+    let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    for name in ["tone.mp3", "tone.m4a"] {
+        let path = fixtures.join(name);
+        let audio = decode(&path).unwrap_or_else(|error| panic!("{name}: {error}"));
+        assert_eq!(audio.sample_rate, 44100, "{name}");
+        assert!(!audio.samples.is_empty(), "{name}");
+        assert!(
+            (audio.duration - 1.0).abs() < 0.1,
+            "{name}: {}",
+            audio.duration
+        );
+    }
+}
+
+#[test]
 fn corrupt_file_is_error() {
     let path = test_path("corrupt.wav");
     std::fs::write(&path, b"this is not audio").unwrap();

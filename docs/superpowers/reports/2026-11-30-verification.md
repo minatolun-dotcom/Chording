@@ -9,7 +9,7 @@ Plan: `docs/superpowers/plans/2026-11-30-chordai-rust-android.md`
 | --- | --- | --- |
 | Formatting | `cargo fmt --all -- --check` | PASS |
 | Lints | `cargo clippy --workspace --all-targets -- -D warnings` | PASS |
-| Tests | `cargo test --workspace` | PASS (35 tests, 1 ignored) |
+| Tests | `cargo test --workspace` | PASS (36 tests, 1 ignored) |
 | Headless UI preview | `CHORDAI_PREVIEW_DIR=/tmp/chordai-previews cargo test -p chordai-app render_screens -- --ignored` | PASS (14 PPM screenshots) |
 | Android release APK | `cargo apk2 build --release -p chordai-app --lib` | PASS |
 | APK manifest | `aapt2 dump badging target/release/apk/chordai-rs.apk` | PASS |
@@ -21,7 +21,7 @@ Test suites:
 | `chordai-app` unit tests (rows, screen smoke, picker path, flat roots, chord coverage, trailing silence) | 6 |
 | `chordai-core` unit tests (detector labels, incomplete chords, smoothing, sevenths) | 4 |
 | `chordai-core::analysis` | 5 |
-| `chordai-core::audio` | 3 |
+| `chordai-core::audio` | 4 (WAV, MP3, M4A, corrupt file) |
 | `chordai-core::chroma` | 2 |
 | `chordai-core::dictionary` | 4 |
 | `chordai-core::library` | 6 |
@@ -51,6 +51,16 @@ A review of the phone-first UI work found four issues, all fixed:
   matching the library scanner, so a download no longer triggers "inbox empty".
 - **Trailing silence.** The timeline and chord cards use the last segment after
   the final chord ends instead of jumping back to the first chord.
+
+## Decode fix (0.2.1)
+
+A device report of `Could not decode audio: unsupported feature: core (probe):
+no suitable format reader found` was reproduced locally with MP3 and M4A files.
+Symphonia's default features omit MP3/MPA, AAC, ALAC and MP4, and `audio::decode`
+relies on content probing with an empty `Hint`, so no reader was registered for
+those containers. The fix enables `mpa`, `aac`, `alac`, `isomp4` and `aiff` and
+adds committed 1-second sine fixtures plus a test that decodes both MP3 and M4A.
+Opus/WebM and WMA are not supported by symphonia and are documented as such.
 
 ## APK facts
 

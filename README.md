@@ -15,6 +15,7 @@ behaviour. Nothing from it is loaded at runtime.
 - Key and BPM detection
 - Chord dictionary with generated guitar/other fingerings and fretboard diagrams
 - URL import: direct audio URLs, YouTube, and SoundCloud
+- Local and downloaded audio in MP3, M4A/AAC, WAV, FLAC, OGG and AIFF
 - Android file picker (SAF) and a desktop file picker
 - A persistent library (`library.json`, `audio/`, `analyses/`)
 - A dark navy / cream mobile UI modelled on Chordai: bottom tabs, waveform
@@ -165,6 +166,8 @@ release builds installable. Replace the signing configuration in
 
 - Analysis is tuned for synthetic tests and short clips; real-music thresholds may
   need adjustment.
+- Opus/WebM and WMA are not supported by symphonia; convert them to MP3 or M4A
+  before importing.
 - YouTube and SoundCloud resolution depends on those services and on network
   access. A direct audio URL is the reliable fallback.
 - Android target 35 blocks cleartext HTTP, so use `https://` direct URLs (the
