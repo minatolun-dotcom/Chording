@@ -41,7 +41,9 @@ pub fn show(app: &mut ChordaiApp, ui: &mut egui::Ui) {
     };
 
     meta_card(ui, &analysis);
-    ui.add_space(14.0);
+    ui.add_space(10.0);
+    play_bar(app, ui, &entry, &analysis);
+    ui.add_space(12.0);
 
     if let Some(time) = timeline(
         ui,
@@ -49,8 +51,9 @@ pub fn show(app: &mut ChordaiApp, ui: &mut egui::Ui) {
         &app.waveform,
         app.cursor_time,
         app.waveform_pending(),
+        &mut app.snap_to_beat,
     ) {
-        app.cursor_time = Some(time);
+        app.seek_playback(time);
     }
     ui.add_space(16.0);
 
@@ -192,6 +195,47 @@ fn key_label(key: &str) -> String {
     }
 }
 
+fn play_bar(app: &mut ChordaiApp, ui: &mut egui::Ui, entry: &LibraryEntry, analysis: &Analysis) {
+    let playing = app.player.is_playing();
+    ui.horizontal(|ui| {
+        if theme::primary_button(ui, if playing { "Pause" } else { "Play" }, 106.0).clicked() {
+            app.toggle_play();
+        }
+        ui.add_space(10.0);
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            let cursor = app.cursor_time.unwrap_or(0.0).min(analysis.duration);
+            ui.label(
+                RichText::new(format!(
+                    "{} / {}",
+                    theme::format_time(cursor),
+                    theme::format_time(analysis.duration)
+                ))
+                .font(theme::medium(13.5))
+                .color(theme::INK),
+            );
+            ui.add(
+                egui::Label::new(
+                    RichText::new(&entry.title)
+                        .font(theme::regular(11.5))
+                        .color(theme::MUTED),
+                )
+                .truncate(),
+            );
+        });
+    });
+}
+
+/// Snap a time to the detected beat grid, if one is available.
+fn snap_time(time: f32, analysis: &Analysis) -> f32 {
+    let Some(bpm) = analysis.bpm else {
+        return time;
+    };
+    let period = 60.0 / bpm;
+    let phase = analysis.beat_phase.unwrap_or(0.0).rem_euclid(period);
+    (phase + ((time - phase) / period).round() * period).max(0.0)
+}
+
 /// The scrolling timeline. Returns a new cursor time when the user taps it.
 fn timeline(
     ui: &mut egui::Ui,
@@ -199,13 +243,21 @@ fn timeline(
     waveform: &[f32],
     cursor: Option<f32>,
     waveform_pending: bool,
+    snap: &mut bool,
 ) -> Option<f32> {
     let mut clicked = None;
     theme::card(ui, |ui| {
         ui.horizontal(|ui| {
             theme::section(ui, "Timeline");
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                theme::caption(ui, "Tap to move");
+                if analysis.bpm.is_some() {
+                    let label = if *snap { "Snap: beat" } else { "Snap: off" };
+                    if theme::quiet_button(ui, label, theme::CREAM).clicked() {
+                        *snap = !*snap;
+                    }
+                } else {
+                    theme::caption(ui, "Tap to move");
+                }
             });
         });
         ui.add_space(10.0);
@@ -231,8 +283,16 @@ fn timeline(
 
                 // Chord names sit above the waveform, exactly as in the original.
                 for segment in &analysis.segments {
-                    let x0 = rect.left() + (segment.start / duration) * rect.width();
-                    let x1 = rect.left() + (segment.end / duration) * rect.width();
+                    let (start, end) = if *snap {
+                        (
+                            snap_time(segment.start, analysis),
+                            snap_time(segment.end, analysis),
+                        )
+                    } else {
+                        (segment.start, segment.end)
+                    };
+                    let x0 = rect.left() + (start / duration) * rect.width();
+                    let x1 = rect.left() + (end / duration) * rect.width();
                     let width = (x1 - x0) - 3.0;
                     if width < 8.0 {
                         continue;
@@ -269,6 +329,38 @@ fn timeline(
                     Pos2::new(rect.right(), well_bottom),
                 );
                 painter.rect_filled(well, CornerRadius::same(10), theme::BG_DEEP);
+
+                // Beat grid: faint beat lines, brighter bar lines. The phase
+                // comes from the onset envelope, so it is approximate.
+                if let Some(bpm) = analysis.bpm
+                    && bpm > 0.0
+                {
+                    let period = 60.0 / bpm;
+                    let phase = analysis.beat_phase.unwrap_or(0.0).rem_euclid(period);
+                    let stride = if period / duration * rect.width() < 14.0 {
+                        4
+                    } else {
+                        1
+                    };
+                    let mut index = 0usize;
+                    loop {
+                        let time = phase + index as f32 * period;
+                        if time > duration {
+                            break;
+                        }
+                        let x = rect.left() + (time / duration) * rect.width();
+                        let color = if index.is_multiple_of(4) {
+                            theme::CREAM.gamma_multiply(0.22)
+                        } else {
+                            theme::CREAM.gamma_multiply(0.10)
+                        };
+                        painter.line_segment(
+                            [Pos2::new(x, well.top()), Pos2::new(x, well.bottom())],
+                            Stroke::new(1.0, color),
+                        );
+                        index += stride;
+                    }
+                }
 
                 if waveform.is_empty() {
                     painter.text(
@@ -634,6 +726,18 @@ mod tests {
     use chordai_core::theory::ChordSegment;
 
     use super::*;
+
+    #[test]
+    fn snap_time_uses_the_detected_beat_grid() {
+        let analysis = Analysis {
+            bpm: Some(120.0),
+            beat_phase: Some(0.1),
+            ..Default::default()
+        };
+        // Period is 0.5 s, so 1.36 s rounds to the beat at 1.6 s.
+        assert!((snap_time(1.36, &analysis) - 1.6).abs() < 1e-6);
+        assert!((snap_time(1.0, &Analysis::default()) - 1.0).abs() < 1e-6);
+    }
 
     #[test]
     fn trailing_silence_keeps_the_last_chord() {

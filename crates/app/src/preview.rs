@@ -356,6 +356,7 @@ mod tests {
             ],
             key: Some("D".into()),
             bpm: Some(104.0),
+            beat_phase: Some(0.25),
             duration: 180.0,
         }
     }
@@ -427,6 +428,11 @@ mod tests {
 
         app.screen = Screen::About;
         preview.capture(&mut app, phone, &directory.join("settings.ppm"));
+        preview.capture(
+            &mut app,
+            Vec2::new(390.0, 1700.0),
+            &directory.join("settings-tall.ppm"),
+        );
 
         app.screen = Screen::Analysis;
         app.selected_id = Some(id);

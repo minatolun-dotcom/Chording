@@ -40,5 +40,8 @@ pub struct Analysis {
     pub segments: Vec<ChordSegment>,
     pub key: Option<String>,
     pub bpm: Option<f32>,
+    /// Time in seconds of the first detected beat, used to draw a beat grid.
+    #[serde(default)]
+    pub beat_phase: Option<f32>,
     pub duration: f32,
 }

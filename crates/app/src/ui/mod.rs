@@ -5,6 +5,7 @@ pub mod theme;
 
 use std::time::Duration;
 
+use chordai_core::analysis::ChordComplexity;
 use eframe::egui::{
     self, Align, Align2, Color32, CornerRadius, Id, Layout, Margin, Order, Pos2, Rect, RichText,
     Sense, Stroke, StrokeKind, Vec2,
@@ -259,6 +260,39 @@ pub fn about(app: &mut ChordaiApp, ui: &mut egui::Ui) {
         bullet(ui, true, "Chords, key and tempo");
         bullet(ui, true, "Chord diagrams and a searchable dictionary");
         bullet(ui, true, "Audio files and links, kept in a local library");
+    });
+
+    ui.add_space(14.0);
+    theme::card(ui, |ui| {
+        theme::section(ui, "Chord detail");
+        ui.add_space(6.0);
+        theme::body(
+            ui,
+            "Basic shows only major and minor triads, which is easier to read while learning. \
+             Precise also labels sevenths, suspended, diminished, augmented and sixth chords. \
+             Changing this re-analyses the open song.",
+        );
+        ui.add_space(10.0);
+        ui.horizontal(|ui| {
+            let width = (ui.available_width() - 8.0) / 2.0;
+            let basic = if app.complexity == ChordComplexity::Basic {
+                theme::primary_button(ui, "Basic", width)
+            } else {
+                theme::secondary_button(ui, "Basic", width)
+            };
+            ui.add_space(8.0);
+            let precise = if app.complexity == ChordComplexity::Precise {
+                theme::primary_button(ui, "Precise", width)
+            } else {
+                theme::secondary_button(ui, "Precise", width)
+            };
+            if basic.clicked() {
+                app.set_complexity(ChordComplexity::Basic);
+            }
+            if precise.clicked() {
+                app.set_complexity(ChordComplexity::Precise);
+            }
+        });
     });
 
     ui.add_space(14.0);

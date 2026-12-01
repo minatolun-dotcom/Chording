@@ -1,5 +1,6 @@
 //! Chord recognition by template matching over chroma frames.
 
+use super::ChordComplexity;
 use crate::analysis::chroma::Chroma;
 use crate::theory::ChordSegment;
 
@@ -8,8 +9,6 @@ const CONFIDENCE_THRESHOLD: f32 = 0.55;
 /// This rejects single notes and root+fifth dyads that would otherwise score as
 /// complete triads.
 const COVERAGE_RATIO: f32 = 0.20;
-/// The winner must beat the runner-up by this much after coverage filtering.
-const CONFIDENCE_MARGIN: f32 = 0.02;
 /// Median-filter width, in frames, before merging labels into segments.
 const SMOOTHING_WINDOW: usize = 5;
 /// Segments shorter than this are folded into their neighbour.
@@ -26,7 +25,18 @@ struct Template {
     suffix: &'static str,
 }
 
-const TEMPLATES: [Template; 5] = [
+const BASIC_TEMPLATES: [Template; 2] = [
+    Template {
+        intervals: &[0, 4, 7],
+        suffix: "",
+    },
+    Template {
+        intervals: &[0, 3, 7],
+        suffix: "m",
+    },
+];
+
+const PRECISE_TEMPLATES: [Template; 12] = [
     Template {
         intervals: &[0, 4, 7],
         suffix: "",
@@ -47,10 +57,45 @@ const TEMPLATES: [Template; 5] = [
         intervals: &[0, 4, 7, 10],
         suffix: "7",
     },
+    Template {
+        intervals: &[0, 2, 7],
+        suffix: "sus2",
+    },
+    Template {
+        intervals: &[0, 5, 7],
+        suffix: "sus4",
+    },
+    Template {
+        intervals: &[0, 3, 6],
+        suffix: "dim",
+    },
+    Template {
+        intervals: &[0, 4, 8],
+        suffix: "aug",
+    },
+    Template {
+        intervals: &[0, 4, 7, 9],
+        suffix: "6",
+    },
+    Template {
+        intervals: &[0, 3, 7, 9],
+        suffix: "m6",
+    },
+    Template {
+        intervals: &[0, 3, 6, 10],
+        suffix: "m7b5",
+    },
 ];
 
+fn templates(complexity: ChordComplexity) -> &'static [Template] {
+    match complexity {
+        ChordComplexity::Basic => &BASIC_TEMPLATES,
+        ChordComplexity::Precise => &PRECISE_TEMPLATES,
+    }
+}
+
 /// Return the best chord label and its confidence for one frame.
-fn classify(frame: &[f32; 12]) -> Option<(String, f32)> {
+fn classify_with(frame: &[f32; 12], templates: &[Template]) -> Option<(String, f32)> {
     let energy = frame.iter().map(|v| v * v).sum::<f32>().sqrt();
     if energy < 1e-6 {
         return None;
@@ -58,7 +103,7 @@ fn classify(frame: &[f32; 12]) -> Option<(String, f32)> {
 
     let mut candidates: Vec<(String, f32)> = Vec::new();
     for (root, root_name) in ROOTS.iter().enumerate() {
-        for template in TEMPLATES.iter() {
+        for template in templates.iter() {
             let intervals: Vec<usize> = template
                 .intervals
                 .iter()
@@ -89,11 +134,9 @@ fn classify(frame: &[f32; 12]) -> Option<(String, f32)> {
     if *score < CONFIDENCE_THRESHOLD {
         return None;
     }
-    if let Some((_, second)) = candidates.get(1)
-        && score - second < CONFIDENCE_MARGIN
-    {
-        return None;
-    }
+    // Symmetric chords have several valid spellings (a sus2 from one root is a
+    // sus4 from another). The stable sort keeps the lowest-root spelling rather
+    // than dropping the frame, so the timeline shows a plausible label.
     Some((label.clone(), *score))
 }
 
@@ -121,10 +164,20 @@ fn median_label(labels: &[Option<(String, f32)>], center: usize) -> Option<(Stri
         .map(|(name, _, confidence)| (name, confidence))
 }
 
+/// Detect chord segments with the default (precise) template set.
+pub fn detect(chroma: &Chroma) -> Vec<ChordSegment> {
+    detect_with(chroma, ChordComplexity::Precise)
+}
+
 /// Detect chord segments by classifying each chroma frame, smoothing labels,
 /// merging runs, and dropping very short segments.
-pub fn detect(chroma: &Chroma) -> Vec<ChordSegment> {
-    let raw: Vec<Option<(String, f32)>> = chroma.frames.iter().map(classify).collect();
+pub fn detect_with(chroma: &Chroma, complexity: ChordComplexity) -> Vec<ChordSegment> {
+    let set = templates(complexity);
+    let raw: Vec<Option<(String, f32)>> = chroma
+        .frames
+        .iter()
+        .map(|frame| classify_with(frame, set))
+        .collect();
     let labels: Vec<Option<(String, f32)>> = (0..raw.len())
         .map(|index| median_label(&raw, index))
         .collect();
@@ -192,29 +245,66 @@ mod tests {
             .iter()
             .map(|chord| chord.name.as_str())
             .collect();
-        for root_name in ROOTS {
-            for template in TEMPLATES.iter() {
-                let label = format!("{root_name}{}", template.suffix);
-                assert!(
-                    names.contains(label.as_str()),
-                    "detector label {label} is missing from the chord dictionary"
-                );
+        for set in [&BASIC_TEMPLATES[..], &PRECISE_TEMPLATES[..]] {
+            for root_name in ROOTS {
+                for template in set {
+                    let label = format!("{root_name}{}", template.suffix);
+                    assert!(
+                        names.contains(label.as_str()),
+                        "detector label {label} is missing from the chord dictionary"
+                    );
+                }
             }
         }
+    }
+
+    #[test]
+    fn complexity_controls_seventh_and_extended_labels() {
+        let mut seventh = [0.0f32; 12];
+        for interval in [0, 4, 7, 11] {
+            seventh[interval] = 1.0;
+        }
+        let norm = seventh.iter().map(|v| v * v).sum::<f32>().sqrt();
+        let seventh = seventh.map(|value| value / norm);
+
+        let chroma = |frame: [f32; 12]| Chroma {
+            frames: vec![frame; 20],
+            hop_seconds: 0.02,
+        };
+        let basic = detect_with(&chroma(seventh), ChordComplexity::Basic);
+        assert!(basic.iter().all(|segment| segment.chord != "CM7"));
+        let precise = detect_with(&chroma(seventh), ChordComplexity::Precise);
+        assert_eq!(
+            precise.first().map(|segment| segment.chord.as_str()),
+            Some("CM7")
+        );
+
+        let mut suspended = [0.0f32; 12];
+        for interval in [0, 2, 7] {
+            suspended[interval] = 1.0;
+        }
+        let norm = suspended.iter().map(|v| v * v).sum::<f32>().sqrt();
+        let suspended = suspended.map(|value| value / norm);
+        let precise = detect_with(&chroma(suspended), ChordComplexity::Precise);
+        assert_eq!(
+            precise.first().map(|segment| segment.chord.as_str()),
+            Some("Csus2")
+        );
+        assert!(detect_with(&chroma(suspended), ChordComplexity::Basic).is_empty());
     }
 
     #[test]
     fn single_note_and_power_chord_are_not_chords() {
         let mut single = [0.0f32; 12];
         single[0] = 1.0;
-        assert!(classify(&single).is_none());
+        assert!(classify_with(&single, &PRECISE_TEMPLATES).is_none());
 
         let mut dyad = [0.0f32; 12];
         dyad[0] = 1.0;
         dyad[7] = 1.0;
         let norm = dyad.iter().map(|v| v * v).sum::<f32>().sqrt();
         let dyad = dyad.map(|value| value / norm);
-        assert!(classify(&dyad).is_none());
+        assert!(classify_with(&dyad, &PRECISE_TEMPLATES).is_none());
     }
 
     #[test]
@@ -245,7 +335,7 @@ mod tests {
         let norm = frame.iter().map(|v| v * v).sum::<f32>().sqrt();
         let frame = frame.map(|value| value / norm);
         assert_eq!(
-            classify(&frame).map(|(label, _)| label),
+            classify_with(&frame, &PRECISE_TEMPLATES).map(|(label, _)| label),
             Some("CM7".to_string())
         );
     }

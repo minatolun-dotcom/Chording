@@ -1,4 +1,4 @@
-use chordai_core::analysis::{analyze, chroma, key, tempo};
+use chordai_core::analysis::{ChordComplexity, analyze, analyze_with, chroma, key, tempo};
 use chordai_core::audio::{Audio, from_pcm};
 
 const RATE: u32 = 44_100;
@@ -67,9 +67,8 @@ fn major_key_inference() {
     assert_eq!(detected.as_deref(), Some("C"));
 }
 
-#[test]
-fn tempo_at_120_bpm() {
-    // Short clicks every 0.5 s over 8 s.
+fn click_track() -> Audio {
+    // Short clicks every 0.5 s over 8 s, starting at time zero.
     let mut samples = vec![0.0f32; RATE as usize * 8];
     for beat in 0..16 {
         let start = (beat as f32 * 0.5 * RATE as f32) as usize;
@@ -79,7 +78,48 @@ fn tempo_at_120_bpm() {
             }
         }
     }
-    let audio = from_pcm(samples, RATE);
-    let bpm = tempo::detect_bpm(&audio).expect("tempo should be detected");
+    from_pcm(samples, RATE)
+}
+
+#[test]
+fn tempo_at_120_bpm() {
+    let bpm = tempo::detect_bpm(&click_track()).expect("tempo should be detected");
     assert!((115.0..=125.0).contains(&bpm), "bpm was {bpm}");
+}
+
+#[test]
+fn beat_phase_aligns_with_clicks() {
+    let audio = click_track();
+    let bpm = tempo::detect_bpm(&audio).expect("tempo");
+    let phase = tempo::detect_beat_phase(&audio, bpm).expect("beat phase");
+    let period = 60.0 / bpm;
+    let remainder = phase.rem_euclid(period);
+    let distance = remainder.min(period - remainder);
+    assert!(distance < 0.08, "phase {phase}s, period {period}s");
+}
+
+#[test]
+fn silent_audio_has_no_beat_phase() {
+    let audio = from_pcm(vec![0.0; RATE as usize * 4], RATE);
+    assert!(tempo::detect_beat_phase(&audio, 120.0).is_none());
+}
+
+#[test]
+fn complexity_changes_chord_labels() {
+    let audio = sine_mix(&[261.63, 329.63, 392.00, 493.88], 3.0);
+    let basic = analyze_with(&audio, ChordComplexity::Basic);
+    let precise = analyze_with(&audio, ChordComplexity::Precise);
+    assert!(!basic.segments.is_empty());
+    assert!(
+        basic
+            .segments
+            .iter()
+            .all(|segment| !segment.chord.contains('7'))
+    );
+    assert!(
+        precise
+            .segments
+            .iter()
+            .any(|segment| segment.chord == "CM7")
+    );
 }

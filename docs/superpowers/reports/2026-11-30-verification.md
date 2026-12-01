@@ -9,8 +9,8 @@ Plan: `docs/superpowers/plans/2026-11-30-chordai-rust-android.md`
 | --- | --- | --- |
 | Formatting | `cargo fmt --all -- --check` | PASS |
 | Lints | `cargo clippy --workspace --all-targets -- -D warnings` | PASS |
-| Tests | `cargo test --workspace` | PASS (36 tests, 1 ignored) |
-| Headless UI preview | `CHORDAI_PREVIEW_DIR=/tmp/chordai-previews cargo test -p chordai-app render_screens -- --ignored` | PASS (14 PPM screenshots) |
+| Tests | `cargo test --workspace` | PASS (43 tests, 1 ignored) |
+| Headless UI preview | `CHORDAI_PREVIEW_DIR=/tmp/chordai-previews cargo test -p chordai-app render_screens -- --ignored` | PASS (15 PPM screenshots) |
 | Android release APK | `cargo apk2 build --release -p chordai-app --lib` | PASS |
 | APK manifest | `aapt2 dump badging target/release/apk/chordai-rs.apk` | PASS |
 
@@ -18,9 +18,9 @@ Test suites:
 
 | Suite | Tests |
 | --- | --- |
-| `chordai-app` unit tests (rows, screen smoke, picker path, flat roots, chord coverage, trailing silence) | 6 |
-| `chordai-core` unit tests (detector labels, incomplete chords, smoothing, sevenths) | 4 |
-| `chordai-core::analysis` | 5 |
+| `chordai-app` unit tests (rows, screen smoke, settings, picker path, flat roots, chord coverage, beat snap, trailing silence) | 9 |
+| `chordai-core` unit tests (detector labels, basic/precise templates, smoothing, sevenths) | 5 |
+| `chordai-core::analysis` (chords, key, BPM, beat phase, complexity) | 8 |
 | `chordai-core::audio` | 4 (WAV, MP3, M4A, corrupt file) |
 | `chordai-core::chroma` | 2 |
 | `chordai-core::dictionary` | 4 |
@@ -32,10 +32,12 @@ Test suites:
 The updated phone-first UI was rendered with the CPU rasteriser in
 `crates/app/src/preview.rs`, which runs the real egui code and tessellates it
 without a display server. All four screens were checked at 390x844, and the
-songs and song screens at 320x640, 390x1700, and 820x600. Empty library, empty
-analysis, filtered chord search, and long/unicode titles were included. No
-clipping or overlap was visible in the generated screenshots. The screenshots
-are written to `CHORDAI_PREVIEW_DIR` and are not committed.
+songs and song screens at 320x640, 390x1700, and 820x600, plus a tall Settings
+view to check the chord-detail control. Empty library, empty analysis, filtered
+chord search, the play bar, the beat grid with snap enabled, and long/unicode
+titles were included. No clipping or overlap was visible in the generated
+screenshots. The screenshots are written to `CHORDAI_PREVIEW_DIR` and are not
+committed.
 
 ## UI review fixes
 
@@ -62,9 +64,27 @@ those containers. The fix enables `mpa`, `aac`, `alac`, `isomp4` and `aiff` and
 adds committed 1-second sine fixtures plus a test that decodes both MP3 and M4A.
 Opus/WebM and WMA are not supported by symphonia and are documented as such.
 
+## Playback, beat grid and chord detail (0.3.0)
+
+- Playback: `crates/app/src/player.rs` drives Android `MediaPlayer` through a new
+  synchronised `AudioPlayer` Java helper, and rodio on desktop. The Song screen
+  has Play/Pause, follows the playhead in `cursor_time`, and seeks when the
+  timeline is tapped. Playback stops when leaving the song or deleting it.
+- Beat grid: `tempo::detect_beat_phase` finds the strongest onset phase for the
+  detected BPM and stores it in `Analysis::beat_phase` (`serde(default)`, so old
+  cached analyses still load). The timeline draws beat/bar lines and can snap
+  chord pills to the grid; the test uses a click track at 120 BPM.
+- Chord detail: `ChordComplexity::{Basic, Precise}` selects 2 or 12 templates.
+  Basic emits triads only; Precise adds sevenths, sus2/sus4, dim, aug, 6, m6 and
+  m7b5. The setting is stored in `settings.json`, triggers re-analysis of the
+  open song, and has tests for label behaviour and persistence.
+- Removing the old runner-up margin was necessary: symmetric chords such as sus
+  triads tie with their inversions, and rejecting near-ties dropped those frames
+  entirely. Coverage and confidence thresholds still reject single notes/dyads.
+
 ## APK facts
 
-- Package: `com.chordairust.app`, `versionName` 0.2.0
+- Package: `com.chordairust.app`, `versionName` 0.3.0
 - `minSdkVersion` 29, `targetSdkVersion` 35
 - Native ABIs: `arm64-v8a`, `armeabi-v7a`
 - Activities: `android.app.NativeActivity` and `.ImportActivity` (`exported=false`)
@@ -126,7 +146,9 @@ libraries, signing, and zipalign verification all completed.
 
 - **No Android device was attached.** `adb install`, launching the app, the SAF
   picker round-trip, the Intent-extra path handoff, on-device analysis, and
-  phone-sized layout were not run.
+  phone-sized layout were not run. Playback in particular was compiled into the
+  APK (`AudioPlayer` is present in `classes.dex`) but no audio output was heard;
+  JNI timing/MediaPlayer lifecycle bugs cannot be ruled out here.
 - **No display server was available** (`DISPLAY` and `WAYLAND_DISPLAY` unset, no
   Xvfb). `cargo run -p chordai-app` compiles but cannot open a window here. The
   screens were checked with the headless rasteriser instead; real GPU rendering,

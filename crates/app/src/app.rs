@@ -2,14 +2,17 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
+use chordai_core::analysis::ChordComplexity;
 use chordai_core::library::Library;
 use chordai_core::theory::Analysis;
 use eframe::egui;
+use serde::{Deserialize, Serialize};
 
 #[cfg(target_os = "android")]
 use winit::platform::android::activity::AndroidApp;
 
 use crate::android::Insets;
+use crate::player::Player;
 use crate::ui;
 use crate::ui::theme;
 
@@ -19,6 +22,13 @@ pub(crate) enum Screen {
     Analysis,
     Dictionary,
     About,
+}
+
+/// Small, user-controlled settings stored next to the library.
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct Settings {
+    #[serde(default)]
+    complexity: ChordComplexity,
 }
 
 /// Long-running work kept off the UI thread.
@@ -62,6 +72,12 @@ pub struct ChordaiApp {
     /// are still the startup fallback.
     pub(crate) insets_ready: bool,
     pub(crate) jobs: Vec<Job>,
+    /// Chord detail used for new analyses and when re-analysing.
+    pub(crate) complexity: ChordComplexity,
+    /// Draw chords snapped to the detected beat grid when a tempo is known.
+    pub(crate) snap_to_beat: bool,
+    /// Audio playback for the selected song.
+    pub(crate) player: Player,
     #[cfg(target_os = "android")]
     pub(crate) android_app: Option<AndroidApp>,
 }
@@ -158,6 +174,15 @@ impl ChordaiApp {
         } else {
             Instant::now()
         };
+        let complexity = std::fs::read_to_string(root.join("settings.json"))
+            .ok()
+            .and_then(|text| serde_json::from_str::<Settings>(&text).ok())
+            .map(|settings| settings.complexity)
+            .unwrap_or_default();
+        #[cfg(target_os = "android")]
+        let player = Player::new(android_app.clone());
+        #[cfg(not(target_os = "android"))]
+        let player = Player::new();
         Self {
             root,
             library,
@@ -178,6 +203,9 @@ impl ChordaiApp {
             insets,
             insets_ready: true,
             jobs: Vec::new(),
+            complexity,
+            snap_to_beat: true,
+            player,
             #[cfg(target_os = "android")]
             android_app,
         }
@@ -188,6 +216,81 @@ impl ChordaiApp {
         self.status_at = Instant::now();
     }
 
+    fn settings_path(&self) -> PathBuf {
+        self.root.join("settings.json")
+    }
+
+    pub(crate) fn set_complexity(&mut self, complexity: ChordComplexity) {
+        if self.complexity == complexity {
+            return;
+        }
+        self.complexity = complexity;
+        let settings = Settings { complexity };
+        let saved = serde_json::to_string_pretty(&settings)
+            .map_err(|error| error.to_string())
+            .and_then(|text| std::fs::write(self.settings_path(), text).map_err(|e| e.to_string()));
+        if let Err(error) = saved {
+            self.set_status(format!("Could not save settings: {error}"));
+            return;
+        }
+        self.set_status(format!("Chord detail: {}.", complexity.label()));
+        if self.analysis.is_some() {
+            self.reanalyse();
+        }
+    }
+
+    pub(crate) fn selected_audio_path(&self) -> Option<PathBuf> {
+        let id = self.selected_id.as_deref()?;
+        let entry = self.library.as_ref()?.entry(id)?;
+        Some(self.root.join(&entry.audio_file))
+    }
+
+    pub(crate) fn toggle_play(&mut self) {
+        if self.player.is_playing() {
+            self.player.pause();
+            self.set_status("Paused.");
+            return;
+        }
+        let Some(path) = self.selected_audio_path() else {
+            self.set_status("That song is no longer in the library.");
+            return;
+        };
+        let from = self.cursor_time.unwrap_or(0.0);
+        match self.player.play(&path, from) {
+            Ok(()) => self.set_status("Playing."),
+            Err(error) => self.set_status(error),
+        }
+    }
+
+    pub(crate) fn seek_playback(&mut self, seconds: f32) {
+        self.cursor_time = Some(seconds);
+        if self.player.is_playing() {
+            self.player.seek(seconds);
+        }
+    }
+
+    pub(crate) fn stop_playback(&mut self) {
+        self.player.stop();
+    }
+
+    pub(crate) fn update_playhead(&mut self) {
+        if !self.player.is_playing() {
+            return;
+        }
+        if let Some(position) = self.player.position() {
+            self.cursor_time = Some(position);
+            let duration = self
+                .analysis
+                .as_ref()
+                .map(|analysis| analysis.duration)
+                .unwrap_or(f32::INFINITY);
+            if position >= duration {
+                self.player.stop();
+                self.set_status("Playback finished.");
+            }
+        }
+    }
+
     pub(crate) fn is_busy(&self) -> bool {
         self.jobs
             .iter()
@@ -196,6 +299,7 @@ impl ChordaiApp {
 
     /// Load the stored analysis and start a background waveform preview.
     pub(crate) fn select_entry(&mut self, id: &str) {
+        self.stop_playback();
         self.selected_id = Some(id.to_string());
         self.analysis = None;
         self.waveform.clear();
@@ -256,11 +360,12 @@ impl ChordaiApp {
     pub(crate) fn start_analysis(&mut self, id: &str, path: PathBuf) {
         let (sender, receiver) = mpsc::channel();
         let id = id.to_string();
+        let complexity = self.complexity;
         std::thread::spawn(move || {
             let result = (|| -> Result<(Analysis, Vec<f32>), String> {
                 let audio = chordai_core::audio::decode(&path)
                     .map_err(|err| format!("Could not decode audio: {err}"))?;
-                let analysis = chordai_core::analysis::analyze(&audio);
+                let analysis = chordai_core::analysis::analyze_with(&audio, complexity);
                 let waveform = waveform_from_samples(&audio.samples);
                 Ok((analysis, waveform))
             })();
@@ -434,6 +539,7 @@ impl ChordaiApp {
         match result {
             Some(Ok(())) => {
                 if self.selected_id.as_deref() == Some(id) {
+                    self.stop_playback();
                     self.selected_id = None;
                     self.analysis = None;
                     self.waveform.clear();
@@ -452,6 +558,7 @@ impl ChordaiApp {
     }
 
     pub(crate) fn go_back(&mut self) {
+        self.stop_playback();
         self.screen = Screen::Library;
         self.confirm_delete = None;
     }
@@ -459,6 +566,11 @@ impl ChordaiApp {
     pub(crate) fn draw(&mut self, ui: &mut egui::Ui) {
         self.refresh_insets();
         self.poll_jobs();
+        if self.screen == Screen::Analysis {
+            self.update_playhead();
+        } else if self.player.is_playing() {
+            self.stop_playback();
+        }
         let show_nav = matches!(
             self.screen,
             Screen::Library | Screen::Dictionary | Screen::About
@@ -600,6 +712,27 @@ mod tests {
     use chordai_core::theory::ChordSegment;
 
     #[test]
+    fn settings_survive_a_reopen() {
+        let root = std::env::temp_dir().join(format!(
+            "chordai-settings-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&root).expect("settings dir");
+        std::fs::write(root.join("settings.json"), r#"{"complexity":"Basic"}"#)
+            .expect("settings file");
+
+        let app = ChordaiApp::with_root(root.clone(), Insets::default());
+        assert_eq!(app.complexity, ChordComplexity::Basic);
+        assert!(app.snap_to_beat);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn segments_to_rows_formats_time_and_labels() {
         let analysis = Analysis {
             segments: vec![
@@ -708,6 +841,7 @@ mod tests {
             ],
             key: Some("C".into()),
             bpm: Some(98.0),
+            beat_phase: Some(0.0),
             duration: 180.0,
         });
         app.waveform = (0..600)

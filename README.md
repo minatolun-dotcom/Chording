@@ -11,8 +11,10 @@ behaviour. Nothing from it is loaded at runtime.
 
 ## What is included
 
-- Chord timeline with start and end times
-- Key and BPM detection
+- Chord timeline with start and end times, an optional beat-snapped view and a
+  play/pause control that follows the song
+- Key and BPM detection, with an estimated beat phase for the timeline grid
+- Basic/Precise chord detail setting (triads only, or sevenths/sus/dim/aug/6ths)
 - Chord dictionary with generated guitar/other fingerings and fretboard diagrams
 - URL import: direct audio URLs, YouTube, and SoundCloud
 - Local and downloaded audio in MP3, M4A/AAC, WAV, FLAC, OGG and AIFF
@@ -28,13 +30,14 @@ The app is designed as a phone app first:
 
 - **Songs** - an import card, generated cover tiles, and a library list. Picked or
   downloaded songs are analysed when opened.
-- **Song** - key/tempo/length strip, a scrollable chord timeline over the
-  waveform with a time ruler and cursor, three chord diagrams for what is playing
-  next, and the full progression.
+- **Song** - key/tempo/length strip, a Play/Pause button, a scrollable chord
+  timeline over the waveform with a time ruler, an optional beat grid with snap,
+  and a cursor; three chord diagrams for what is playing next, and the full
+  progression. Tapping the timeline seeks the playback position.
 - **Chords** - search, a five-way instrument switch (guitar, bass, uke,
   mandolin, banjo), root chips, one large fretboard card, and a chord grid.
-- **Settings** - library count and storage path, inbox rescan, and an explanation
-  of the on-device analysis.
+- **Settings** - library count and storage path, inbox rescan, Basic/Precise
+  chord detail, and an explanation of the on-device analysis.
 
 Navigation is a bottom bar with an active pill. The bar is hidden on the song
 screen, which uses a back arrow and a Re-analyse action instead. The Android
@@ -161,6 +164,8 @@ release builds installable. Replace the signing configuration in
   a feature, remove its tab or hide its controls; the core is independent of the UI.
 - **Android picker**: `crates/app/java/com/chordairust/app/ImportActivity.java`
   and `crates/app/src/android.rs`.
+- **Playback**: `crates/app/src/player.rs` (JNI/MediaPlayer on Android, rodio on
+  desktop) and `crates/app/java/com/chordairust/app/AudioPlayer.java`.
 
 ## Known limitations
 
@@ -177,6 +182,9 @@ release builds installable. Replace the signing configuration in
 - Downloads, decoding, waveform rendering, and analysis run on background threads;
   the UI shows a spinner and disables duplicate actions while they run. There is
   no cancellation yet.
+- The beat phase is estimated from onsets, so the grid can be off by a beat on
+  syncopated music. Playback has no gapless transition, looping or background
+  service, and desktop playback needs a working output device.
 - The UI was checked with the headless renderer at 320x640, 390x844, 390x1700,
   and 820x600, not on a physical phone. No Android device was available during
   development, so on-device install, picker behaviour, and real touch feel remain

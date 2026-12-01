@@ -97,6 +97,7 @@ fn duplicate_import_and_delete() {
         }],
         key: Some("C".into()),
         bpm: Some(120.0),
+        beat_phase: Some(0.0),
         duration: 2.0,
     };
     library.set_analysis(&first, &analysis).unwrap();
