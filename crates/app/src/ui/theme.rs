@@ -311,23 +311,45 @@ pub fn inset<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> egui::InnerRespo
 }
 
 pub fn primary_button(ui: &mut Ui, text: &str, width: f32) -> Response {
-    ui.add_sized(
-        Vec2::new(width, 48.0),
-        egui::Button::new(RichText::new(text).font(semibold(15.0)).color(NAVY))
-            .fill(CREAM)
-            .stroke(Stroke::NONE)
-            .corner_radius(CornerRadius::same(14)),
-    )
+    // Taste rule: the button steps on hover and presses on click. Painted by hand
+    // because an explicit fill would override egui's style-driven hover state.
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 48.0), Sense::click());
+    let fill = if response.is_pointer_button_down_on() {
+        CREAM.gamma_multiply(0.85)
+    } else if response.hovered() {
+        CREAM.gamma_multiply(0.93)
+    } else {
+        CREAM
+    };
+    let painter = ui.painter();
+    painter.rect_filled(rect, CornerRadius::same(14), fill);
+    let galley = painter.layout_no_wrap(text.to_owned(), semibold(15.0), NAVY);
+    let pos = rect.center() - galley.size() * 0.5;
+    painter.galley(pos, galley, NAVY);
+    response
 }
 
 pub fn secondary_button(ui: &mut Ui, text: &str, width: f32) -> Response {
-    ui.add_sized(
-        Vec2::new(width, 46.0),
-        egui::Button::new(RichText::new(text).font(medium(14.5)).color(INK))
-            .fill(SURFACE_2)
-            .stroke(Stroke::new(1.0, LINE))
-            .corner_radius(CornerRadius::same(14)),
-    )
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 46.0), Sense::click());
+    let fill = if response.is_pointer_button_down_on() {
+        SURFACE_2.gamma_multiply(0.8)
+    } else if response.hovered() {
+        SURFACE_3
+    } else {
+        SURFACE_2
+    };
+    let painter = ui.painter();
+    painter.rect_filled(rect, CornerRadius::same(14), fill);
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(14),
+        Stroke::new(1.0, LINE),
+        StrokeKind::Inside,
+    );
+    let galley = painter.layout_no_wrap(text.to_owned(), medium(14.5), INK);
+    let pos = rect.center() - galley.size() * 0.5;
+    painter.galley(pos, galley, INK);
+    response
 }
 
 pub fn quiet_button(ui: &mut Ui, text: &str, color: Color32) -> Response {
