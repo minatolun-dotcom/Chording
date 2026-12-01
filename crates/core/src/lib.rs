@@ -3,6 +3,7 @@
 pub mod analysis;
 pub mod audio;
 pub mod dictionary;
+pub mod library;
 pub mod source;
 pub mod theory;
 

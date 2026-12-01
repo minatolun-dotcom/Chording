@@ -1,4 +1,4 @@
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 /// A chord label from the APK's `chords_list.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -26,7 +26,7 @@ pub struct Tuning {
 }
 
 /// One detected chord spanning a time range, in seconds.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChordSegment {
     pub start: f32,
     pub end: f32,
@@ -35,7 +35,7 @@ pub struct ChordSegment {
 }
 
 /// The complete result of analysing one audio file.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Analysis {
     pub segments: Vec<ChordSegment>,
     pub key: Option<String>,
