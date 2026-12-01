@@ -1,3 +1,4 @@
+pub mod android;
 pub mod app;
 pub mod ui;
 

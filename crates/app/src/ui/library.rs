@@ -1,3 +1,4 @@
+#[cfg(not(target_os = "android"))]
 use std::path::PathBuf;
 
 use chordai_core::library::LibraryEntry;
@@ -13,7 +14,7 @@ pub fn show(app: &mut ChordaiApp, ui: &mut egui::Ui) {
             #[cfg(not(target_os = "android"))]
             pick_file(app);
             #[cfg(target_os = "android")]
-            app.set_status("Pick a file with the Android picker.");
+            pick_file_android(app);
         }
         if ui.button("Refresh inbox").clicked() {
             scan_inbox(app);
@@ -158,6 +159,18 @@ fn file_name_for_url(url: &str) -> String {
         cleaned
     } else {
         format!("{cleaned}.mp3")
+    }
+}
+
+#[cfg(target_os = "android")]
+fn pick_file_android(app: &mut ChordaiApp) {
+    let Some(android_app) = app.android_app.clone() else {
+        app.set_status("Android app handle is unavailable.");
+        return;
+    };
+    match crate::android::launch_picker(&android_app) {
+        Ok(()) => app.set_status("Opening the file picker…"),
+        Err(err) => app.set_status(err),
     }
 }
 

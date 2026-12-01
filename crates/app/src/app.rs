@@ -33,6 +33,7 @@ pub struct ChordaiApp {
     pub(crate) android_app: Option<AndroidApp>,
 }
 
+#[cfg(not(target_os = "android"))]
 fn desktop_root() -> PathBuf {
     if let Ok(path) = std::env::var("CHORDAI_DATA_DIR") {
         return PathBuf::from(path);
@@ -112,7 +113,7 @@ impl ChordaiApp {
     }
 
     pub(crate) fn inbox(&self) -> PathBuf {
-        self.root.join("inbox")
+        crate::android::inbox_path(&self.root)
     }
 }
 

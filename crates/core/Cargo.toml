@@ -12,6 +12,7 @@ rustfft = "6"
 url = "2"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
 innertube = { package = "innertube-rs", version = "0.12" }
+rquickjs = { version = "0.14", features = ["bindgen"] }
 rsoundcloud = "0.2"
 tokio = { version = "1", features = ["rt-multi-thread"] }
 uuid = { version = "1", features = ["v4"] }
