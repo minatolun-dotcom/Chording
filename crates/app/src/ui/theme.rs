@@ -603,7 +603,14 @@ pub fn chip(ui: &mut Ui, text: &str, selected: bool) -> Response {
     if selected {
         painter.rect_filled(rect, CornerRadius::same(19), CREAM);
     } else {
-        painter.rect_filled(rect, CornerRadius::same(19), SURFACE_2);
+        let fill = if response.is_pointer_button_down_on() {
+            SURFACE_2.gamma_multiply(0.8)
+        } else if response.hovered() {
+            SURFACE_3
+        } else {
+            SURFACE_2
+        };
+        painter.rect_filled(rect, CornerRadius::same(19), fill);
         painter.rect_stroke(
             rect,
             CornerRadius::same(19),
