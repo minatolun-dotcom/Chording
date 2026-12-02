@@ -1,6 +1,6 @@
-//! The song view: key and tempo, playback controls, and a beat-synced timeline
-//! with the chords overlaid exactly where they enter. This is the screen the
-//! original app opens a song into.
+//! The song view: key and tempo, the overlay play/pause on the waveform, and a
+//! beat-synced timeline with the chords overlaid exactly where they enter. This
+//! is the screen the original app opens a song into.
 
 use chordai_core::analysis::ChordComplexity;
 use chordai_core::library::LibraryEntry;
@@ -45,8 +45,6 @@ pub fn show(app: &mut ChordaiApp, ui: &mut egui::Ui) {
     meta_card(ui, &analysis);
     ui.add_space(8.0);
     detail_toggle(app, ui);
-    ui.add_space(8.0);
-    play_bar(app, ui, &entry, &analysis);
     ui.add_space(12.0);
 
     // Read whole-app helpers first: they borrow `app` as a whole, which would
@@ -59,9 +57,11 @@ pub fn show(app: &mut ChordaiApp, ui: &mut egui::Ui) {
         follow: &mut app.follow_cursor,
         playing: app.player.is_playing(),
     };
-    let clicked = timeline(ui, &analysis, &app.waveform, cursor, pending, &mut state);
-    if let Some(time) = clicked {
-        app.seek_playback(time);
+    let outcome = timeline(ui, &analysis, &app.waveform, cursor, pending, &mut state);
+    match outcome {
+        Some(TimelineOutcome::Scrub(time)) => app.seek_playback(time),
+        Some(TimelineOutcome::TogglePlay) => app.toggle_play(),
+        None => {}
     }
 
     // The analysis lives in `app` for persistence, so put it back after the frame.
@@ -217,55 +217,6 @@ fn detail_toggle(app: &mut ChordaiApp, ui: &mut egui::Ui) {
     });
 }
 
-fn play_bar(app: &mut ChordaiApp, ui: &mut egui::Ui, _entry: &LibraryEntry, analysis: &Analysis) {
-    let playing = app.player.is_playing();
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 4.0;
-        let back = theme::icon_button_sized(ui, Icon::SkipBack, theme::CREAM, 40.0)
-            .on_hover_text("Back 10 seconds");
-        let toggle = theme::icon_button_sized(
-            ui,
-            if playing { Icon::Pause } else { Icon::Play },
-            theme::CREAM,
-            48.0,
-        )
-        .on_hover_text(if playing { "Pause" } else { "Play" });
-        let forward = theme::icon_button_sized(ui, Icon::SkipForward, theme::CREAM, 40.0)
-            .on_hover_text("Forward 10 seconds");
-        if back.clicked() {
-            let from = app.cursor_time.unwrap_or(0.0) - 10.0;
-            app.seek_playback(from.max(0.0));
-        }
-        if toggle.clicked() {
-            app.toggle_play();
-        }
-        if forward.clicked() {
-            let from = app.cursor_time.unwrap_or(0.0) + 10.0;
-            app.seek_playback(from.min(analysis.duration));
-        }
-        ui.add_space(8.0);
-        ui.label(
-            RichText::new(theme::format_time(app.cursor_time.unwrap_or(0.0)))
-                .font(theme::regular(12.0))
-                .color(theme::MUTED),
-        );
-        let mut position = app.cursor_time.unwrap_or(0.0).clamp(0.0, analysis.duration);
-        let before = position;
-        ui.add_sized(
-            [ui.available_width().max(60.0), 20.0],
-            egui::Slider::new(&mut position, 0.0..=analysis.duration.max(0.1)).show_value(false),
-        );
-        if (position - before).abs() > 1e-3 {
-            app.seek_playback(position);
-        }
-        ui.label(
-            RichText::new(theme::format_time(analysis.duration))
-                .font(theme::regular(12.0))
-                .color(theme::MUTED),
-        );
-    });
-}
-
 /// Snap a time to the detected beat grid, if one is available.
 fn snap_time(time: f32, analysis: &Analysis) -> f32 {
     let Some(bpm) = analysis.bpm else {
@@ -284,7 +235,16 @@ struct TimelineState<'a> {
     playing: bool,
 }
 
-/// The scrolling timeline. Returns a new cursor time when the user taps it.
+/// What the beat timeline asked the app to do after this frame's input.
+enum TimelineOutcome {
+    /// Scrub playback to this time (tap or drag on the timeline).
+    Scrub(f32),
+    /// Toggle playback from the overlay play/pause button on the waveform.
+    TogglePlay,
+}
+
+/// The scrolling timeline. Scrubs on tap or drag, or toggles playback when the
+/// overlay play/pause button on the waveform is used.
 fn timeline(
     ui: &mut egui::Ui,
     analysis: &Analysis,
@@ -292,8 +252,8 @@ fn timeline(
     cursor: Option<f32>,
     waveform_pending: bool,
     state: &mut TimelineState<'_>,
-) -> Option<f32> {
-    let mut clicked = None;
+) -> Option<TimelineOutcome> {
+    let mut outcome: Option<TimelineOutcome> = None;
     let beat_period = analysis
         .bpm
         .filter(|bpm| *bpm > 0.0)
@@ -338,14 +298,20 @@ fn timeline(
             .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
             .scroll_offset(Vec2::new(desired, 0.0))
             .show(ui, |ui| {
-                let (rect, response) =
-                    ui.allocate_exact_size(Vec2::new(content, TIMELINE_HEIGHT), Sense::click());
+                let (rect, response) = ui.allocate_exact_size(
+                    Vec2::new(content, TIMELINE_HEIGHT),
+                    Sense::click_and_drag(),
+                );
                 let painter = ui.painter();
 
                 let pill_top = rect.top();
                 let well_top = rect.top() + 38.0;
                 let well_bottom = rect.bottom() - 30.0;
                 let ruler_y = rect.bottom() - 16.0;
+                let overlay_button = Rect::from_min_size(
+                    Pos2::new(rect.left() + 10.0, well_bottom - 44.0),
+                    Vec2::new(44.0, 44.0),
+                );
 
                 // Chord names sit above the waveform, exactly as in the original.
                 for segment in &analysis.segments {
@@ -528,17 +494,117 @@ fn timeline(
                     );
                 }
 
+                if response.dragged()
+                    && let Some(position) = response.interact_pointer_pos()
+                {
+                    // Dragging the waveform scrubs playback.
+                    let time = (position.x - rect.left()) / PX_PER_BEAT * beat_period;
+                    outcome = Some(TimelineOutcome::Scrub(time.clamp(0.0, duration)));
+                }
                 if response.clicked()
                     && let Some(position) = response.interact_pointer_pos()
                 {
-                    let time = (position.x - rect.left()) / PX_PER_BEAT * beat_period;
-                    clicked = Some(time.clamp(0.0, duration));
+                    if overlay_button.contains(position) {
+                        outcome = Some(TimelineOutcome::TogglePlay);
+                    } else {
+                        let time = (position.x - rect.left()) / PX_PER_BEAT * beat_period;
+                        outcome = Some(TimelineOutcome::Scrub(time.clamp(0.0, duration)));
+                    }
+                }
+
+                // Overlay play/pause, bottom-left of the waveform well, with
+                // press and hover motion following the motion-design timing rules.
+                let overlay_id = ui.scope_id().with("play_overlay");
+                let overlay_hovered = ui.rect_contains_pointer(overlay_button);
+                let overlay_pressed = ui.input(|i| i.pointer.primary_down()) && overlay_hovered;
+                let pressed_t = ui.ctx().animate_bool_with_time_and_easing(
+                    overlay_id,
+                    overlay_pressed,
+                    0.16,
+                    egui::emath::easing::cubic_out,
+                );
+                let hovered_t = ui.ctx().animate_bool_with_time_and_easing(
+                    overlay_id.with("hover"),
+                    overlay_hovered,
+                    0.12,
+                    egui::emath::easing::cubic_out,
+                );
+                let scale = (1.0 - 0.07 * (1.0 - pressed_t)) * (1.0 + 0.06 * hovered_t);
+                let size = Vec2::new(
+                    overlay_button.width() * scale,
+                    overlay_button.height() * scale,
+                );
+                let center = Pos2::new(
+                    overlay_button.left() + overlay_button.width() * 0.5,
+                    overlay_button.top() + overlay_button.height() * 0.5,
+                );
+                painter.rect_filled(
+                    Rect::from_min_size(overlay_button.min, size),
+                    CornerRadius::same((size.x * 0.28).round() as u8),
+                    theme::CREAM,
+                );
+                let half = size.x * 0.32;
+                if state.playing {
+                    painter.rect_filled(
+                        Rect::from_min_size(
+                            Pos2::new(center.x - half * 0.5, center.y - half * 0.85),
+                            Vec2::new(half * 0.22, half * 1.7),
+                        ),
+                        CornerRadius::same((half * 0.1).round() as u8),
+                        theme::NAVY,
+                    );
+                    painter.rect_filled(
+                        Rect::from_min_size(
+                            Pos2::new(center.x + half * 0.5 - half * 0.22, center.y - half * 0.85),
+                            Vec2::new(half * 0.22, half * 1.7),
+                        ),
+                        CornerRadius::same((half * 0.1).round() as u8),
+                        theme::NAVY,
+                    );
+                } else {
+                    painter.add(egui::Shape::convex_polygon(
+                        vec![
+                            Pos2::new(center.x - half, center.y - half * 0.85),
+                            Pos2::new(center.x + half, center.y - half * 0.85),
+                            Pos2::new(center.x, center.y + half * 0.85),
+                        ],
+                        theme::NAVY,
+                        Stroke::NONE,
+                    ));
                 }
             })
             .state;
         *state.scroll = scroll_state.clamped_offset().x;
         if !state.playing {
             *state.follow = false;
+        }
+        // Beat-sized chunks that fill in as the song progresses.
+        let beat_rect = ui
+            .allocate_exact_size(
+                Vec2::new(ui.available_width().max(120.0), 18.0),
+                Sense::hover(),
+            )
+            .0;
+        let beat_painter = ui.painter();
+        beat_painter.rect_filled(beat_rect, CornerRadius::same(9), theme::BG_DEEP);
+        let phase = analysis.beat_phase.unwrap_or(0.0).rem_euclid(beat_period);
+        let mut beat_start = phase;
+        while beat_start < duration {
+            let x0 = beat_rect.left() + (beat_start / beat_period) * PX_PER_BEAT;
+            let fraction = (cursor.unwrap_or(0.0).clamp(0.0, duration) - beat_start)
+                .clamp(0.0, beat_period)
+                / beat_period;
+            if fraction > 0.0 {
+                beat_painter.rect_filled(
+                    Rect::from_min_size(
+                        Pos2::new(x0, beat_rect.top() + 5.0),
+                        Vec2::new(PX_PER_BEAT * fraction, 8.0),
+                    ),
+                    CornerRadius::same(4),
+                    theme::CREAM.gamma_multiply(0.85),
+                );
+            }
+            beat_start += beat_period;
         }
         ui.add_space(2.0);
         theme::caption(
@@ -550,7 +616,7 @@ fn timeline(
             },
         );
     });
-    clicked
+    outcome
 }
 
 fn tick_step(duration: f32, width: f32) -> f32 {
