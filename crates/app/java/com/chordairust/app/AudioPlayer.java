@@ -10,11 +10,20 @@ import java.io.File;
  */
 public final class AudioPlayer {
     private static MediaPlayer player;
+    private static boolean player_prepared;
+    private static boolean pending_start;
+    private static int pending_seek_ms;
 
     private AudioPlayer() {
     }
 
-    /** Returns null on success, or a short reason the UI can show to the user. */
+    /**
+     * Returns null on success, or a short reason the UI can show to the user.
+     *
+     * `prepare()` is asynchronous, so the player is started and seeked from the
+     * `OnPreparedListener`: calling `start()` before preparation finished used to
+     * leave the player stuck and made playback feel slow to begin with.
+     */
     public static synchronized String open(String path) {
         stop();
         File file = new File(path);
@@ -29,10 +38,26 @@ public final class AudioPlayer {
         }
 
         MediaPlayer media = new MediaPlayer();
+        player = media;
+        player_prepared = false;
+        pending_start = false;
+        pending_seek_ms = 0;
+        media.setOnPreparedListener(mp -> {
+            player = mp;
+            player_prepared = true;
+            if (pending_start) {
+                pending_start = false;
+                mp.start();
+            }
+            if (pending_seek_ms > 0) {
+                int milliseconds = pending_seek_ms;
+                pending_seek_ms = 0;
+                mp.seekTo(milliseconds);
+            }
+        });
         try {
             media.setDataSource(file.getAbsolutePath());
-            media.prepare();
-            player = media;
+            media.prepareAsync();
             return null;
         } catch (Exception error) {
             try {
@@ -40,6 +65,7 @@ public final class AudioPlayer {
             } catch (Exception ignored) {
             }
             player = null;
+            player_prepared = false;
             String detail = error.getMessage();
             return detail == null || detail.isEmpty()
                     ? error.getClass().getSimpleName()
@@ -52,7 +78,15 @@ public final class AudioPlayer {
             if (player == null) {
                 return false;
             }
-            player.start();
+            if (player.isPlaying()) {
+                return true;
+            }
+            if (player_prepared) {
+                player.start();
+                return true;
+            }
+            // Not prepared yet: the listener starts the player once ready.
+            pending_start = true;
             return true;
         } catch (Exception error) {
             return false;
@@ -73,7 +107,11 @@ public final class AudioPlayer {
             if (player == null) {
                 return false;
             }
-            player.start();
+            if (player_prepared && !player.isPlaying()) {
+                player.start();
+            } else if (!player_prepared) {
+                pending_start = true;
+            }
             return true;
         } catch (Exception error) {
             return false;
@@ -82,8 +120,13 @@ public final class AudioPlayer {
 
     public static synchronized void seekTo(int milliseconds) {
         try {
-            if (player != null) {
+            if (player == null) {
+                return;
+            }
+            if (player_prepared) {
                 player.seekTo(milliseconds);
+            } else {
+                pending_seek_ms = milliseconds;
             }
         } catch (Exception ignored) {
         }
@@ -109,6 +152,8 @@ public final class AudioPlayer {
         if (player == null) {
             return;
         }
+        pending_start = false;
+        pending_seek_ms = 0;
         try {
             player.reset();
         } catch (Exception ignored) {
@@ -118,5 +163,6 @@ public final class AudioPlayer {
         } catch (Exception ignored) {
         }
         player = null;
+        player_prepared = false;
     }
 }
