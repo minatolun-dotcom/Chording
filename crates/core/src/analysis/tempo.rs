@@ -1,5 +1,6 @@
 //! Tempo estimation from an onset-strength envelope.
 
+use crate::analysis::chroma::Chroma;
 use crate::audio::Audio;
 
 const HOP_SIZE: usize = 512;
@@ -91,4 +92,101 @@ pub fn detect_beat_phase(audio: &Audio, bpm: f32) -> Option<f32> {
         }
     }
     (best_score > 0.0).then_some(best_phase as f32 / frame_rate)
+}
+
+/// Beats per bar assumed when placing the downbeat.
+const BEATS_PER_BAR: usize = 4;
+
+/// Estimate the downbeat from harmonic self-similarity.
+///
+/// [`detect_beat_phase`] only says where *a* beat is: which one starts the bar
+/// is a different question, and guessing wrong puts every chord change a beat
+/// or two off the barline. For each of the four possible bar offsets this
+/// compares the chroma averaged over a bar with the bar four beats later. A
+/// song loops on the bar, so the offset whose bars agree best is the downbeat.
+///
+/// Returns the first downbeat at or after the start of the audio, in seconds,
+/// or `None` when there is not enough music to compare two bars (the caller
+/// should then keep the plain beat phase).
+///
+/// This is a harmonic cue, not a drum cue: a track whose chords repeat every
+/// bar is placed reliably, while a through-composed piece may not agree at any
+/// offset and simply keeps the first candidate.
+pub fn detect_downbeat(chroma: &Chroma, bpm: f32, beat_phase: f32) -> Option<f32> {
+    if !bpm.is_finite() || bpm <= 0.0 || chroma.frames.is_empty() || chroma.hop_seconds <= 0.0 {
+        return None;
+    }
+    let period = 60.0 / bpm;
+    if !period.is_finite() || period <= 0.0 {
+        return None;
+    }
+
+    let duration = chroma.frames.len() as f32 * chroma.hop_seconds;
+    // The grid is a lattice, so the first beat may sit before zero.
+    let first_beat = ((0.0 - beat_phase) / period).floor() as i64;
+    let last_beat = ((duration - beat_phase) / period).floor() as i64;
+    if last_beat - first_beat + 1 < (BEATS_PER_BAR * 2) as i64 {
+        return None;
+    }
+
+    let count = (last_beat - first_beat + 1) as usize;
+    let mut sums = vec![[0.0f32; 12]; count];
+    let mut seen = vec![0usize; count];
+    for (index, frame) in chroma.frames.iter().enumerate() {
+        let time = index as f32 * chroma.hop_seconds;
+        let beat = ((time - beat_phase) / period).floor() as i64 - first_beat;
+        let slot = beat.clamp(0, count as i64 - 1) as usize;
+        for (class, value) in frame.iter().enumerate() {
+            sums[slot][class] += value;
+        }
+        seen[slot] += 1;
+    }
+
+    // One normalised chroma vector per beat; silence stays a zero vector.
+    let beats: Vec<[f32; 12]> = sums
+        .into_iter()
+        .zip(seen)
+        .map(|(sum, frames)| {
+            if frames == 0 {
+                return [0.0; 12];
+            }
+            let mut mean = sum.map(|value| value / frames as f32);
+            let norm = mean.iter().map(|value| value * value).sum::<f32>().sqrt();
+            if norm > 0.0 {
+                for value in &mut mean {
+                    *value /= norm;
+                }
+            }
+            mean
+        })
+        .collect();
+
+    let mut best: Option<(usize, f32)> = None;
+    for offset in 0..BEATS_PER_BAR {
+        let mut score = 0.0;
+        let mut pairs = 0usize;
+        for beat in (offset..beats.len()).step_by(BEATS_PER_BAR) {
+            let Some(ahead) = beats.get(beat + BEATS_PER_BAR) else {
+                break;
+            };
+            let similarity: f32 = beats[beat].iter().zip(ahead).map(|(a, b)| a * b).sum();
+            if similarity <= 0.0 {
+                continue;
+            }
+            score += similarity;
+            pairs += 1;
+        }
+        if pairs == 0 {
+            continue;
+        }
+        let score = score / pairs as f32;
+        // Strict comparison keeps the lowest offset when bars repeat evenly.
+        if best.is_none_or(|(_, best_score)| score > best_score) {
+            best = Some((offset, score));
+        }
+    }
+
+    let (offset, _) = best?;
+    let bar = period * BEATS_PER_BAR as f32;
+    Some((beat_phase + offset as f32 * period).rem_euclid(bar))
 }

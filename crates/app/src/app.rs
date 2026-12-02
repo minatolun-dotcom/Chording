@@ -72,8 +72,15 @@ pub struct ChordaiApp {
     pub(crate) jobs: Vec<Job>,
     /// Chord detail used for new analyses and when re-analysing.
     pub(crate) complexity: ChordComplexity,
-    /// Draw chords snapped to the detected beat grid when a tempo is known.
-    pub(crate) snap_to_beat: bool,
+    /// True while a waveform drag is driving playback, so the playhead follows
+    /// the finger instead of the audio clock.
+    pub(crate) jogging: bool,
+    /// Throttles re-seeks during a backwards jog: the platform player cannot
+    /// run backwards, so it is moved back and kept playing.
+    pub(crate) jog_seek_at: Option<Instant>,
+    /// Last rate sent to the player, so a drag does not re-configure the audio
+    /// engine on every frame.
+    pub(crate) jog_rate: f32,
     /// Leftmost visible second of the timeline; `None` until it is placed.
     pub(crate) timeline_offset: Option<f32>,
     /// Jump the timeline back to the playhead after a seek or a fresh play.
@@ -203,7 +210,9 @@ impl ChordaiApp {
             insets_ready: true,
             jobs: Vec::new(),
             complexity,
-            snap_to_beat: true,
+            jogging: false,
+            jog_seek_at: None,
+            jog_rate: 1.0,
             timeline_offset: None,
             follow_cursor: false,
             timeline_momentum: 0.0,
@@ -303,11 +312,61 @@ impl ChordaiApp {
     }
 
     pub(crate) fn stop_playback(&mut self) {
+        self.jogging = false;
+        self.jog_seek_at = None;
+        self.jog_rate = 1.0;
         self.player.stop();
+    }
+
+    /// Move the playhead with a waveform drag and let the audio follow the
+    /// swipe. A forward swipe plays at the swipe rate; playback cannot run
+    /// backwards, so a backwards swipe re-seeks and keeps sounding forward.
+    pub(crate) fn jog_playback(&mut self, time: f32, rate: f32) {
+        self.cursor_time = Some(time);
+        self.follow_cursor = false;
+        if !self.player.is_playing() {
+            return;
+        }
+        self.jogging = true;
+        if rate > 0.0 {
+            let speed = rate.clamp(0.5, 4.0);
+            if (speed - self.jog_rate).abs() >= 0.05 {
+                self.player.set_speed(speed);
+                self.jog_rate = speed;
+            }
+        } else {
+            self.player.set_speed(1.0);
+            let due = self
+                .jog_seek_at
+                .is_none_or(|at| at.elapsed() >= Duration::from_millis(90));
+            if due {
+                self.player.seek(time);
+                self.jog_seek_at = Some(Instant::now());
+            }
+        }
+    }
+
+    /// Settle playback where the swipe left the playhead and return to 1x.
+    pub(crate) fn end_jog(&mut self, time: f32) {
+        self.jogging = false;
+        self.jog_seek_at = None;
+        self.cursor_time = Some(time);
+        if self.player.is_playing() {
+            self.player.set_speed(1.0);
+            self.player.seek(time);
+        }
+        self.jog_rate = 1.0;
+        self.follow_cursor = true;
     }
 
     pub(crate) fn update_playhead(&mut self) {
         if !self.player.is_playing() {
+            // A song that stopped on its own must not leave the playhead stuck
+            // on the last jog position.
+            self.jogging = false;
+            return;
+        }
+        if self.jogging {
             return;
         }
         if let Some(position) = self.player.position() {
@@ -341,6 +400,8 @@ impl ChordaiApp {
         self.timeline_offset = None;
         self.follow_cursor = false;
         self.timeline_momentum = 0.0;
+        self.jogging = false;
+        self.jog_seek_at = None;
         // A preview for the previous song must not land on this one.
         self.jobs.retain(|job| !matches!(job, Job::Waveform { .. }));
 
@@ -691,15 +752,22 @@ impl ChordaiApp {
                     Screen::Dictionary => "dictionary_scroll",
                     Screen::About => "about_scroll",
                 };
+                // The home page is one fixed page: it never scrolls as a
+                // whole, so the title and import card stay put and the song
+                // list is bounded to the space that is left.
+                if self.screen == Screen::Library {
+                    theme::centered(ui, |ui| ui::library::show(self, ui));
+                    return;
+                }
                 egui::ScrollArea::vertical()
                     .id_salt(id)
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         theme::centered(ui, |ui| match self.screen {
-                            Screen::Library => ui::library::show(self, ui),
                             Screen::Analysis => ui::analysis::show(self, ui),
                             Screen::Dictionary => ui::dictionary::show(self, ui),
                             Screen::About => ui::about(self, ui),
+                            Screen::Library => {}
                         });
                         ui.add_space(24.0);
                     });
@@ -796,7 +864,6 @@ mod tests {
 
         let app = ChordaiApp::with_root(root.clone(), Insets::default());
         assert_eq!(app.complexity, ChordComplexity::Basic);
-        assert!(app.snap_to_beat);
 
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -970,6 +1037,26 @@ mod tests {
                 .any(|job| matches!(job, Job::Analyse { .. })),
             "opening a stale song must start an analysis"
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn jogging_a_paused_song_only_moves_the_playhead() {
+        let root = std::env::temp_dir().join(format!(
+            "chordai-jog-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&root).expect("library dir");
+        let mut app = ChordaiApp::with_root(root.clone(), Insets::default());
+
+        app.jog_playback(12.5, 1.8);
+        assert_eq!(app.cursor_time, Some(12.5));
+        assert!(!app.jogging, "a paused song has no audio to jog");
+
         let _ = std::fs::remove_dir_all(&root);
     }
 

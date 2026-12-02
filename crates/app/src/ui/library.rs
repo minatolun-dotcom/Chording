@@ -18,9 +18,9 @@ pub fn show(app: &mut ChordaiApp, ui: &mut egui::Ui) {
         .map(|library| library.entries().to_vec())
         .unwrap_or_default();
 
-    ui.add_space(8.0);
+    ui.add_space(4.0);
     theme::title(ui, "Your songs");
-    ui.add_space(2.0);
+    ui.add_space(1.0);
     theme::caption(
         ui,
         match entries.len() {
@@ -29,11 +29,11 @@ pub fn show(app: &mut ChordaiApp, ui: &mut egui::Ui) {
             count => format!("{count} songs on this device"),
         },
     );
-    ui.add_space(18.0);
+    ui.add_space(14.0);
 
     import_card(app, ui);
 
-    ui.add_space(22.0);
+    ui.add_space(10.0);
     if entries.is_empty() {
         empty_state(ui);
         return;
@@ -45,12 +45,29 @@ pub fn show(app: &mut ChordaiApp, ui: &mut egui::Ui) {
             theme::caption(ui, "Newest first");
         });
     });
-    ui.add_space(6.0);
+    ui.add_space(4.0);
 
-    for entry in entries.iter().rev() {
-        song_row(app, ui, entry);
-        ui.add_space(8.0);
-    }
+    // The page does not scroll. The list is the only part that may, and only
+    // when there are more songs than the screen can hold, so every song stays
+    // reachable without the whole page moving.
+    let height = (ui.clip_rect().bottom() - ui.cursor().top() - 8.0).max(96.0);
+    let width = ui.available_width();
+    ui.allocate_ui_with_layout(
+        Vec2::new(width, height),
+        egui::Layout::top_down(egui::Align::Min),
+        |ui| {
+            egui::ScrollArea::vertical()
+                .id_salt("song_list")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.set_width(width);
+                    for entry in entries.iter().rev() {
+                        song_row(app, ui, entry);
+                        ui.add_space(6.0);
+                    }
+                });
+        },
+    );
 }
 
 fn import_card(app: &mut ChordaiApp, ui: &mut egui::Ui) {
@@ -59,7 +76,7 @@ fn import_card(app: &mut ChordaiApp, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             ui.label(
                 RichText::new("Add a song")
-                    .font(theme::semibold(17.0))
+                    .font(theme::semibold(16.0))
                     .color(theme::CREAM),
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -69,18 +86,12 @@ fn import_card(app: &mut ChordaiApp, ui: &mut egui::Ui) {
                 }
             });
         });
-        ui.add_space(2.0);
-        theme::caption(
-            ui,
-            "Choose an audio file, or paste a direct, YouTube or SoundCloud link.",
-        );
-        ui.add_space(12.0);
-
+        ui.add_space(8.0);
         if theme::primary_button(ui, "Choose audio file", ui.available_width()).clicked() {
             pick_file(app);
         }
 
-        ui.add_space(10.0);
+        ui.add_space(8.0);
         let gap = 10.0;
         let input_width = (ui.available_width() - 64.0 - gap).max(120.0);
         ui.horizontal(|ui| {
@@ -103,18 +114,13 @@ fn import_card(app: &mut ChordaiApp, ui: &mut egui::Ui) {
                 add_url(app);
             }
         });
-        ui.add_space(8.0);
-        theme::caption(
-            ui,
-            "Audio is copied into this app's private storage. Links are downloaded first.",
-        );
     });
 }
 
 fn empty_state(ui: &mut egui::Ui) {
     theme::card(ui, |ui| {
-        crate::ui::chord_sketch(ui, 170.0);
-        ui.add_space(6.0);
+        crate::ui::chord_sketch(ui, 100.0);
+        ui.add_space(2.0);
         ui.vertical_centered(|ui| {
             ui.label(
                 RichText::new("Your first song goes here")
@@ -123,11 +129,9 @@ fn empty_state(ui: &mut egui::Ui) {
             );
             ui.add_space(2.0);
             ui.label(
-                RichText::new(
-                    "Import a track and this screen will show its chords, key and tempo.",
-                )
-                .font(theme::regular(13.5))
-                .color(theme::MUTED),
+                RichText::new("Import a track to see its chords, key and tempo.")
+                    .font(theme::regular(13.5))
+                    .color(theme::MUTED),
             );
         });
     });
@@ -135,7 +139,7 @@ fn empty_state(ui: &mut egui::Ui) {
 
 fn song_row(app: &mut ChordaiApp, ui: &mut egui::Ui, entry: &LibraryEntry) {
     let width = ui.available_width();
-    let height = 76.0;
+    let height = 72.0;
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
     let trash_rect = Rect::from_center_size(
         Pos2::new(rect.right() - 24.0, rect.center().y),
@@ -178,7 +182,7 @@ fn song_row(app: &mut ChordaiApp, ui: &mut egui::Ui, entry: &LibraryEntry) {
         (text_right - text_left).max(40.0),
     );
     painter.text(
-        Pos2::new(text_left, rect.top() + 23.0),
+        Pos2::new(text_left, rect.top() + 22.0),
         Align2::LEFT_CENTER,
         title,
         theme::medium(15.0),
@@ -190,7 +194,7 @@ fn song_row(app: &mut ChordaiApp, ui: &mut egui::Ui, entry: &LibraryEntry) {
         "Not analysed"
     };
     painter.text(
-        Pos2::new(text_left, rect.top() + 45.0),
+        Pos2::new(text_left, rect.top() + 43.0),
         Align2::LEFT_CENTER,
         format!("{} · {state}", source_label(&entry.origin)),
         theme::regular(11.5),

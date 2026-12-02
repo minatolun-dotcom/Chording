@@ -58,7 +58,8 @@ pub struct ChordSegment {
 /// stale and are re-analysed the next time the song is opened.
 ///
 /// 2: chords are decoded on the beat grid with a harmonic-rhythm model.
-pub const ANALYSIS_REVISION: u32 = 2;
+/// 3: the grid is anchored to a detected downbeat, not an arbitrary beat.
+pub const ANALYSIS_REVISION: u32 = 3;
 
 /// The complete result of analysing one audio file.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -66,7 +67,9 @@ pub struct Analysis {
     pub segments: Vec<ChordSegment>,
     pub key: Option<String>,
     pub bpm: Option<f32>,
-    /// Time in seconds of the first detected beat, used to draw a beat grid.
+    /// Time in seconds of the first downbeat, used to draw the beat grid and
+    /// to place chord changes. Falls back to the first detected beat when the
+    /// bar could not be found.
     #[serde(default)]
     pub beat_phase: Option<f32>,
     /// Chord vocabulary used for this analysis, so a changed setting can

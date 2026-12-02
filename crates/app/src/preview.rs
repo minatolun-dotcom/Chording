@@ -383,6 +383,11 @@ mod tests {
 
         let mut empty = ChordaiApp::with_root(root.join("empty"), Insets::default());
         preview.capture(&mut empty, phone, &directory.join("songs-empty.ppm"));
+        preview.capture(
+            &mut empty,
+            Vec2::new(320.0, 640.0),
+            &directory.join("songs-empty-small.ppm"),
+        );
 
         let mut app = ChordaiApp::with_root(root.join("songs"), Insets::default());
         let id = app

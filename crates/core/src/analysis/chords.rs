@@ -5,6 +5,10 @@ use crate::analysis::chroma::Chroma;
 use crate::theory::ChordSegment;
 
 const CONFIDENCE_THRESHOLD: f32 = 0.55;
+/// When two labels score within this share of the best, the plainer one wins.
+/// Extra tones are usually overtones or bleed from a neighbouring chord, so a
+/// seventh or a suspended reading needs a clear margin to beat the triad.
+const SIMPLICITY_MARGIN: f32 = 0.10;
 /// Every template tone must reach this fraction of the strongest template tone.
 /// This rejects single notes and root+fifth dyads that would otherwise score as
 /// complete triads.
@@ -121,6 +125,26 @@ fn templates(complexity: ChordComplexity) -> &'static [Template] {
     }
 }
 
+/// The part of a label after its root, e.g. `m7` in `C#m7`.
+fn suffix_of(label: &str) -> &str {
+    let mut end = label.chars().next().map_or(0, |ch| ch.len_utf8());
+    if matches!(label.chars().nth(1), Some('#' | 'b')) {
+        end += 1;
+    }
+    &label[end..]
+}
+
+/// How plain a chord label is: a triad first, then suspended or altered
+/// triads, then labels that add a tone (sixths, sevenths). Used to break
+/// near-ties in favour of the simpler reading.
+fn simplicity(label: &str) -> u8 {
+    match suffix_of(label) {
+        "" | "m" => 0,
+        "sus2" | "sus4" | "dim" | "aug" => 1,
+        _ => 2,
+    }
+}
+
 /// Return the best chord label and its confidence for one frame.
 fn classify_with(frame: &[f32; 12], templates: &[Template]) -> Option<(String, f32)> {
     let energy = frame.iter().map(|v| v * v).sum::<f32>().sqrt();
@@ -157,7 +181,15 @@ fn classify_with(frame: &[f32; 12], templates: &[Template]) -> Option<(String, f
     }
 
     candidates.sort_by(|a, b| b.1.total_cmp(&a.1));
-    let (label, score) = candidates.first()?;
+    let best = candidates.first()?;
+    // Within the margin, take the plainest label rather than the loudest one:
+    // a triad plus one bleeding overtone should not read as a seventh.
+    let floor = best.1 * (1.0 - SIMPLICITY_MARGIN);
+    let (label, score) = candidates
+        .iter()
+        .take_while(|(_, score)| *score >= floor)
+        .min_by_key(|(label, _)| simplicity(label))
+        .unwrap_or(best);
     if *score < CONFIDENCE_THRESHOLD {
         return None;
     }
@@ -259,12 +291,10 @@ const BEATS_PER_BAR: i64 = 4;
 /// on the downbeat, sometimes on beat 3, and less often on the weak beats 2 and
 /// 4, so a change there has to be better supported to win.
 ///
-/// The weak-beat cost stays below a whole unit on purpose: the beat phase is
-/// estimated from onsets, not from the bar, so a real change can land on what
-/// this model thinks is a weak beat. Tuning against band-like mixes showed
-/// that banning those changes outright collapsed genuine half-bar harmony
-/// (a ii-V per bar) into one chord per bar.
-const CHANGE_COST: [f32; BEATS_PER_BAR as usize] = [0.0, 0.45, 0.10, 0.45];
+/// The grid is anchored to a detected downbeat, so these positions are the
+/// real bar. A change on a weak beat therefore has to beat the current chord
+/// by more than a whole unit of evidence before it wins.
+const CHANGE_COST: [f32; BEATS_PER_BAR as usize] = [0.0, 0.9, 0.10, 1.0];
 /// Base cost of leaving a chord, so a marginally better label does not win on
 /// every single beat.
 const SWITCH_COST: f32 = 0.14;
@@ -292,6 +322,11 @@ fn label_share(weights: &[(String, f32)], total: f32, label: &str) -> f32 {
 /// weak beats only change when the evidence is overwhelming. Runs shorter than
 /// half a bar are folded into the neighbour with more evidence, so a passing
 /// chord never becomes a timeline entry.
+///
+/// `beat_phase` should be the first downbeat when one is known
+/// ([`super::tempo::detect_downbeat`]); passing any other beat still works but
+/// its metric positions are arbitrary. Audio before the first downbeat is
+/// decoded as a pickup bar rather than being folded into beat one.
 pub fn detect_with_grid(
     chroma: &Chroma,
     complexity: ChordComplexity,
@@ -314,17 +349,24 @@ pub fn detect_with_grid(
         .collect();
 
     let duration = chroma.frames.len() as f32 * chroma.hop_seconds;
-    let phase = beat_phase.rem_euclid(period);
-    let beat_count = (((duration - phase) / period).ceil() as i64).max(1);
-    let mut weights: Vec<Vec<(String, f32)>> = vec![Vec::new(); beat_count as usize];
-    let mut totals = vec![0.0f32; beat_count as usize];
+    // Keep the phase as given: wrapping it into one beat would move the index
+    // origin by a whole number of beats and with it every metric position.
+    let phase = beat_phase;
+    // The grid is a lattice: with a downbeat later than zero the song opens
+    // with a pickup bar, which is decoded as its own beats (index < 0) instead
+    // of being merged into the downbeat and smearing the first chord.
+    let first_beat = ((0.0 - phase) / period).floor() as i64;
+    let last_beat = ((duration - phase) / period).floor() as i64;
+    let beat_count = (last_beat - first_beat + 1).max(1) as usize;
+    let mut weights: Vec<Vec<(String, f32)>> = vec![Vec::new(); beat_count];
+    let mut totals = vec![0.0f32; beat_count];
     for (index, label) in labels.iter().enumerate() {
         let Some((name, confidence)) = label else {
             continue;
         };
         let time = index as f32 * chroma.hop_seconds;
-        // Frames in the short pickup before the first beat belong to beat one.
-        let beat = (((time - phase) / period).floor() as i64).clamp(0, beat_count - 1);
+        let beat =
+            (((time - phase) / period).floor() as i64 - first_beat).clamp(0, beat_count as i64 - 1);
         let entry = &mut weights[beat as usize];
         match entry.iter_mut().find(|(existing, _)| existing == name) {
             Some((_, weight)) => *weight += confidence,
@@ -353,7 +395,8 @@ pub fn detect_with_grid(
         .collect();
     let mut back: Vec<Vec<usize>> = vec![(0..names.len()).collect()];
     for beat in 1..weights.len() {
-        let metric = CHANGE_COST[beat.rem_euclid(BEATS_PER_BAR as usize)];
+        let metric_beat = (first_beat + beat as i64).rem_euclid(BEATS_PER_BAR);
+        let metric = CHANGE_COST[metric_beat as usize];
         let mut next = vec![0.0f32; names.len()];
         let mut from = vec![0usize; names.len()];
         for (index, name) in names.iter().enumerate() {
@@ -461,12 +504,8 @@ pub fn detect_with_grid(
 
     let mut segments = Vec::with_capacity(runs.len());
     for run in runs {
-        let start = if run.first <= 0 {
-            0.0
-        } else {
-            phase + run.first as f32 * period
-        };
-        let end = (phase + (run.last + 1) as f32 * period).min(duration);
+        let start = (phase + (first_beat + run.first) as f32 * period).max(0.0);
+        let end = (phase + (first_beat + run.last + 1) as f32 * period).min(duration);
         if end <= start {
             continue;
         }
@@ -659,11 +698,10 @@ mod tests {
     }
 
     #[test]
-    fn half_bar_alternation_survives_a_phase_offset() {
-        // A ii-V per bar, two beats each, with the beat phase off by almost a
-        // beat. Real changes therefore land on what the metric model calls
-        // weak beats; they must still survive instead of collapsing into one
-        // chord per bar.
+    fn half_bar_alternation_survives_on_the_downbeat_grid() {
+        // A ii-V per bar, two beats each, on a grid anchored to the downbeat.
+        // A change on beat 3 is real harmony and must survive, unlike a
+        // one-beat passing tone.
         let mut frames = repeated(minor_frame(2), 60); // Dm for two beats
         frames.extend(repeated(major_frame(7), 60)); // G for two beats
         frames.extend(repeated(minor_frame(2), 60));
@@ -673,7 +711,7 @@ mod tests {
             &chroma_of(frames, 0.02),
             ChordComplexity::Precise,
             100.0,
-            0.56,
+            0.0,
         );
         let chords: Vec<&str> = segments
             .iter()
@@ -685,6 +723,14 @@ mod tests {
         );
         assert!(chords.contains(&"Dm"), "chords were {chords:?}");
         assert!(chords.contains(&"G"), "chords were {chords:?}");
+        // Every change is on the downbeat or on beat 3.
+        for segment in segments.iter().skip(1) {
+            let beat = segment.start / 0.6;
+            assert!(
+                (beat - beat.round()).abs() < 1e-3 && beat.round() as i64 % 2 == 0,
+                "change at beat {beat} is not on the bar or half-bar"
+            );
+        }
     }
 
     #[test]
@@ -705,6 +751,39 @@ mod tests {
         assert!(
             (beats - beats.round()).abs() < 1e-3,
             "change at {change}s is not on a beat"
+        );
+    }
+
+    #[test]
+    fn a_bleeding_overtone_does_not_turn_a_triad_into_a_seventh() {
+        // C E G plus a weak B: the seventh scores almost as well as the triad,
+        // so the plainer reading has to win.
+        let mut frame = [0.0f32; 12];
+        for interval in [0, 4, 7] {
+            frame[interval] = 1.0;
+        }
+        frame[11] = 0.35;
+        let norm = frame.iter().map(|v| v * v).sum::<f32>().sqrt();
+        let frame = frame.map(|value| value / norm);
+        assert_eq!(
+            classify_with(&frame, &PRECISE_TEMPLATES).map(|(label, _)| label),
+            Some("C".to_string())
+        );
+    }
+
+    #[test]
+    fn a_real_seventh_still_wins() {
+        // All four tones present and equal: a conflation this strong is
+        // harmony, not bleed, so the seventh survives the simplicity rule.
+        let mut frame = [0.0f32; 12];
+        for interval in [0, 4, 7, 11] {
+            frame[interval] = 1.0;
+        }
+        let norm = frame.iter().map(|v| v * v).sum::<f32>().sqrt();
+        let frame = frame.map(|value| value / norm);
+        assert_eq!(
+            classify_with(&frame, &PRECISE_TEMPLATES).map(|(label, _)| label),
+            Some("CM7".to_string())
         );
     }
 

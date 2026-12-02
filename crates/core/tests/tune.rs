@@ -267,6 +267,40 @@ fn one_chord_per_bar_survives_the_mix() {
     assert_eq!(analysis.key.as_deref(), Some("C"));
 }
 
+/// The downbeat is found from harmony, so changes land on bar lines even when
+/// the onset phase sits a beat away from the true bar.
+#[test]
+fn chord_changes_land_on_detected_downbeats() {
+    let folk = [
+        ("C", 4),
+        ("G", 4),
+        ("Am", 4),
+        ("F", 4),
+        ("C", 4),
+        ("G", 4),
+        ("F", 4),
+        ("C", 4),
+    ];
+    let analysis = analyze(&mix(&folk, 100.0));
+    let beat = 60.0 / analysis.bpm.expect("tempo");
+    let bar = beat * 4.0;
+    let phase = analysis.beat_phase.expect("downbeat");
+
+    // The mix starts on a downbeat, so the chosen phase must sit on its bar
+    // grid (any bar is a valid representative).
+    let offset = phase.rem_euclid(bar);
+    let distance = offset.min(bar - offset);
+    assert!(distance < 0.12, "downbeat {phase}s is off the bar grid");
+
+    for segment in analysis.segments.iter().skip(1) {
+        let position = (segment.start - phase) / beat;
+        assert!(
+            (position / 4.0 - (position / 4.0).round()).abs() < 0.01,
+            "chord change at beat {position} is not a downbeat"
+        );
+    }
+}
+
 /// Half-bar harmony has to stay: a change on beat 3 is something a player can
 /// follow, unlike the one-beat flicker the decoder used to emit.
 #[test]

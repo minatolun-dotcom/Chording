@@ -1,6 +1,7 @@
 package com.chordairust.app;
 
 import android.media.MediaPlayer;
+import android.media.PlaybackParams;
 
 import java.io.File;
 
@@ -115,6 +116,22 @@ public final class AudioPlayer {
             return true;
         } catch (Exception error) {
             return false;
+        }
+    }
+
+    /**
+     * Playback rate used while the user jogs the waveform with a finger. A
+     * speed of 1.0 is normal; MediaPlayer rejects zero and negative rates.
+     */
+    public static synchronized void setSpeed(float speed) {
+        try {
+            if (player == null || !player_prepared) {
+                return;
+            }
+            PlaybackParams params = player.getPlaybackParams();
+            params.setSpeed(speed <= 0.0f ? 1.0f : speed);
+            player.setPlaybackParams(params);
+        } catch (Exception ignored) {
         }
     }
 

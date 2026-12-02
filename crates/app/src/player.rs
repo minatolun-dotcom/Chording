@@ -140,6 +140,18 @@ mod android {
             }
         }
 
+        pub(super) fn set_speed(&self, speed: f32) {
+            let _ = with_env(self.app.as_ref(), move |env| {
+                env.call_static_method(
+                    jni_str!("com/chordairust/app/AudioPlayer"),
+                    jni_str!("setSpeed"),
+                    jni_sig!("(F)V"),
+                    &[JValue::Float(speed)],
+                )?;
+                Ok(())
+            });
+        }
+
         pub(super) fn seek(&self, seconds: f32) {
             let milliseconds = (seconds.max(0.0) * 1000.0) as i32;
             let _ = with_env(self.app.as_ref(), move |env| {
@@ -208,6 +220,8 @@ mod desktop {
         played: f32,
         started: Instant,
         playing: bool,
+        /// Playback rate, so `position` advances at the jog speed too.
+        speed: f32,
         _stream: Option<rodio::OutputStream>,
         sink: Option<rodio::Sink>,
     }
@@ -219,8 +233,24 @@ mod desktop {
                 played: 0.0,
                 started: Instant::now(),
                 playing: false,
+                speed: 1.0,
                 _stream: None,
                 sink: None,
+            }
+        }
+
+        pub(super) fn set_speed(&mut self, speed: f32) {
+            let speed = speed.clamp(0.25, 4.0);
+            if (speed - self.speed).abs() < 1.0e-3 {
+                return;
+            }
+            if self.playing {
+                self.played = self.position().unwrap_or(self.played);
+                self.started = Instant::now();
+            }
+            self.speed = speed;
+            if let Some(sink) = &self.sink {
+                sink.set_speed(speed);
             }
         }
 
@@ -295,7 +325,7 @@ mod desktop {
                 return None;
             }
             let elapsed = if self.playing {
-                self.started.elapsed().as_secs_f32()
+                self.started.elapsed().as_secs_f32() * self.speed
             } else {
                 0.0
             };
@@ -314,6 +344,7 @@ mod desktop {
             self._stream = None;
             self.played = 0.0;
             self.playing = false;
+            self.speed = 1.0;
         }
     }
 }
@@ -365,6 +396,11 @@ impl Player {
 
     pub fn seek(&mut self, seconds: f32) {
         self.inner.seek(seconds);
+    }
+
+    /// Playback rate while jogging the waveform; 1.0 is normal speed.
+    pub fn set_speed(&mut self, speed: f32) {
+        self.inner.set_speed(speed);
     }
 
     pub fn position(&self) -> Option<f32> {
