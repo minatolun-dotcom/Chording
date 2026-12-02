@@ -103,6 +103,64 @@ fn subdivided_slow_song_is_not_read_at_double_time() {
     assert!((65.0..=75.0).contains(&bpm), "bpm was {bpm}");
 }
 
+/// A slow pulse with a triplet subdivision: 63 BPM is the beat a listener
+/// taps, while a 4:3 dotted reading near 83 BPM can score better because the
+/// tempo prior favours faster songs. Raw periodicity must win here.
+#[test]
+fn triplet_subdivision_does_not_replace_the_slow_pulse() {
+    let seconds = 30.0f32;
+    let mut samples = vec![0.0f32; (RATE as f32 * seconds) as usize];
+    let mut add_clicks = |bpm: f32, amp: f32, length: usize| {
+        let mut time = 0.0f32;
+        while time < seconds {
+            let start = (time * RATE as f32) as usize;
+            for offset in 0..length {
+                if let Some(sample) = samples.get_mut(start + offset) {
+                    *sample += amp * (1.0 - offset as f32 / length as f32);
+                }
+            }
+            time += 60.0 / bpm;
+        }
+    };
+    add_clicks(63.0, 1.0, 500);
+    add_clicks(83.35, 0.95, 300);
+    for sample in &mut samples {
+        *sample = sample.clamp(-1.0, 1.0);
+    }
+    let bpm = tempo::detect_bpm(&from_pcm(samples, RATE)).expect("tempo should be detected");
+    assert!((60.0..=66.0).contains(&bpm), "bpm was {bpm}");
+}
+
+/// A 6/8 song at 78 BPM whose sixteenth-note cross-rhythm is louder than the
+/// beat: four accents per three beats put the strongest period at 104 BPM
+/// (78 x 4/3). Brandon Lake's "Gratitude" measures exactly this way, but the
+/// beat a listener taps is the 78.
+#[test]
+fn dotted_cross_rhythm_does_not_replace_the_6_8_pulse() {
+    let seconds = 40.0f32;
+    let mut samples = vec![0.0f32; (RATE as f32 * seconds) as usize];
+    let mut add_clicks = |bpm: f32, amp: f32, length: usize| {
+        let mut time = 0.0f32;
+        while time < seconds {
+            let start = (time * RATE as f32) as usize;
+            for offset in 0..length {
+                if let Some(sample) = samples.get_mut(start + offset) {
+                    *sample += amp * (1.0 - offset as f32 / length as f32);
+                }
+            }
+            time += 60.0 / bpm;
+        }
+    };
+    add_clicks(78.0, 0.65, 500);
+    add_clicks(78.0 * 3.0, 0.18, 160);
+    add_clicks(78.0 * 4.0 / 3.0, 1.0, 300);
+    for sample in &mut samples {
+        *sample = sample.clamp(-1.0, 1.0);
+    }
+    let bpm = tempo::detect_bpm(&from_pcm(samples, RATE)).expect("tempo should be detected");
+    assert!((74.0..=82.0).contains(&bpm), "bpm was {bpm}");
+}
+
 #[test]
 fn tempo_at_120_bpm() {
     let bpm = tempo::detect_bpm(&click_track()).expect("tempo should be detected");

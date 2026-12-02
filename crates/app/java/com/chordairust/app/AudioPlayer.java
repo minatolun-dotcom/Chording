@@ -46,14 +46,17 @@ public final class AudioPlayer {
         media.setOnPreparedListener(mp -> {
             player = mp;
             player_prepared = true;
-            if (pending_start) {
-                pending_start = false;
-                mp.start();
-            }
+            // Seek before starting: starting first plays a moment at 0:00 and
+            // then jumps to the requested position, which is audible as a
+            // stutter when a song is opened away from its beginning.
             if (pending_seek_ms > 0) {
                 int milliseconds = pending_seek_ms;
                 pending_seek_ms = 0;
                 mp.seekTo(milliseconds);
+            }
+            if (pending_start) {
+                pending_start = false;
+                mp.start();
             }
         });
         try {

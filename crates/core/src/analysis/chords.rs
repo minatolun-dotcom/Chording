@@ -23,6 +23,16 @@ const FOREIGN_CHORD_PENALTY: f32 = 0.12;
 /// third is blurred is the most common way a major song grows a minor chord it
 /// never plays.
 const QUALITY_MISMATCH_PENALTY: f32 = 0.14;
+/// Reward for a candidate whose root is the note actually sounding in the bass.
+/// This is the cue that separates B from G#m: they share B and D#, so the upper
+/// notes cannot decide it, while the bassist plays the chord root. It is a
+/// bonus, not a rule, so inversions and rootless voicings still win on notes.
+const BASS_ROOT_BONUS: f32 = 0.12;
+/// A minor chord and its relative major share two tones (G#m and B differ only
+/// by F# vs G#). When the low band is clearly playing the relative major's
+/// root, the bar is the major chord, not its relative minor.
+const RELATIVE_MAJOR_BASS_RATIO: f32 = 1.5;
+const RELATIVE_MAJOR_BASS_FLOOR: f32 = 0.35;
 /// Median-filter width, in frames, before merging labels into segments.
 const SMOOTHING_WINDOW: usize = 5;
 /// Segments shorter than this are folded into their neighbour.
@@ -115,13 +125,13 @@ fn templates(complexity: ChordComplexity) -> &'static [Template] {
 /// The song's scale, used to break near-ties in favour of chords the key
 /// actually contains.
 #[derive(Clone, Copy)]
-struct Key {
-    root: usize,
-    minor: bool,
+pub(crate) struct Key {
+    pub(crate) root: usize,
+    pub(crate) minor: bool,
 }
 
 impl Key {
-    fn parse(label: &str) -> Option<Self> {
+    pub(crate) fn parse(label: &str) -> Option<Self> {
         let (name, minor) = match label.strip_suffix('m') {
             Some(name) => (name, true),
             None => (label, false),
@@ -148,7 +158,9 @@ impl Key {
             (false, 11) => Some(Some(false)),
             (true, 0) => Some(Some(true)),
             (true, 3 | 8 | 10) => Some(Some(false)),
-            (true, 5) => Some(Some(true)),
+            // Minor-key songs borrow the major IV (Dorian) as often as they
+            // use the diatonic minor iv, so both qualities are allowed.
+            (true, 5) => Some(None),
             (true, 2 | 7) => Some(None),
             _ => None,
         }
@@ -192,11 +204,12 @@ fn simplicity(label: &str) -> u8 {
 /// Return the best chord label and its confidence for one frame.
 #[cfg(test)]
 fn classify_with(frame: &[f32; 12], templates: &[Template]) -> Option<(String, f32)> {
-    classify_in_key(frame, templates, None)
+    classify_in_key(frame, None, templates, None)
 }
 
 fn classify_in_key(
     frame: &[f32; 12],
+    bass: Option<&[f32; 12]>,
     templates: &[Template],
     key: Option<Key>,
 ) -> Option<(String, f32)> {
@@ -229,6 +242,9 @@ fn classify_in_key(
 
             let mut score = intervals.iter().map(|index| frame[*index]).sum::<f32>()
                 / (intervals.len() as f32).sqrt();
+            if let Some(bass) = bass {
+                score += BASS_ROOT_BONUS * bass[root];
+            }
             let label = format!("{root_name}{}", template.suffix);
             if let Some(key) = key {
                 score -= key.penalty(root, template.suffix);
@@ -302,7 +318,8 @@ pub fn detect_with_key(
     let raw: Vec<Option<(String, f32)>> = chroma
         .frames
         .iter()
-        .map(|frame| classify_in_key(frame, set, key))
+        .enumerate()
+        .map(|(index, frame)| classify_in_key(frame, chroma.bass.get(index), set, key))
         .collect();
     let labels: Vec<Option<(String, f32)>> = (0..raw.len())
         .map(|index| median_label(&raw, index))
@@ -348,7 +365,121 @@ pub fn detect_with_key(
         }
         merged.push(segment);
     }
+    apply_bass_roots(&mut merged, chroma);
     merged
+}
+
+/// Mean low-band chroma over a segment, or `None` when there is no bass data or
+/// the segment falls outside it.
+fn mean_bass(chroma: &Chroma, start: f32, end: f32) -> Option<[f32; 12]> {
+    if chroma.bass.is_empty() || chroma.hop_seconds <= 0.0 {
+        return None;
+    }
+    let first = (start / chroma.hop_seconds).floor().max(0.0) as usize;
+    let last = ((end / chroma.hop_seconds).ceil() as usize).min(chroma.bass.len());
+    if first >= last {
+        return None;
+    }
+    let mut mean = [0.0f32; 12];
+    for frame in &chroma.bass[first..last] {
+        for (slot, value) in mean.iter_mut().zip(frame) {
+            *slot += value;
+        }
+    }
+    for value in &mut mean {
+        *value /= (last - first) as f32;
+    }
+    Some(mean)
+}
+
+/// Root pitch class of a label such as `C#m`.
+fn root_of_label(label: &str) -> Option<usize> {
+    let suffix = suffix_of(label);
+    let name = label.get(..label.len().checked_sub(suffix.len())?)?;
+    ROOTS.iter().position(|root| *root == name)
+}
+
+/// Time-weighted chord roots from a keyless pass. The key detector uses this
+/// only to check whether the chosen tonic is really sounding: the average
+/// chroma blurs the tonic with the other scale tones, while the chord roots
+/// say which triads the song rests on. Frames are classified without bass so
+/// an 808 or kick on the tonic cannot inflate its mass.
+pub(crate) fn root_histogram(
+    chroma: &Chroma,
+    complexity: ChordComplexity,
+) -> ([f32; 12], [f32; 12]) {
+    let set = templates(complexity);
+    let mut roots = [0.0f32; 12];
+    let mut minor = [0.0f32; 12];
+    let mut total = 0.0f32;
+    for frame in &chroma.frames {
+        let Some((label, confidence)) = classify_in_key(frame, None, set, None) else {
+            continue;
+        };
+        let Some(root) = root_of_label(&label) else {
+            continue;
+        };
+        roots[root] += confidence;
+        if suffix_of(&label) == "m" {
+            minor[root] += confidence;
+        }
+        total += confidence;
+    }
+    if total > 0.0 {
+        for value in &mut roots {
+            *value /= total;
+        }
+        for value in &mut minor {
+            *value /= total;
+        }
+    }
+    (roots, minor)
+}
+
+/// Use the bass to resolve relative major/minor pairs.
+///
+/// The harmonic templates cannot separate B from G#m when the F# is weak or
+/// buried: both share B and D#, and the singer often supplies the G#. The
+/// bassist plays the chord root, so a plain minor bar whose relative major
+/// dominates the low band is relabeled as that major. A genuine G#m with G# in
+/// the bass keeps its label, and inversions still win on the harmonic score
+/// unless the bass strongly says otherwise.
+fn apply_bass_roots(segments: &mut Vec<ChordSegment>, chroma: &Chroma) {
+    if chroma.bass.is_empty() {
+        return;
+    }
+    for segment in segments.iter_mut() {
+        if suffix_of(&segment.chord) != "m" {
+            continue;
+        }
+        let Some(root) = root_of_label(&segment.chord) else {
+            continue;
+        };
+        let major = (root + 3) % 12;
+        let Some(bass) = mean_bass(chroma, segment.start, segment.end) else {
+            continue;
+        };
+        if bass[major] >= RELATIVE_MAJOR_BASS_FLOOR
+            && bass[major] > bass[root] * RELATIVE_MAJOR_BASS_RATIO
+        {
+            segment.chord = ROOTS[major].to_string();
+        }
+    }
+
+    // Relabeling can make neighbours identical; merge them so the timeline
+    // does not show the same chord twice in a row.
+    let mut merged: Vec<ChordSegment> = Vec::with_capacity(segments.len());
+    for segment in segments.drain(..) {
+        if let Some(previous) = merged.last_mut()
+            && previous.chord == segment.chord
+        {
+            previous.end = segment.end;
+            previous.confidence = previous.confidence.max(segment.confidence);
+            continue;
+        }
+        merged.push(segment);
+    }
+    *segments = merged;
 }
 
 /// Beats per bar assumed when weighting chord changes. The detector does not
@@ -422,7 +553,8 @@ pub fn detect_with_grid_key(
     let raw: Vec<Option<(String, f32)>> = chroma
         .frames
         .iter()
-        .map(|frame| classify_in_key(frame, set, key))
+        .enumerate()
+        .map(|(index, frame)| classify_in_key(frame, chroma.bass.get(index), set, key))
         .collect();
     let labels: Vec<Option<(String, f32)>> = (0..raw.len())
         .map(|index| median_label(&raw, index))
@@ -607,6 +739,7 @@ pub fn detect_with_grid_key(
         segments[0].start = opening.start;
         segments[0].confidence = segments[0].confidence.max(opening.confidence);
     }
+    apply_bass_roots(&mut segments, chroma);
     segments
 }
 
@@ -661,6 +794,7 @@ mod tests {
             let norm = frame.iter().map(|v| v * v).sum::<f32>().sqrt();
             Chroma {
                 frames: vec![frame.map(|value| value / norm); 20],
+                bass: Vec::new(),
                 hop_seconds: 0.02,
             }
         };
@@ -701,6 +835,58 @@ mod tests {
     }
 
     #[test]
+    fn bass_root_separates_b_from_g_sharp_minor() {
+        // B major (B D# F#) and G#m (G# B D#) share two notes: with all four
+        // sounding equally, only the bass can say which chord is being played.
+        let mut frame = [0.0f32; 12];
+        for interval in [11, 3, 6, 8] {
+            frame[interval] = 1.0;
+        }
+        let norm = frame.iter().map(|v| v * v).sum::<f32>().sqrt();
+        let frame = frame.map(|value| value / norm);
+
+        let mut bass = [0.0f32; 12];
+        bass[11] = 1.0;
+        assert_eq!(
+            classify_in_key(&frame, Some(&bass), &BASIC_TEMPLATES, None).map(|(label, _)| label),
+            Some("B".to_string())
+        );
+
+        let mut bass = [0.0f32; 12];
+        bass[8] = 1.0;
+        assert_eq!(
+            classify_in_key(&frame, Some(&bass), &BASIC_TEMPLATES, None).map(|(label, _)| label),
+            Some("G#m".to_string())
+        );
+    }
+
+    #[test]
+    fn bass_relative_major_resolves_g_sharp_minor() {
+        // G# B D# with the bass on B is B major with a strong G# in the vocal;
+        // the same notes with the bass on G# really are G#m.
+        let frames = repeated(minor_frame(8), 100);
+        let mut b_bass = [0.0f32; 12];
+        b_bass[11] = 1.0;
+        let chroma = Chroma {
+            frames: frames.clone(),
+            bass: vec![b_bass; 100],
+            hop_seconds: 0.02,
+        };
+        let segments = detect_with_grid(&chroma, ChordComplexity::Basic, 120.0, 0.0);
+        assert_eq!(segments[0].chord, "B", "segments were {segments:?}");
+
+        let mut g_bass = [0.0f32; 12];
+        g_bass[8] = 1.0;
+        let chroma = Chroma {
+            frames,
+            bass: vec![g_bass; 100],
+            hop_seconds: 0.02,
+        };
+        let segments = detect_with_grid(&chroma, ChordComplexity::Basic, 120.0, 0.0);
+        assert_eq!(segments[0].chord, "G#m", "segments were {segments:?}");
+    }
+
+    #[test]
     fn single_note_and_power_chord_are_not_chords() {
         let mut single = [0.0f32; 12];
         single[0] = 1.0;
@@ -723,6 +909,7 @@ mod tests {
         frames.extend(vec![c; 10]);
         let chroma = Chroma {
             frames,
+            bass: Vec::new(),
             hop_seconds: 0.02,
         };
         let segments = detect(&chroma);
@@ -736,6 +923,7 @@ mod tests {
     fn chroma_of(frames: Vec<[f32; 12]>, hop_seconds: f32) -> Chroma {
         Chroma {
             frames,
+            bass: Vec::new(),
             hop_seconds,
         }
     }

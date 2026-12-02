@@ -66,7 +66,16 @@ pub struct ChordSegment {
 ///    key biases near-ties toward scale chords.
 /// 6: the key is read from a I–IV–V profile, downbeats are aligned to the bar
 ///    properly, and a count-in fragment is folded into the first chord.
-pub const ANALYSIS_REVISION: u32 = 6;
+/// 7: the low band decides relative major/minor pairs, so a B chord with a
+///    strong vocal G# is no longer reported as G#m.
+/// 8: the key is refined from a sustained opening chord and weak-tonic chord
+///    roots, with the low band and chord quality deciding the mode.
+/// 9: the opening chord's root and quality refine the key further.
+/// 10: tempo correlation discards the onset envelope's noise floor and mean,
+///     so dense worship mixes no longer read fast (70 BPM came back as 110).
+/// 11: a 6/8 cross-rhythm read at 4/3 of the beat is folded back, so a 78 BPM
+///     song no longer reports 104.
+pub const ANALYSIS_REVISION: u32 = 11;
 
 /// The complete result of analysing one audio file.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

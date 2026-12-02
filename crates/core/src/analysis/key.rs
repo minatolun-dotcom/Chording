@@ -1,6 +1,8 @@
 //! Key inference by correlating the chroma with a I–IV–V key profile.
 
+use crate::analysis::chords::{self, Key};
 use crate::analysis::chroma::Chroma;
+use crate::theory::ChordComplexity;
 
 const ROOTS: [&str; 12] = [
     "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B",
@@ -52,6 +54,109 @@ pub fn detect(chroma: &Chroma) -> Option<String> {
     detect_with_confidence(chroma).map(|(key, _)| key)
 }
 
+/// Correct the chroma key with the chords the song actually plays.
+///
+/// Two mistakes survive the chroma profile on real mixes. A major key can be
+/// chosen for a minor tonic when the melody supplies the major third (F minor
+/// read as F major). And a key can be chosen whose tonic barely sounds at all
+/// (C# for a G#-minor loop). The opening sustained chord fixes the first:
+/// songs normally state their tonic, and its quality is unambiguous over
+/// several seconds. A weak tonic fixes the second. Both cues are only used
+/// when they are clear, so a genuine key is left alone.
+pub fn refine_key(
+    chroma: &Chroma,
+    complexity: ChordComplexity,
+    label: &str,
+    confidence: f32,
+    bpm: Option<f32>,
+    bar_phase: Option<f32>,
+) -> (String, f32) {
+    let Some(base) = Key::parse(label) else {
+        return (label.to_string(), confidence);
+    };
+    let (roots, minor_roots) = chords::root_histogram(chroma, complexity);
+    if roots.iter().sum::<f32>() == 0.0 {
+        return (label.to_string(), confidence);
+    }
+
+    let duration = chroma.frames.len() as f32 * chroma.hop_seconds;
+    // Frame labels flicker too much to read the opening chord; on the beat
+    // grid the sustained opening chord is one segment and its quality is clear.
+    let Some(bpm) = bpm else {
+        return (label.to_string(), confidence);
+    };
+    let segments =
+        chords::detect_with_grid_key(chroma, complexity, bpm, bar_phase.unwrap_or(0.0), None);
+    let opening = segments
+        .iter()
+        .find(|segment| segment.end - segment.start >= 5.0 && segment.start < duration * 0.25);
+    let Some(opening) = opening else {
+        return (label.to_string(), confidence);
+    };
+    let Some(chord) = Key::parse(&opening.chord) else {
+        return (label.to_string(), confidence);
+    };
+    let opening_seconds = opening.end - opening.start;
+    let mut root = base.root;
+    if chord.root != base.root
+        && roots[chord.root] > 0.15
+        && (roots[base.root] < 0.12 || opening_seconds >= 10.0)
+    {
+        // Either the chosen tonic is barely played, or the song opens with a
+        // long chord on another root. That root is the key the song rests on.
+        root = chord.root;
+    }
+
+    // Major or minor is the third above the tonic, not the spelling of a
+    // noisy opening label: Fm has A-flat, Em has G, G#m has B. The low band
+    // carries the chord's actual third; the chord histogram settles the cases
+    // where the bass is ambiguous. Melody notes are only the last tie-break.
+    let average = average_chroma(&chroma.frames);
+    let low = average_chroma(&chroma.bass);
+    let full_minor = average[(root + 3) % 12];
+    let full_major = average[(root + 4) % 12];
+    let low_minor = low[(root + 3) % 12];
+    let low_major = low[(root + 4) % 12];
+    let minor_share = if roots[root] > 0.0 {
+        minor_roots[root] / roots[root]
+    } else {
+        0.0
+    };
+    let minor = if root == base.root && chord.root == base.root {
+        // The song opens on its tonic: the sustained opening chord is the
+        // cleanest statement of its quality.
+        chord.minor
+    } else if low_minor > low_major * 1.08 || minor_share > 0.60 {
+        true
+    } else if low_major > low_minor * 1.08 || minor_share < 0.40 {
+        false
+    } else {
+        full_minor > full_major
+    };
+    if root == base.root && minor == base.minor {
+        return (label.to_string(), confidence);
+    }
+    let suffix = if minor { "m" } else { "" };
+    let key = format!("{}{suffix}", ROOTS[root]);
+    (key, confidence.max(0.7))
+}
+
+fn average_chroma(frames: &[[f32; 12]]) -> [f32; 12] {
+    let mut average = [0.0f32; 12];
+    if frames.is_empty() {
+        return average;
+    }
+    for frame in frames {
+        for (index, value) in frame.iter().enumerate() {
+            average[index] += value;
+        }
+    }
+    for value in &mut average {
+        *value /= frames.len() as f32;
+    }
+    average
+}
+
 /// Infer the key and how strongly the chroma supports it.
 ///
 /// The correlation is a plain Pearson coefficient against a rotated key
@@ -59,21 +164,11 @@ pub fn detect(chroma: &Chroma) -> Option<String> {
 /// bias chord naming should only do so when this is reasonably high: a
 /// borderline key would otherwise drag correct chords toward the wrong scale.
 pub fn detect_with_confidence(chroma: &Chroma) -> Option<(String, f32)> {
-    if chroma.frames.is_empty() {
-        return None;
-    }
-    let mut average = [0.0f32; 12];
-    for frame in &chroma.frames {
-        for (index, value) in frame.iter().enumerate() {
-            average[index] += value;
-        }
-    }
+    // This is the unrefined chroma key; `refine_key` applies chord evidence.
+    let average = average_chroma(&chroma.frames);
     let energy = average.iter().map(|v| v * v).sum::<f32>().sqrt();
     if energy < 1e-4 {
         return None;
-    }
-    for value in &mut average {
-        *value /= chroma.frames.len() as f32;
     }
 
     let mut best: Option<(String, f32)> = None;

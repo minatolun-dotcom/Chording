@@ -13,16 +13,55 @@ const MAX_BPM: f32 = 150.0;
 /// the earlier 120 centre pulled slow songs up an octave.
 const PREFERRED_BPM: f32 = 100.0;
 const PRIOR_SIGMA: f32 = 0.75;
+/// Energy frames averaged before the onset difference. A dense mix (cymbals,
+/// noise, a pad sustaining under the beat) leaves a floor of small energy
+/// changes between real attacks; averaging three frames (~35 ms at 44.1 kHz)
+/// keeps the attacks and drops the floor.
+const ENERGY_SMOOTHING: usize = 3;
 /// Anything faster than this is re-checked against half time: a 140 BPM read
 /// of a 70 BPM song is the same pulse, but the finger taps 70.
 const HALF_TIME_ABOVE_BPM: f32 = 135.0;
 /// How much of the best peak's strength the half-time lag must keep before the
 /// slower reading wins. The pulse repeats at both, so this is usually ~1.
 const HALF_TIME_RATIO: f32 = 0.7;
+/// Below this tempo the scored winner can be a triplet subdivision: a 63 BPM
+/// pulse also repeats every 4/3 of a beat, near 84 BPM, and the prior centred
+/// at 100 can lift that reading above the real one.
+const SLOW_CHECK_BELOW_BPM: f32 = 100.0;
+/// A slower candidate must be at least this much slower than the winner.
+const SLOWER_PEAK_RATIO: f32 = 0.85;
+/// And this much stronger in raw correlation before it replaces the winner.
+/// A 4:3 subdivision can tie the true pulse rather than beat it outright, so a
+/// near tie is enough when it is clearly slower.
+const SLOWER_PEAK_STRENGTH: f32 = 0.9;
+/// A slow pulse can also lose to a half-note triplet at 3/2 its rate. This is
+/// the range where that reading is plausible (a 79 BPM ballad is not a 53 BPM
+/// one); the faster candidate must still carry most of the raw periodicity.
+const FAST_CHECK_BELOW_BPM: f32 = 90.0;
+const FAST_CANDIDATE_MIN_BPM: f32 = 100.0;
+const FAST_CANDIDATE_MAX_BPM: f32 = 140.0;
+const FAST_PEAK_STRENGTH: f32 = 0.75;
+/// A 6/8 pulse can be read a fourth too fast: the felt beat is three eighths,
+/// and a four-against-three cross-rhythm puts its strongest period at 4/3 of
+/// that beat (a 78 BPM song reads 104). When the winner sits in this range and
+/// a peak at three quarters of its rate still carries most of the periodicity,
+/// the slower reading is the beat a listener taps.
+const CROSS_RHYTHM_MIN_BPM: f32 = 95.0;
+const CROSS_RHYTHM_MAX_BPM: f32 = 125.0;
+const CROSS_RHYTHM_RATIO: f32 = 0.75;
+/// The peak only has to be near 3/4 of the winner: a live performance drifts,
+/// so the true period is found by averaging the lags around it rather than
+/// trusting one quantised frame.
+const CROSS_RHYTHM_TOLERANCE: f32 = 0.05;
+const CROSS_RHYTHM_PEAK_STRENGTH: f32 = 0.7;
 
 /// Positive energy increases, one spike per note or beat onset, plus the
 /// envelope's frame rate.
-fn onset_envelope(audio: &Audio) -> Option<(Vec<f32>, f32)> {
+///
+/// `smoothing` is the number of energy frames averaged before the difference.
+/// Use `1` for the sharpest attacks and `3` when a noisy mix would otherwise
+/// bury the beat in the energy floor.
+fn onset_envelope(audio: &Audio, smoothing: usize) -> Option<(Vec<f32>, f32)> {
     if audio.duration < MIN_DURATION_SECONDS || audio.sample_rate == 0 {
         return None;
     }
@@ -39,7 +78,12 @@ fn onset_envelope(audio: &Audio) -> Option<(Vec<f32>, f32)> {
         return None;
     }
 
-    let onset: Vec<f32> = energy
+    let smoothing = smoothing.max(1).min(energy.len());
+    let smoothed: Vec<f32> = energy
+        .windows(smoothing)
+        .map(|window| window.iter().sum::<f32>() / smoothing as f32)
+        .collect();
+    let onset: Vec<f32> = smoothed
         .windows(2)
         .map(|pair| (pair[1] - pair[0]).max(0.0))
         .collect();
@@ -49,26 +93,45 @@ fn onset_envelope(audio: &Audio) -> Option<(Vec<f32>, f32)> {
 
 /// Estimate BPM by autocorrelating a spectral-flux-like onset envelope.
 pub fn detect_bpm(audio: &Audio) -> Option<f32> {
-    let (onset, frame_rate) = onset_envelope(audio)?;
+    let (onset, frame_rate) = onset_envelope(audio, ENERGY_SMOOTHING)?;
     let min_lag = (60.0 * frame_rate / MAX_BPM).floor().max(1.0) as usize;
     let max_lag = ((60.0 * frame_rate / MIN_BPM).ceil() as usize).min(onset.len() - 1);
     if min_lag >= max_lag {
         return None;
     }
 
+    // Correlation is taken with the mean removed and the variance divided out.
+    // The raw dot product is dominated by the envelope's noise floor: on a
+    // sustained pad with an eighth-note arpeggio every lag scored within a few
+    // percent of every other, leaving the tempo prior to pick a fast wrong
+    // peak (a 70 BPM worship loop came back as 110). Centring keeps the
+    // periodic attacks and discards the floor.
+    let mean = onset.iter().sum::<f32>() / onset.len() as f32;
+    let variance = onset
+        .iter()
+        .map(|value| (value - mean) * (value - mean))
+        .sum::<f32>()
+        / onset.len() as f32;
     let correlation = |lag: usize| -> f32 {
-        if lag == 0 || lag >= onset.len() {
+        if lag == 0 || lag >= onset.len() || variance <= 0.0 {
             return 0.0;
         }
         (lag..onset.len())
-            .map(|i| onset[i] * onset[i - lag])
+            .map(|i| (onset[i] - mean) * (onset[i - lag] - mean))
             .sum::<f32>()
-            / (onset.len() - lag) as f32
+            / ((onset.len() - lag) as f32 * variance)
     };
 
+    let mut strengths = vec![0.0f32; max_lag + 1];
     let mut best: Option<(usize, f32, f32)> = None;
-    for lag in min_lag..=max_lag {
+    for (lag, slot) in strengths
+        .iter_mut()
+        .enumerate()
+        .take(max_lag + 1)
+        .skip(min_lag)
+    {
         let strength = correlation(lag);
+        *slot = strength;
         if strength <= 0.0 {
             continue;
         }
@@ -80,8 +143,90 @@ pub fn detect_bpm(audio: &Audio) -> Option<f32> {
         }
     }
 
-    let (lag, strength, _) = best?;
-    let bpm = 60.0 * frame_rate / lag as f32;
+    let (mut lag, mut strength, _) = best?;
+    let mut bpm = 60.0 * frame_rate / lag as f32;
+    // A slow pulse can lose to its own triplet subdivision on the prior alone.
+    // When raw periodicity says a clearly slower peak is stronger, trust it.
+    if bpm < SLOW_CHECK_BELOW_BPM {
+        let ceiling = bpm * SLOWER_PEAK_RATIO;
+        let mut slower: Option<(usize, f32)> = None;
+        for candidate in min_lag..=max_lag {
+            let candidate_bpm = 60.0 * frame_rate / candidate as f32;
+            if candidate_bpm > ceiling {
+                continue;
+            }
+            let value = strengths[candidate];
+            if value <= 0.0 {
+                continue;
+            }
+            let before = if candidate > min_lag {
+                strengths[candidate - 1]
+            } else {
+                0.0
+            };
+            let after = strengths.get(candidate + 1).copied().unwrap_or(0.0);
+            if value < before || value < after {
+                continue;
+            }
+            if slower.is_none_or(|(_, best_value)| value > best_value) {
+                slower = Some((candidate, value));
+            }
+        }
+        if let Some((candidate, value)) = slower
+            && value >= strength * SLOWER_PEAK_STRENGTH
+        {
+            lag = candidate;
+            strength = value;
+            bpm = 60.0 * frame_rate / lag as f32;
+        }
+    }
+    // A slow reading can also be the half-note triplet of a faster beat: an
+    // 80 BPM shuffle is often really 120. Only take the 3:2 reading when the
+    // faster pulse is clearly present, so a genuine 76 BPM song stays put.
+    if bpm < FAST_CHECK_BELOW_BPM {
+        let candidate_bpm = bpm * 1.5;
+        if (FAST_CANDIDATE_MIN_BPM..=FAST_CANDIDATE_MAX_BPM).contains(&candidate_bpm) {
+            let candidate = (60.0 * frame_rate / candidate_bpm).round() as usize;
+            let value = strengths.get(candidate).copied().unwrap_or(0.0);
+            if value >= strength * FAST_PEAK_STRENGTH {
+                lag = candidate;
+                strength = value;
+                bpm = candidate_bpm;
+            }
+        }
+    }
+    // A 6/8 pulse read a fourth too fast: four cross-rhythm attacks per three
+    // beats can outscore the beat they subdivide. Average the lags around the
+    // 4:3 point so a drifting live performance lands on the beat rather than
+    // one quantised frame either side of it.
+    if (CROSS_RHYTHM_MIN_BPM..=CROSS_RHYTHM_MAX_BPM).contains(&bpm) {
+        let expected_lag = lag as f32 / CROSS_RHYTHM_RATIO;
+        let low = expected_lag * (1.0 - CROSS_RHYTHM_TOLERANCE);
+        let high = expected_lag * (1.0 + CROSS_RHYTHM_TOLERANCE);
+        let mut peak = 0.0f32;
+        let mut weighted_lag = 0.0f32;
+        let mut total = 0.0f32;
+        for candidate in min_lag..=max_lag {
+            let distance = candidate as f32;
+            if distance < low || distance > high {
+                continue;
+            }
+            let value = strengths[candidate];
+            if value <= 0.0 {
+                continue;
+            }
+            peak = peak.max(value);
+            weighted_lag += distance * value;
+            total += value;
+        }
+        if total > 0.0 && peak >= strength * CROSS_RHYTHM_PEAK_STRENGTH {
+            let refined = weighted_lag / total;
+            lag = refined.round() as usize;
+            strength = strengths[lag];
+            bpm = 60.0 * frame_rate / refined;
+        }
+    }
+
     if bpm <= HALF_TIME_ABOVE_BPM {
         return Some(bpm);
     }
@@ -116,7 +261,7 @@ pub fn detect_beat_phase(audio: &Audio, bpm: f32) -> Option<f32> {
     if !bpm.is_finite() || bpm <= 0.0 {
         return None;
     }
-    let (onset, frame_rate) = onset_envelope(audio)?;
+    let (onset, frame_rate) = onset_envelope(audio, 1)?;
     let period = (60.0 * frame_rate / bpm).round() as usize;
     if period < 2 || period >= onset.len() {
         return None;

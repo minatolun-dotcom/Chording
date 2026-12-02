@@ -37,7 +37,8 @@ pub fn analyze_with(audio: &Audio, complexity: ChordComplexity) -> Analysis {
     // A confident key is offered to the chord decoder as a tie-breaker, so a
     // blurred third cannot turn the tonic major into its parallel minor. A
     // weak key estimate is ignored rather than steering the chords wrong.
-    let key = key::detect_with_confidence(&chroma);
+    let key = key::detect_with_confidence(&chroma)
+        .map(|(label, score)| key::refine_key(&chroma, complexity, &label, score, bpm, grid_phase));
     let key_hint = key
         .as_ref()
         .filter(|(_, score)| *score >= KEY_HINT_THRESHOLD)

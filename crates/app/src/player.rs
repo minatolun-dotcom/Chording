@@ -395,6 +395,10 @@ mod desktop {
 struct Clock {
     loaded: bool,
     playing: bool,
+    /// False until the platform confirms playback has actually begun. A cold
+    /// `MediaPlayer` can take a few hundred milliseconds to prepare, and the
+    /// playhead must sit at the start rather than run ahead and snap back.
+    started: bool,
     position: f32,
     anchor: Instant,
     /// When the platform was last asked for a sample.
@@ -413,6 +417,7 @@ impl Clock {
         Self {
             loaded: false,
             playing: false,
+            started: false,
             position: 0.0,
             anchor: now,
             requested_sample_at: now,
@@ -426,7 +431,7 @@ impl Clock {
         if !self.loaded {
             return 0.0;
         }
-        let elapsed = if self.playing {
+        let elapsed = if self.playing && self.started {
             self.anchor.elapsed().as_secs_f32() * self.speed
         } else {
             0.0
@@ -502,6 +507,10 @@ impl Player {
         self.clock.anchor = at;
         self.clock.requested_at = None;
         self.clock.playing = playing;
+        // Wall-clock extrapolation starts with the first real playback sample,
+        // not with the tap: otherwise the playhead runs during preparation and
+        // jumps back when the audio clock catches up.
+        self.clock.started = playing;
     }
 
     /// Load a file and start playing from `from` seconds.
@@ -509,16 +518,23 @@ impl Player {
         #[cfg(target_os = "android")]
         {
             self.inner.open(path)?;
-            self.inner.start()?;
+            // Queue the seek before the start so a first play away from zero
+            // never sounds at 0:00 first. The posts preserve this order.
             if from > 0.0 {
                 self.inner.seek(from);
             }
+            self.inner.start()?;
             self.clock = Clock {
                 loaded: true,
                 playing: true,
+                started: false,
                 position: from,
                 anchor: Instant::now(),
-                requested_sample_at: Instant::now(),
+                // Ask on the next frame instead of waiting a full sample
+                // interval, so confirmation arrives as early as possible.
+                requested_sample_at: Instant::now()
+                    .checked_sub(SAMPLE_INTERVAL)
+                    .unwrap_or_else(Instant::now),
                 speed: 1.0,
                 requested_at: Some(Instant::now()),
                 last_poll: None,
@@ -531,9 +547,12 @@ impl Player {
                 self.clock = Clock {
                     loaded: true,
                     playing: true,
+                    started: false,
                     position: from,
                     anchor: Instant::now(),
-                    requested_sample_at: Instant::now(),
+                    requested_sample_at: Instant::now()
+                        .checked_sub(SAMPLE_INTERVAL)
+                        .unwrap_or_else(Instant::now),
                     speed: 1.0,
                     requested_at: Some(Instant::now()),
                     last_poll: None,
@@ -546,6 +565,7 @@ impl Player {
         self.inner.pause();
         self.clock.position = self.clock.advance();
         self.clock.playing = false;
+        self.clock.started = false;
         self.clock.requested_at = None;
         self.clock.anchor = Instant::now();
     }
@@ -554,8 +574,12 @@ impl Player {
         let resumed = self.inner.resume();
         if resumed.is_ok() {
             self.clock.playing = true;
+            self.clock.started = false;
             self.clock.anchor = Instant::now();
             self.clock.requested_at = Some(Instant::now());
+            self.clock.requested_sample_at = Instant::now()
+                .checked_sub(SAMPLE_INTERVAL)
+                .unwrap_or_else(Instant::now);
             self.clock.last_poll = None;
         }
         resumed
@@ -609,6 +633,28 @@ impl Default for Player {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn clock_holds_at_the_start_until_audio_confirms() {
+        use std::time::{Duration, Instant};
+
+        let mut clock = super::Clock::idle();
+        clock.loaded = true;
+        clock.playing = true;
+        clock.started = false;
+        clock.position = 0.0;
+        // Even half a second after the tap, nothing has sounded yet.
+        clock.anchor = Instant::now() - Duration::from_millis(500);
+        assert_eq!(clock.advance(), 0.0);
+
+        // The first playing sample anchors the clock and only then does the
+        // playhead move, from the real audio position.
+        clock.started = true;
+        clock.position = 0.02;
+        clock.anchor = Instant::now() - Duration::from_millis(100);
+        let position = clock.advance();
+        assert!((0.11..=0.13).contains(&position), "position was {position}");
+    }
+
     #[cfg(not(target_os = "android"))]
     #[test]
     fn seek_sample_is_clamped_to_zero() {

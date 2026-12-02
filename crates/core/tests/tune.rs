@@ -9,7 +9,7 @@
 //! CHORDAI_TUNE_AUDIO=/tmp/song.wav cargo test -p chordai-core --test tune -- --ignored --nocapture
 //! ```
 
-use chordai_core::analysis::{ChordComplexity, analyze, analyze_with, chords, chroma};
+use chordai_core::analysis::{ChordComplexity, analyze, analyze_with, chords, chroma, tempo};
 use chordai_core::audio::{Audio, decode, from_pcm};
 
 const RATE: u32 = 44_100;
@@ -136,6 +136,139 @@ fn mix(progression: &[(&str, u32)], bpm: f32) -> Audio {
         *sample = value.clamp(-1.0, 1.0);
     }
     from_pcm(samples, RATE)
+}
+
+/// Add a voice into the mix at `start` seconds for `seconds`, with the given
+/// per-sample envelope and tone.
+fn voice(
+    samples: &mut [f32],
+    start: f32,
+    seconds: f32,
+    amp: f32,
+    mut tone: impl FnMut(f32, usize) -> f32,
+) {
+    let begin = (start * RATE as f32) as usize;
+    let count = ((seconds * RATE as f32) as usize).min(samples.len().saturating_sub(begin));
+    for (offset, sample) in samples[begin..begin + count].iter_mut().enumerate() {
+        let t = offset as f32 / RATE as f32;
+        *sample += amp * (tone(t, offset));
+    }
+}
+
+fn sine(freq: f32, t: f32) -> f32 {
+    (t * 2.0 * std::f32::consts::PI * freq).sin()
+}
+
+/// A worship-band mix: sustained pad, root bass, an eighth-note arpeggio, a
+/// chord-tone melody on every beat and a simple kit. This is the arrangement
+/// whose 70 BPM reading the tempo estimator used to place at 110.
+fn worship_mix(timeline: &[&str], bpm: f32) -> Audio {
+    let beat = 60.0 / bpm;
+    let bar = 4.0 * beat;
+    let seconds = timeline.len() as f32 * bar;
+    let mut samples = vec![0.0f32; (seconds * RATE as f32) as usize];
+    let mut noise = Noise(0x9e37_79b9);
+
+    for (index, chord) in timeline.iter().enumerate() {
+        let start = index as f32 * bar;
+        let root = root_of(chord);
+        let tones = quality(chord);
+
+        voice(&mut samples, start, bar * 0.96, 0.30, |t, _| {
+            let envelope = (t / 0.02).min(1.0) * (-1.3 * t).exp();
+            envelope * (sine(frequency(root - 12.0), t) + 0.3 * sine(frequency(root), t))
+        });
+        for offset in tones {
+            let note = root + 12.0 + offset as f32;
+            voice(&mut samples, start, bar * 0.98, 0.085, |t, _| {
+                let envelope = (t / 0.08).min(1.0) * ((bar * 0.98 - t) / 0.12).min(1.0);
+                envelope * (sine(frequency(note), t) + 0.18 * sine(frequency(note) * 2.0, t))
+            });
+        }
+
+        // Arpeggio on eighths, with the fifth lifted an octave twice a bar.
+        let pattern = [0usize, 1, 2, 1, 0, 1, 2, 1];
+        for (step, tone) in pattern.iter().enumerate() {
+            let lifted = *tone == 2 && (step == 2 || step == 6);
+            let note = root + 12.0 + tones[*tone] as f32 + if lifted { 12.0 } else { 0.0 };
+            voice(
+                &mut samples,
+                start + step as f32 * beat / 2.0,
+                beat * 0.9,
+                0.085,
+                |t, _| {
+                    let envelope = (t / (1.0 / 120.0)).min(1.0) * (-7.0 * t).exp();
+                    envelope
+                        * (sine(frequency(note), t)
+                            + 0.35 * sine(frequency(note) * 2.0, t)
+                            + 0.12 * sine(frequency(note) * 3.0, t))
+                },
+            );
+        }
+
+        // Melody: chord tones, one per beat, an octave above the pad.
+        for (step, tone) in [0usize, 2, 1, 2].iter().enumerate() {
+            let note = root + 24.0 + tones[*tone] as f32;
+            voice(
+                &mut samples,
+                start + step as f32 * beat,
+                beat * 0.85,
+                0.10,
+                |t, _| {
+                    let envelope = (t / (1.0 / 120.0)).min(1.0) * (-7.0 * t).exp();
+                    envelope
+                        * (sine(frequency(note), t)
+                            + 0.35 * sine(frequency(note) * 2.0, t)
+                            + 0.12 * sine(frequency(note) * 3.0, t))
+                },
+            );
+        }
+
+        for step in 0..4 {
+            let at = start + step as f32 * beat;
+            if step == 0 || step == 2 {
+                voice(&mut samples, at, 0.18, 0.30, |t, _| {
+                    let phase = 2.0
+                        * std::f32::consts::PI
+                        * (105.0 * (1.0 - (-28.0 * t).exp()) / 28.0 + 44.0 * t);
+                    (-15.0 * t).exp() * phase.sin()
+                });
+            } else {
+                voice(&mut samples, at, 0.12, 0.11, |t, _| {
+                    (-28.0 * t).exp() * (noise.next() - noise.next())
+                });
+            }
+            voice(&mut samples, at + beat / 2.0, 0.035, 0.035, |t, _| {
+                (-90.0 * t).exp() * (noise.next() - noise.next())
+            });
+        }
+    }
+
+    // A little room: a short feedback delay, the way the reference mixes have.
+    let delay = (0.11 * RATE as f32) as usize;
+    for _ in 0..2 {
+        for index in delay..samples.len() {
+            samples[index] += 0.12 * samples[index - delay];
+        }
+    }
+    let peak = samples
+        .iter()
+        .fold(0.0f32, |peak, sample| peak.max(sample.abs()));
+    if peak > 0.0 {
+        let gain = 0.82 / peak;
+        for sample in &mut samples {
+            *sample *= gain;
+        }
+    }
+    from_pcm(samples, RATE)
+}
+
+/// Two bars of tonic open each song, then the loop repeats — the shape the
+/// worship arrangements and the real set lists share.
+fn worship_timeline<'a>(key: &'a str, progression: &[&'a str]) -> Vec<&'a str> {
+    let mut timeline = vec![key; 2];
+    timeline.extend(progression.iter().copied().cycle().take(8));
+    timeline
 }
 
 fn report(name: &str, audio: &Audio, expected: Option<&[(&str, u32)]>) {
@@ -331,6 +464,73 @@ fn half_bar_changes_survive_the_mix() {
             segment.end - segment.start >= beat * 1.5,
             "{:?} is shorter than half a bar",
             segment
+        );
+    }
+}
+
+/// The two worship loops a Sunday set is built from, in the keys bands
+/// transpose them into: I–V–vi–IV and vi–IV–I–V. Each must keep its key and
+/// every chord must survive the arrangement's pad, arpeggio and drums.
+#[test]
+fn worship_loops_keep_their_key_and_chords() {
+    let loops: [(&str, [&str; 4]); 10] = [
+        ("G", ["G", "D", "Em", "C"]),
+        ("D", ["D", "A", "Bm", "G"]),
+        ("A", ["A", "E", "F#m", "D"]),
+        ("E", ["E", "B", "G#m", "A"]),
+        ("C", ["C", "G", "Am", "F"]),
+        ("A#", ["A#", "F", "Gm", "D#"]),
+        ("G", ["Em", "C", "G", "D"]),
+        ("D", ["Bm", "G", "D", "A"]),
+        ("A", ["F#m", "D", "A", "E"]),
+        ("E", ["G#m", "A", "E", "B"]),
+    ];
+
+    for (key, progression) in loops {
+        let timeline = worship_timeline(key, &progression[..]);
+        let analysis = analyze(&worship_mix(&timeline, 72.0));
+        assert_eq!(
+            analysis.key.as_deref(),
+            Some(key),
+            "{progression:?} was read in {:?}",
+            analysis.key
+        );
+        let detected: Vec<&str> = analysis
+            .segments
+            .iter()
+            .map(|segment| segment.chord.as_str())
+            .collect();
+        for chord in progression {
+            assert!(
+                detected.contains(&chord),
+                "{chord} missing from {progression:?}: {:?}",
+                analysis.segments
+            );
+        }
+    }
+}
+
+/// A slow worship arrangement is the hard tempo case: the pad sustains the
+/// chord, while an eighth-note arpeggio, a melody on every beat and offbeat
+/// hats pile up onsets. This 70 BPM loop used to come back as 110 BPM, so the
+/// finger tapping the song would be a long way from the click.
+#[test]
+fn slow_worship_arrangement_keeps_its_slow_pulse() {
+    let timeline = worship_timeline("G", &["Em", "C", "G", "D"]);
+    let audio = worship_mix(&timeline, 70.0);
+    let bpm = tempo::detect_bpm(&audio).expect("tempo should be detected");
+    assert!((66.0..=74.0).contains(&bpm), "bpm was {bpm}");
+
+    let analysis = analyze(&audio);
+    assert_eq!(analysis.key.as_deref(), Some("G"));
+    for chord in ["Em", "C", "G", "D"] {
+        assert!(
+            analysis
+                .segments
+                .iter()
+                .any(|segment| segment.chord == chord),
+            "{chord} missing from {:?}",
+            analysis.segments
         );
     }
 }
