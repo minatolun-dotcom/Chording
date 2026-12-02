@@ -53,6 +53,13 @@ pub struct ChordSegment {
     pub confidence: f32,
 }
 
+/// Bumped whenever a change to the detector would produce a different
+/// timeline for the same audio. Cached analyses from any other revision are
+/// stale and are re-analysed the next time the song is opened.
+///
+/// 2: chords are decoded on the beat grid with a harmonic-rhythm model.
+pub const ANALYSIS_REVISION: u32 = 2;
+
 /// The complete result of analysing one audio file.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Analysis {
@@ -66,5 +73,9 @@ pub struct Analysis {
     /// trigger a re-analysis when the song is opened again.
     #[serde(default)]
     pub complexity: ChordComplexity,
+    /// Detector revision that produced this analysis. Files written before
+    /// this field existed read back as 0, which is always stale.
+    #[serde(default)]
+    pub revision: u32,
     pub duration: f32,
 }

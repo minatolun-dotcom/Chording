@@ -20,12 +20,20 @@ pub fn analyze(audio: &Audio) -> Analysis {
 pub fn analyze_with(audio: &Audio, complexity: ChordComplexity) -> Analysis {
     let chroma = chroma::compute(audio);
     let bpm = tempo::detect_bpm(audio);
+    let beat_phase = bpm.and_then(|value| tempo::detect_beat_phase(audio, value));
+    // With a tempo, chords are decoded on the beat grid: real songs change
+    // harmony on the bar or half-bar, not on every analysis frame.
+    let segments = bpm.map_or_else(
+        || chords::detect_with(&chroma, complexity),
+        |bpm| chords::detect_with_grid(&chroma, complexity, bpm, beat_phase.unwrap_or(0.0)),
+    );
     Analysis {
-        segments: chords::detect_with(&chroma, complexity),
+        segments,
         key: key::detect(&chroma),
         bpm,
-        beat_phase: bpm.and_then(|value| tempo::detect_beat_phase(audio, value)),
+        beat_phase,
         complexity,
+        revision: crate::theory::ANALYSIS_REVISION,
         duration: audio.duration,
     }
 }

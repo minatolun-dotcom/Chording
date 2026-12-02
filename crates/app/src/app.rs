@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use chordai_core::analysis::ChordComplexity;
 use chordai_core::library::Library;
-use chordai_core::theory::Analysis;
+use chordai_core::theory::{ANALYSIS_REVISION, Analysis};
 use eframe::egui;
 use serde::{Deserialize, Serialize};
 
@@ -53,8 +53,6 @@ pub struct ChordaiApp {
     pub(crate) analysis: Option<Analysis>,
     pub(crate) screen: Screen,
     pub(crate) url_input: String,
-    pub(crate) status: String,
-    pub(crate) status_at: Instant,
     pub(crate) instrument: String,
     pub(crate) chord_query: String,
     /// `None` shows every root; otherwise a label from `C` to `B`.
@@ -80,9 +78,8 @@ pub struct ChordaiApp {
     pub(crate) timeline_offset: Option<f32>,
     /// Jump the timeline back to the playhead after a seek or a fresh play.
     pub(crate) follow_cursor: bool,
-    /// True while a finger is dragging the timeline, so the player cannot
-    /// overwrite the previewed playhead with its own position.
-    pub(crate) scrubbing: bool,
+    /// Seconds per second of glide left over after a flick of the timeline.
+    pub(crate) timeline_momentum: f32,
     /// Audio playback for the selected song.
     pub(crate) player: Player,
     #[cfg(target_os = "android")]
@@ -163,23 +160,20 @@ impl ChordaiApp {
         insets: Insets,
         #[cfg(target_os = "android")] android_app: Option<AndroidApp>,
     ) -> Self {
-        let (library, status) = match Library::open(&root) {
+        let library = match Library::open(&root) {
             Ok(library) => {
-                let status = match library.recovered_from() {
-                    Some(path) => format!(
+                if let Some(path) = library.recovered_from() {
+                    log::warn!(
                         "Previous library index was unreadable; moved it to {} and started fresh.",
                         path.display()
-                    ),
-                    None => "Ready.".to_string(),
-                };
-                (Some(library), status)
+                    );
+                }
+                Some(library)
             }
-            Err(err) => (None, format!("Could not open library: {err}")),
-        };
-        let status_at = if status == "Ready." {
-            Instant::now() - Duration::from_secs(10)
-        } else {
-            Instant::now()
+            Err(err) => {
+                log::error!("Could not open library: {err}");
+                None
+            }
         };
         let complexity = std::fs::read_to_string(root.join("settings.json"))
             .ok()
@@ -197,8 +191,6 @@ impl ChordaiApp {
             analysis: None,
             screen: Screen::Library,
             url_input: String::new(),
-            status,
-            status_at,
             instrument: "guitar".to_string(),
             chord_query: String::new(),
             chord_root: None,
@@ -214,16 +206,17 @@ impl ChordaiApp {
             snap_to_beat: true,
             timeline_offset: None,
             follow_cursor: false,
-            scrubbing: false,
+            timeline_momentum: 0.0,
             player,
             #[cfg(target_os = "android")]
             android_app,
         }
     }
 
+    /// Status messages are no longer shown as a snackbar; keep them in the log
+    /// so failures are still visible in a bug report.
     pub(crate) fn set_status(&mut self, message: impl Into<String>) {
-        self.status = message.into();
-        self.status_at = Instant::now();
+        log::info!("{}", message.into());
     }
 
     fn settings_path(&self) -> PathBuf {
@@ -281,7 +274,6 @@ impl ChordaiApp {
     }
 
     pub(crate) fn toggle_play(&mut self) {
-        self.scrubbing = false;
         if self.player.is_playing() {
             self.player.pause();
             self.set_status("Paused.");
@@ -302,19 +294,12 @@ impl ChordaiApp {
     }
 
     pub(crate) fn seek_playback(&mut self, seconds: f32) {
-        self.scrubbing = false;
         self.cursor_time = Some(seconds);
         self.follow_cursor = true;
+        self.timeline_momentum = 0.0;
         if self.player.is_playing() {
             self.player.seek(seconds);
         }
-    }
-
-    /// Move the playhead with a finger without seeking the audio yet.
-    pub(crate) fn preview_seek(&mut self, seconds: f32) {
-        self.scrubbing = true;
-        self.cursor_time = Some(seconds);
-        self.follow_cursor = true;
     }
 
     pub(crate) fn stop_playback(&mut self) {
@@ -322,7 +307,7 @@ impl ChordaiApp {
     }
 
     pub(crate) fn update_playhead(&mut self) {
-        if self.scrubbing || !self.player.is_playing() {
+        if !self.player.is_playing() {
             return;
         }
         if let Some(position) = self.player.position() {
@@ -355,7 +340,7 @@ impl ChordaiApp {
         self.confirm_delete = None;
         self.timeline_offset = None;
         self.follow_cursor = false;
-        self.scrubbing = false;
+        self.timeline_momentum = 0.0;
         // A preview for the previous song must not land on this one.
         self.jobs.retain(|job| !matches!(job, Job::Waveform { .. }));
 
@@ -376,13 +361,12 @@ impl ChordaiApp {
         {
             self.analysis = serde_json::from_str(&text).ok();
         }
-        // A cached timeline made with the old chord vocabulary must not be
-        // shown as if it matched the setting the user just changed.
-        if self
-            .analysis
-            .as_ref()
-            .is_some_and(|analysis| analysis.complexity != self.complexity)
-        {
+        // A cached timeline made with the old chord vocabulary or by an older
+        // detector must not be shown as if it came from this build. Dropping
+        // it here makes the song re-analyse on open, with no extra tap.
+        if self.analysis.as_ref().is_some_and(|analysis| {
+            analysis.complexity != self.complexity || analysis.revision != ANALYSIS_REVISION
+        }) {
             self.analysis = None;
         }
         if let Some(first) = self
@@ -570,7 +554,7 @@ impl ChordaiApp {
         self.inbox_scan_at = Some(Instant::now());
         let inbox = self.inbox();
         // Match the library scanner: `.part` files belong to an in-progress
-        // download and must not produce an "inbox is empty" toast.
+        // download and must not be picked up as a finished import.
         let has_files = std::fs::read_dir(&inbox)
             .map(|entries| {
                 entries.flatten().any(|entry| {
@@ -720,8 +704,6 @@ impl ChordaiApp {
                         ui.add_space(24.0);
                     });
             });
-
-        ui::toast(self, ui, show_nav);
     }
 }
 
@@ -941,6 +923,57 @@ mod tests {
     }
 
     #[test]
+    fn cached_analysis_from_an_older_detector_is_discarded() {
+        let root = std::env::temp_dir().join(format!(
+            "chordai-revision-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&root).expect("library dir");
+        std::fs::write(root.join("song.mp3"), b"RIFF").expect("song source");
+        let mut app = ChordaiApp::with_root(root.clone(), Insets::default());
+        let id = app
+            .library
+            .as_mut()
+            .expect("library")
+            .add("Song", &root.join("song.mp3"), "local")
+            .expect("entry");
+        let stored = Analysis {
+            segments: vec![ChordSegment {
+                start: 0.0,
+                end: 10.0,
+                chord: "C".into(),
+                confidence: 0.9,
+            }],
+            complexity: ChordComplexity::Precise,
+            revision: ANALYSIS_REVISION - 1,
+            duration: 10.0,
+            ..Default::default()
+        };
+        app.library
+            .as_mut()
+            .expect("library")
+            .set_analysis(&id, &stored)
+            .expect("cached analysis");
+
+        app.select_entry(&id);
+        assert!(
+            app.analysis.is_none(),
+            "a timeline from an older detector must be re-analysed, not shown"
+        );
+        assert!(
+            app.jobs
+                .iter()
+                .any(|job| matches!(job, Job::Analyse { .. })),
+            "opening a stale song must start an analysis"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn segments_to_rows_formats_time_and_labels() {
         let analysis = Analysis {
             segments: vec![
@@ -1051,6 +1084,7 @@ mod tests {
             bpm: Some(98.0),
             beat_phase: Some(0.0),
             complexity: ChordComplexity::Precise,
+            revision: ANALYSIS_REVISION,
             duration: 180.0,
         });
         app.waveform = (0..600)

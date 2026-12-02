@@ -3,12 +3,10 @@ pub mod dictionary;
 pub mod library;
 pub mod theme;
 
-use std::time::Duration;
-
 use chordai_core::analysis::ChordComplexity;
 use eframe::egui::{
-    self, Align, Align2, Color32, CornerRadius, Id, Layout, Margin, Order, Pos2, Rect, RichText,
-    Sense, Stroke, StrokeKind, Vec2,
+    self, Align, Align2, Color32, CornerRadius, Layout, Pos2, Rect, RichText, Sense, Stroke,
+    StrokeKind, Vec2,
 };
 
 use crate::app::{ChordaiApp, Screen};
@@ -136,69 +134,6 @@ fn nav_item(
         color,
     );
     response
-}
-
-/// A small snackbar above the navigation bar, styled like the rest of the app.
-pub fn toast(app: &mut ChordaiApp, ui: &mut egui::Ui, show_nav: bool) {
-    if app.status == "Ready." || app.status_at.elapsed() > Duration::from_secs(6) {
-        return;
-    }
-    let bottom = app.insets.bottom
-        + if show_nav {
-            theme::NAV_HEIGHT + 12.0
-        } else {
-            16.0
-        };
-    let width = (ui.available_width() - 2.0 * theme::GUTTER).clamp(200.0, theme::MAX_COLUMN);
-    egui::Area::new(Id::unique("status_toast"))
-        .order(Order::Foreground)
-        .anchor(Align2::CENTER_BOTTOM, Vec2::new(0.0, -bottom))
-        .interactable(false)
-        .show(ui.ctx(), |ui| {
-            ui.set_width(width);
-            egui::Frame::default()
-                .fill(theme::SURFACE_2)
-                .stroke(Stroke::new(1.0, theme::LINE))
-                .corner_radius(CornerRadius::same(14))
-                .inner_margin(Margin {
-                    left: 14,
-                    right: 14,
-                    top: 11,
-                    bottom: 11,
-                })
-                .show(ui, |ui| {
-                    ui.set_width(width - 28.0);
-                    ui.horizontal(|ui| {
-                        if app.is_busy() {
-                            ui.spinner();
-                        } else {
-                            let (rect, _) =
-                                ui.allocate_exact_size(Vec2::splat(18.0), Sense::hover());
-                            theme::draw_icon(
-                                ui.painter(),
-                                if app.status.contains("fail")
-                                    || app.status.contains("Could not")
-                                    || app.status.contains("unexpectedly")
-                                {
-                                    Icon::Close
-                                } else {
-                                    Icon::Check
-                                },
-                                rect,
-                                theme::CREAM,
-                            );
-                        }
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(&app.status)
-                                    .font(theme::regular(13.0))
-                                    .color(theme::INK),
-                            )
-                            .wrap(),
-                        );
-                    });
-                });
-        });
 }
 
 fn source_label(origin: &str) -> String {

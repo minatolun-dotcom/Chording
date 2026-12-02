@@ -252,14 +252,250 @@ pub fn detect_with(chroma: &Chroma, complexity: ChordComplexity) -> Vec<ChordSeg
     merged
 }
 
+/// Beats per bar assumed when weighting chord changes. The detector does not
+/// track metre, so it uses the common 4/4 case.
+const BEATS_PER_BAR: i64 = 4;
+/// Extra cost of changing chord on each beat of the bar. Harmony usually moves
+/// on the downbeat, sometimes on beat 3, and less often on the weak beats 2 and
+/// 4, so a change there has to be better supported to win.
+///
+/// The weak-beat cost stays below a whole unit on purpose: the beat phase is
+/// estimated from onsets, not from the bar, so a real change can land on what
+/// this model thinks is a weak beat. Tuning against band-like mixes showed
+/// that banning those changes outright collapsed genuine half-bar harmony
+/// (a ii-V per bar) into one chord per bar.
+const CHANGE_COST: [f32; BEATS_PER_BAR as usize] = [0.0, 0.45, 0.10, 0.45];
+/// Base cost of leaving a chord, so a marginally better label does not win on
+/// every single beat.
+const SWITCH_COST: f32 = 0.14;
+/// Every chord is held for at least this many beats: half a bar in 4/4. This is
+/// the harmonic-rhythm floor that keeps passing tones out of the timeline.
+const MIN_CHORD_BEATS: i64 = 2;
+
+/// How strongly one beat's evidence supports `label`, as a share of all the
+/// confidence collected for that beat. Beats with no evidence are neutral.
+fn label_share(weights: &[(String, f32)], total: f32, label: &str) -> f32 {
+    if total <= 0.0 {
+        return 0.0;
+    }
+    weights
+        .iter()
+        .find(|(name, _)| name == label)
+        .map_or(0.0, |(_, weight)| weight / total)
+}
+
+/// Detect chords quantised to the beat grid, with a harmonic-rhythm model.
+///
+/// Each beat collects the confidence of every frame label inside it, then a
+/// Viterbi pass picks one chord per beat. Switching costs depend on the beat's
+/// metric position, so changes land on beat 1 (free) or beat 3 (cheap) and the
+/// weak beats only change when the evidence is overwhelming. Runs shorter than
+/// half a bar are folded into the neighbour with more evidence, so a passing
+/// chord never becomes a timeline entry.
+pub fn detect_with_grid(
+    chroma: &Chroma,
+    complexity: ChordComplexity,
+    bpm: f32,
+    beat_phase: f32,
+) -> Vec<ChordSegment> {
+    let period = 60.0 / bpm;
+    if chroma.frames.is_empty() || !period.is_finite() || period <= 0.0 {
+        return Vec::new();
+    }
+
+    let set = templates(complexity);
+    let raw: Vec<Option<(String, f32)>> = chroma
+        .frames
+        .iter()
+        .map(|frame| classify_with(frame, set))
+        .collect();
+    let labels: Vec<Option<(String, f32)>> = (0..raw.len())
+        .map(|index| median_label(&raw, index))
+        .collect();
+
+    let duration = chroma.frames.len() as f32 * chroma.hop_seconds;
+    let phase = beat_phase.rem_euclid(period);
+    let beat_count = (((duration - phase) / period).ceil() as i64).max(1);
+    let mut weights: Vec<Vec<(String, f32)>> = vec![Vec::new(); beat_count as usize];
+    let mut totals = vec![0.0f32; beat_count as usize];
+    for (index, label) in labels.iter().enumerate() {
+        let Some((name, confidence)) = label else {
+            continue;
+        };
+        let time = index as f32 * chroma.hop_seconds;
+        // Frames in the short pickup before the first beat belong to beat one.
+        let beat = (((time - phase) / period).floor() as i64).clamp(0, beat_count - 1);
+        let entry = &mut weights[beat as usize];
+        match entry.iter_mut().find(|(existing, _)| existing == name) {
+            Some((_, weight)) => *weight += confidence,
+            None => entry.push((name.clone(), *confidence)),
+        }
+        totals[beat as usize] += confidence;
+    }
+
+    let mut names: Vec<String> = weights
+        .iter()
+        .flatten()
+        .map(|(name, _)| name.clone())
+        .collect();
+    names.sort();
+    names.dedup();
+    if names.is_empty() {
+        return Vec::new();
+    }
+
+    // Viterbi over beats: emission = how little a beat supports a label,
+    // transition = metric switch cost. The previous beat's chord is kept when
+    // two readings are close, which removes most one-beat flicker here.
+    let mut cost: Vec<f32> = names
+        .iter()
+        .map(|name| 1.0 - label_share(&weights[0], totals[0], name))
+        .collect();
+    let mut back: Vec<Vec<usize>> = vec![(0..names.len()).collect()];
+    for beat in 1..weights.len() {
+        let metric = CHANGE_COST[beat.rem_euclid(BEATS_PER_BAR as usize)];
+        let mut next = vec![0.0f32; names.len()];
+        let mut from = vec![0usize; names.len()];
+        for (index, name) in names.iter().enumerate() {
+            let mut best = (f32::INFINITY, 0usize);
+            for (previous, previous_cost) in cost.iter().enumerate() {
+                let switch = if previous == index {
+                    0.0
+                } else {
+                    SWITCH_COST + metric
+                };
+                let candidate = previous_cost + switch;
+                if candidate < best.0 {
+                    best = (candidate, previous);
+                }
+            }
+            next[index] = best.0 + 1.0 - label_share(&weights[beat], totals[beat], name);
+            from[index] = best.1;
+        }
+        cost = next;
+        back.push(from);
+    }
+
+    let last_beat = weights.len() - 1;
+    let mut chosen = vec![0usize; weights.len()];
+    chosen[last_beat] = cost
+        .iter()
+        .enumerate()
+        .fold((0usize, f32::INFINITY), |best, (index, value)| {
+            if *value < best.1 {
+                (index, *value)
+            } else {
+                best
+            }
+        })
+        .0;
+    for beat in (1..=last_beat).rev() {
+        chosen[beat - 1] = back[beat][chosen[beat]];
+    }
+
+    struct Run {
+        chord: String,
+        first: i64,
+        last: i64,
+        support: f32,
+        confidence: f32,
+    }
+
+    let mut runs: Vec<Run> = Vec::new();
+    for (beat, index) in chosen.iter().enumerate() {
+        let chord = names[*index].clone();
+        let share = label_share(&weights[beat], totals[beat], &chord);
+        match runs.last_mut() {
+            Some(run) if run.chord == chord => {
+                run.last = beat as i64;
+                run.support += share;
+                run.confidence = run.confidence.max(share);
+            }
+            _ => runs.push(Run {
+                chord,
+                first: beat as i64,
+                last: beat as i64,
+                support: share,
+                confidence: share,
+            }),
+        }
+    }
+
+    // Hold every chord for at least half a bar. A shorter run is absorbed by
+    // the neighbour with more evidence, then adjacent duplicates are merged.
+    while runs.len() > 1 {
+        let Some(index) = runs
+            .iter()
+            .position(|run| run.last - run.first + 1 < MIN_CHORD_BEATS)
+        else {
+            break;
+        };
+        let run = runs.remove(index);
+        let target = if index == 0 {
+            0
+        } else if index == runs.len() {
+            runs.len() - 1
+        } else if runs[index - 1].support >= runs[index].support {
+            index - 1
+        } else {
+            index
+        };
+        let target_run = &mut runs[target];
+        target_run.first = target_run.first.min(run.first);
+        target_run.last = target_run.last.max(run.last);
+        target_run.support += run.support;
+        target_run.confidence = target_run.confidence.max(run.confidence);
+
+        let mut cursor = 0;
+        while cursor + 1 < runs.len() {
+            if runs[cursor].chord == runs[cursor + 1].chord {
+                let next = runs.remove(cursor + 1);
+                runs[cursor].last = next.last;
+                runs[cursor].support += next.support;
+                runs[cursor].confidence = runs[cursor].confidence.max(next.confidence);
+            } else {
+                cursor += 1;
+            }
+        }
+    }
+
+    let mut segments = Vec::with_capacity(runs.len());
+    for run in runs {
+        let start = if run.first <= 0 {
+            0.0
+        } else {
+            phase + run.first as f32 * period
+        };
+        let end = (phase + (run.last + 1) as f32 * period).min(duration);
+        if end <= start {
+            continue;
+        }
+        segments.push(ChordSegment {
+            start,
+            end,
+            chord: run.chord,
+            confidence: run.confidence.max(CONFIDENCE_THRESHOLD),
+        });
+    }
+    segments
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::analysis::chroma::Chroma;
 
     fn major_frame(root: usize) -> [f32; 12] {
+        triad_frame(root, [0, 4, 7])
+    }
+
+    fn minor_frame(root: usize) -> [f32; 12] {
+        triad_frame(root, [0, 3, 7])
+    }
+
+    fn triad_frame(root: usize, intervals: [usize; 3]) -> [f32; 12] {
         let mut frame = [0.0f32; 12];
-        for interval in [0, 4, 7] {
+        for interval in intervals {
             frame[(root + interval) % 12] = 1.0;
         }
         let norm = frame.iter().map(|v| v * v).sum::<f32>().sqrt();
@@ -366,6 +602,109 @@ mod tests {
             segments.iter().all(|segment| segment.chord == "C"),
             "segments were {:?}",
             segments
+        );
+    }
+
+    fn chroma_of(frames: Vec<[f32; 12]>, hop_seconds: f32) -> Chroma {
+        Chroma {
+            frames,
+            hop_seconds,
+        }
+    }
+
+    fn repeated(frame: [f32; 12], count: usize) -> Vec<[f32; 12]> {
+        vec![frame; count]
+    }
+
+    #[test]
+    fn one_beat_chord_is_folded_into_its_neighbour() {
+        // 120 BPM at a 20 ms hop: 25 frames per beat. C for two beats, a
+        // one-beat G passing chord, then C again. The G must not survive:
+        // a chord that short is not something a player can change to.
+        let mut frames = repeated(major_frame(0), 50);
+        frames.extend(repeated(major_frame(7), 25));
+        frames.extend(repeated(major_frame(0), 50));
+        let segments = detect_with_grid(
+            &chroma_of(frames, 0.02),
+            ChordComplexity::Precise,
+            120.0,
+            0.0,
+        );
+        assert!(
+            segments.iter().all(|segment| segment.chord == "C"),
+            "segments were {:?}",
+            segments
+        );
+    }
+
+    #[test]
+    fn half_bar_chord_changes_are_kept_on_the_grid() {
+        // Two bars: C for four beats, G for four beats. The change belongs on
+        // a downbeat, so it survives and both segments start on beat boundaries.
+        let mut frames = repeated(major_frame(0), 100);
+        frames.extend(repeated(major_frame(7), 100));
+        let segments = detect_with_grid(
+            &chroma_of(frames, 0.02),
+            ChordComplexity::Precise,
+            120.0,
+            0.0,
+        );
+        let chords: Vec<&str> = segments
+            .iter()
+            .map(|segment| segment.chord.as_str())
+            .collect();
+        assert_eq!(chords, ["C", "G"]);
+        assert!((segments[0].start - 0.0).abs() < 1e-4);
+        assert!((segments[1].start - 2.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn half_bar_alternation_survives_a_phase_offset() {
+        // A ii-V per bar, two beats each, with the beat phase off by almost a
+        // beat. Real changes therefore land on what the metric model calls
+        // weak beats; they must still survive instead of collapsing into one
+        // chord per bar.
+        let mut frames = repeated(minor_frame(2), 60); // Dm for two beats
+        frames.extend(repeated(major_frame(7), 60)); // G for two beats
+        frames.extend(repeated(minor_frame(2), 60));
+        frames.extend(repeated(major_frame(7), 60));
+        frames.extend(repeated(major_frame(0), 60));
+        let segments = detect_with_grid(
+            &chroma_of(frames, 0.02),
+            ChordComplexity::Precise,
+            100.0,
+            0.56,
+        );
+        let chords: Vec<&str> = segments
+            .iter()
+            .map(|segment| segment.chord.as_str())
+            .collect();
+        assert!(
+            segments.len() >= 4,
+            "half-bar harmony collapsed: {chords:?}"
+        );
+        assert!(chords.contains(&"Dm"), "chords were {chords:?}");
+        assert!(chords.contains(&"G"), "chords were {chords:?}");
+    }
+
+    #[test]
+    fn chord_changes_snap_to_the_beat_phase() {
+        // A beat phase of 0.25 s at 120 BPM puts the downbeat on 0.25, 0.75,
+        // 1.25 s… and the emitted change on a beat, not on a frame boundary.
+        let mut frames = repeated(major_frame(0), 100);
+        frames.extend(repeated(major_frame(7), 100));
+        let segments = detect_with_grid(
+            &chroma_of(frames, 0.02),
+            ChordComplexity::Precise,
+            120.0,
+            0.25,
+        );
+        assert!(segments.len() >= 2, "segments were {:?}", segments);
+        let change = segments[1].start;
+        let beats = (change - 0.25) / 0.5;
+        assert!(
+            (beats - beats.round()).abs() < 1e-3,
+            "change at {change}s is not on a beat"
         );
     }
 

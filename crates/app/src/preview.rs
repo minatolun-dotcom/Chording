@@ -358,6 +358,7 @@ mod tests {
             bpm: Some(104.0),
             beat_phase: Some(0.25),
             complexity: chordai_core::analysis::ChordComplexity::Precise,
+            revision: chordai_core::theory::ANALYSIS_REVISION,
             duration: 180.0,
         }
     }

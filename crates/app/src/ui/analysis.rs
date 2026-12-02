@@ -58,11 +58,11 @@ pub fn show(app: &mut ChordaiApp, ui: &mut egui::Ui) {
         snap: &mut app.snap_to_beat,
         offset: &mut app.timeline_offset,
         follow: &mut app.follow_cursor,
+        momentum: &mut app.timeline_momentum,
         playing: app.player.is_playing(),
     };
     let outcome = timeline(ui, &analysis, &app.waveform, cursor, pending, &mut state);
     match outcome {
-        Some(TimelineOutcome::Scrub(time)) => app.preview_seek(time),
         Some(TimelineOutcome::Seek(time)) => app.seek_playback(time),
         Some(TimelineOutcome::TogglePlay) => app.toggle_play(),
         None => {}
@@ -232,13 +232,13 @@ struct TimelineState<'a> {
     /// Leftmost visible second of the timeline, kept across frames.
     offset: &'a mut Option<f32>,
     follow: &'a mut bool,
+    /// Glide left after the finger lifts, in song seconds per second.
+    momentum: &'a mut f32,
     playing: bool,
 }
 
 /// What the timeline asked the app to do after this frame's input.
 enum TimelineOutcome {
-    /// Preview this time under the finger, without touching the audio yet.
-    Scrub(f32),
     /// Commit the seek: move the playhead and seek the audio to this time.
     Seek(f32),
     /// Toggle playback from the transport button under the canvas.
@@ -288,7 +288,12 @@ fn timeline(
         let width = ui.available_width().max(120.0);
         let (canvas, response) =
             ui.allocate_exact_size(Vec2::new(width, CANVAS_HEIGHT), Sense::click_and_drag());
-        let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+        let pointer_icon = if response.dragged() {
+            egui::CursorIcon::Grabbing
+        } else {
+            egui::CursorIcon::Grab
+        };
+        let response = response.on_hover_cursor(pointer_icon);
 
         // One camera offset in seconds drives every layer. While playing (or
         // just after a seek) it eases towards a playhead held a third of the
@@ -312,39 +317,47 @@ fn timeline(
         let max_offset = (duration - span).max(0.0);
         let cursor_time = cursor.unwrap_or(0.0).clamp(0.0, duration);
         let first_frame = state.offset.is_none();
-        let target = if state.playing || *state.follow || first_frame {
+        let target = if *state.follow || first_frame {
             (cursor_time - span * PLAYHEAD_ANCHOR).clamp(0.0, max_offset)
         } else {
             state.offset.unwrap_or(0.0)
         };
         let mut offset = state.offset.unwrap_or(target);
-        let dragging = response.dragged();
-        if dragging {
-            // Holding a finger near an edge pans the song, so one continuous
-            // drag can reach any part of a long track instead of stopping at
-            // the edge of the visible window.
-            if let Some(position) = response.interact_pointer_pos() {
-                let dt = ui.ctx().input(|input| input.stable_dt).min(0.1);
-                let edge = 42.0f32.min(inner.width() * 0.25);
-                let shift = ((position.x - (inner.right() - edge)) / edge).clamp(0.0, 1.0)
-                    - ((inner.left() + edge - position.x) / edge).clamp(0.0, 1.0);
-                if shift != 0.0 {
-                    offset = (offset + shift * span * dt * 1.4).clamp(0.0, max_offset);
-                    ui.ctx().request_repaint();
+        if response.dragged() {
+            // The waveform is a scroll surface, not a scrubber: the song moves
+            // with the finger, one point of travel per point of waveform, and
+            // the playhead stays where the music is.
+            *state.follow = false;
+            let (delta, dt) = ui
+                .ctx()
+                .input(|input| (input.pointer.delta().x, input.stable_dt.max(1.0e-3)));
+            let shift = -delta / px_per_sec;
+            offset = (offset + shift).clamp(0.0, max_offset);
+            // Remember the release velocity for a short, damped glide.
+            *state.momentum = (shift / dt).clamp(-span * 3.0, span * 3.0);
+            ui.ctx().request_repaint();
+        } else if *state.momentum != 0.0 {
+            let dt = ui.ctx().input(|input| input.stable_dt.min(0.1));
+            let next = (offset + *state.momentum * dt).clamp(0.0, max_offset);
+            if next == offset {
+                *state.momentum = 0.0;
+            } else {
+                offset = next;
+                *state.momentum *= (-dt * 5.0).exp();
+                if (*state.momentum).abs() < 0.02 {
+                    *state.momentum = 0.0;
                 }
             }
-        } else if !first_frame {
+            ui.ctx().request_repaint();
+        } else if *state.follow && !first_frame {
             let dt = ui.ctx().input(|input| input.stable_dt).min(0.1);
             offset += (target - offset) * (1.0 - (-dt * 14.0).exp());
+            if (offset - target).abs() > 0.001 {
+                ui.ctx().request_repaint();
+            }
         }
         offset = offset.clamp(0.0, max_offset);
         *state.offset = Some(offset);
-        if (state.playing || *state.follow) && (offset - target).abs() > 0.001 {
-            ui.ctx().request_repaint();
-        }
-        if !state.playing && (offset - target).abs() < 0.01 {
-            *state.follow = false;
-        }
 
         let painter = ui.painter_at(canvas);
         painter.rect_filled(canvas, CornerRadius::same(16), theme::BG_DEEP);
@@ -617,20 +630,11 @@ fn timeline(
         );
         painter.circle_filled(Pos2::new(playhead_x, wave.top() - 2.0), 3.0, theme::CREAM);
 
-        // Dragging only moves the previewed playhead; the audio is seeked once
-        // the finger lifts, so the picture stays glued to the finger instead
-        // of stuttering against a stream of platform seeks.
-        if response.dragged()
-            && let Some(position) = response.interact_pointer_pos()
-        {
-            let time = offset + (position.x - inner.left()) / px_per_sec;
-            outcome = Some(TimelineOutcome::Scrub(time.clamp(0.0, duration)));
-        }
-        if response.drag_stopped() {
-            outcome = Some(TimelineOutcome::Seek(cursor_time));
-        }
+        // A tap on the ruler is the explicit seek gesture. Taps elsewhere on
+        // the canvas do nothing, so scrolling never jumps the song by accident.
         if response.clicked()
             && let Some(position) = response.interact_pointer_pos()
+            && ruler.contains(position)
         {
             let time = offset + (position.x - inner.left()) / px_per_sec;
             outcome = Some(TimelineOutcome::Seek(time.clamp(0.0, duration)));
@@ -713,9 +717,9 @@ fn timeline(
         theme::caption(
             ui,
             if analysis.bpm.is_some() {
-                "Drag the waveform to seek. Each box is a beat, labelled with its chord."
+                "Swipe the waveform to scroll. Tap the time ruler to jump. Each box is a beat."
             } else {
-                "Drag the waveform to seek. Each box is a chord."
+                "Swipe the waveform to scroll. Tap the time ruler to jump. Each box is a chord."
             },
         );
     });
