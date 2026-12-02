@@ -13,6 +13,16 @@ const SIMPLICITY_MARGIN: f32 = 0.10;
 /// This rejects single notes and root+fifth dyads that would otherwise score as
 /// complete triads.
 const COVERAGE_RATIO: f32 = 0.20;
+/// Cost of a chord root that does not belong to the song's scale. Songs borrow
+/// chords, so this is a bias, not a ban: a clearly sounding borrowed chord still
+/// wins, while a marginal chromatic reading loses to the diatonic chord that is
+/// actually being played.
+const FOREIGN_CHORD_PENALTY: f32 = 0.12;
+/// Cost of the wrong triad quality on a scale degree: Dm in D major, or F in
+/// E minor, where the key says D and F#m. Hearing the parallel minor because a
+/// third is blurred is the most common way a major song grows a minor chord it
+/// never plays.
+const QUALITY_MISMATCH_PENALTY: f32 = 0.14;
 /// Median-filter width, in frames, before merging labels into segments.
 const SMOOTHING_WINDOW: usize = 5;
 /// Segments shorter than this are folded into their neighbour.
@@ -102,6 +112,63 @@ fn templates(complexity: ChordComplexity) -> &'static [Template] {
     }
 }
 
+/// The song's scale, used to break near-ties in favour of chords the key
+/// actually contains.
+#[derive(Clone, Copy)]
+struct Key {
+    root: usize,
+    minor: bool,
+}
+
+impl Key {
+    fn parse(label: &str) -> Option<Self> {
+        let (name, minor) = match label.strip_suffix('m') {
+            Some(name) => (name, true),
+            None => (label, false),
+        };
+        let root = ROOTS.iter().position(|root| *root == name)?;
+        Some(Self { root, minor })
+    }
+
+    /// How the scale treats this root.
+    ///
+    /// `None` means the root is outside the key. `Some(None)` means it is in
+    /// the key but its quality is flexible (a minor key's dominant, which is
+    /// played major as often as minor). `Some(Some(minor))` is the expected
+    /// triad quality.
+    fn degree(&self, root: usize) -> Option<Option<bool>> {
+        let degree = (root + 12 - self.root) % 12;
+        match (self.minor, degree) {
+            (false, 0) => Some(Some(false)),
+            (false, 2 | 4 | 9) => Some(Some(true)),
+            (false, 5 | 7) => Some(Some(false)),
+            // The leading tone is diminished in the scale, so a plain major
+            // triad there is a borrowed V/vi and allowed, but a minor triad on
+            // it never is: that is how D#m appears in E major.
+            (false, 11) => Some(Some(false)),
+            (true, 0) => Some(Some(true)),
+            (true, 3 | 8 | 10) => Some(Some(false)),
+            (true, 5) => Some(Some(true)),
+            (true, 2 | 7) => Some(None),
+            _ => None,
+        }
+    }
+
+    fn penalty(&self, root: usize, suffix: &str) -> f32 {
+        match self.degree(root) {
+            None => FOREIGN_CHORD_PENALTY,
+            Some(Some(expected_minor)) if matches!(suffix, "" | "m") => {
+                if expected_minor == (suffix == "m") {
+                    0.0
+                } else {
+                    QUALITY_MISMATCH_PENALTY
+                }
+            }
+            Some(_) => 0.0,
+        }
+    }
+}
+
 /// The part of a label after its root, e.g. `m7` in `C#m7`.
 fn suffix_of(label: &str) -> &str {
     let mut end = label.chars().next().map_or(0, |ch| ch.len_utf8());
@@ -123,7 +190,16 @@ fn simplicity(label: &str) -> u8 {
 }
 
 /// Return the best chord label and its confidence for one frame.
+#[cfg(test)]
 fn classify_with(frame: &[f32; 12], templates: &[Template]) -> Option<(String, f32)> {
+    classify_in_key(frame, templates, None)
+}
+
+fn classify_in_key(
+    frame: &[f32; 12],
+    templates: &[Template],
+    key: Option<Key>,
+) -> Option<(String, f32)> {
     let energy = frame.iter().map(|v| v * v).sum::<f32>().sqrt();
     if energy < 1e-6 {
         return None;
@@ -151,9 +227,13 @@ fn classify_with(frame: &[f32; 12], templates: &[Template]) -> Option<(String, f
                 continue;
             }
 
-            let score = intervals.iter().map(|index| frame[*index]).sum::<f32>()
+            let mut score = intervals.iter().map(|index| frame[*index]).sum::<f32>()
                 / (intervals.len() as f32).sqrt();
-            candidates.push((format!("{root_name}{}", template.suffix), score));
+            let label = format!("{root_name}{}", template.suffix);
+            if let Some(key) = key {
+                score -= key.penalty(root, template.suffix);
+            }
+            candidates.push((label, score));
         }
     }
 
@@ -208,11 +288,21 @@ pub fn detect(chroma: &Chroma) -> Vec<ChordSegment> {
 /// Detect chord segments by classifying each chroma frame, smoothing labels,
 /// merging runs, and dropping very short segments.
 pub fn detect_with(chroma: &Chroma, complexity: ChordComplexity) -> Vec<ChordSegment> {
+    detect_with_key(chroma, complexity, None)
+}
+
+/// Like [`detect_with`], with the song's key available to resolve near-ties.
+pub fn detect_with_key(
+    chroma: &Chroma,
+    complexity: ChordComplexity,
+    key: Option<&str>,
+) -> Vec<ChordSegment> {
     let set = templates(complexity);
+    let key = key.and_then(Key::parse);
     let raw: Vec<Option<(String, f32)>> = chroma
         .frames
         .iter()
-        .map(|frame| classify_with(frame, set))
+        .map(|frame| classify_in_key(frame, set, key))
         .collect();
     let labels: Vec<Option<(String, f32)>> = (0..raw.len())
         .map(|index| median_label(&raw, index))
@@ -311,16 +401,28 @@ pub fn detect_with_grid(
     bpm: f32,
     beat_phase: f32,
 ) -> Vec<ChordSegment> {
+    detect_with_grid_key(chroma, complexity, bpm, beat_phase, None)
+}
+
+/// Like [`detect_with_grid`], with the song's key available to resolve near-ties.
+pub fn detect_with_grid_key(
+    chroma: &Chroma,
+    complexity: ChordComplexity,
+    bpm: f32,
+    beat_phase: f32,
+    key: Option<&str>,
+) -> Vec<ChordSegment> {
     let period = 60.0 / bpm;
     if chroma.frames.is_empty() || !period.is_finite() || period <= 0.0 {
         return Vec::new();
     }
 
     let set = templates(complexity);
+    let key = key.and_then(Key::parse);
     let raw: Vec<Option<(String, f32)>> = chroma
         .frames
         .iter()
-        .map(|frame| classify_with(frame, set))
+        .map(|frame| classify_in_key(frame, set, key))
         .collect();
     let labels: Vec<Option<(String, f32)>> = (0..raw.len())
         .map(|index| median_label(&raw, index))
@@ -493,6 +595,17 @@ pub fn detect_with_grid(
             chord: run.chord,
             confidence: run.confidence.max(CONFIDENCE_THRESHOLD),
         });
+    }
+
+    // The grid can begin on a partial beat before zero, so a count-in or intro
+    // fill sometimes decodes as a chord of its own for under half a bar. Fold
+    // that fragment into the first real chord; on the test recording it was a
+    // stray F in E major at 0:00. A genuine opening chord lasts at least half
+    // a bar and is untouched.
+    if segments.len() > 1 && segments[0].end < period * MIN_CHORD_BEATS as f32 {
+        let opening = segments.remove(0);
+        segments[0].start = opening.start;
+        segments[0].confidence = segments[0].confidence.max(opening.confidence);
     }
     segments
 }

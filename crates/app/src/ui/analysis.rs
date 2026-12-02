@@ -524,10 +524,18 @@ fn timeline(
                 let Some(chord_index) = segment_index_at(analysis, time + beat_period * 0.5) else {
                     continue;
                 };
+                // Name a chord once, where it enters. Repeats stay blank so the
+                // eye only has to read the changes, not every beat of a held
+                // chord. The first cell of a scrolled-in chord is also blank;
+                // its name is on the pill above the waveform.
+                let chord = &analysis.segments[chord_index];
+                if chord.start < time - 0.01 || chord.start >= end {
+                    continue;
+                }
                 painter.text(
                     cell.center(),
                     Align2::CENTER_CENTER,
-                    &analysis.segments[chord_index].chord,
+                    &chord.chord,
                     theme::medium(10.5),
                     theme::INK.gamma_multiply(if bar { 1.0 } else { 0.72 }),
                 );

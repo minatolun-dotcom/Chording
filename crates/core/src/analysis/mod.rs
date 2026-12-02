@@ -11,6 +11,11 @@ use crate::theory::Analysis;
 
 use crate::audio::Audio;
 
+/// Minimum key-profile correlation before the key is allowed to bias chord
+/// naming. Below this the key is still displayed, but it cannot overrule what
+/// the notes say.
+const KEY_HINT_THRESHOLD: f32 = 0.55;
+
 /// Run the full deterministic pipeline with the default (precise) chord detail.
 pub fn analyze(audio: &Audio) -> Analysis {
     analyze_with(audio, ChordComplexity::Precise)
@@ -29,15 +34,31 @@ pub fn analyze_with(audio: &Audio, complexity: ChordComplexity) -> Analysis {
         _ => None,
     };
     let grid_phase = bar_phase.or(beat_phase);
+    // A confident key is offered to the chord decoder as a tie-breaker, so a
+    // blurred third cannot turn the tonic major into its parallel minor. A
+    // weak key estimate is ignored rather than steering the chords wrong.
+    let key = key::detect_with_confidence(&chroma);
+    let key_hint = key
+        .as_ref()
+        .filter(|(_, score)| *score >= KEY_HINT_THRESHOLD)
+        .map(|(key, _)| key.as_str());
     // With a tempo, chords are decoded on the beat grid: real songs change
     // harmony on the bar or half-bar, not on every analysis frame.
     let segments = bpm.map_or_else(
-        || chords::detect_with(&chroma, complexity),
-        |bpm| chords::detect_with_grid(&chroma, complexity, bpm, grid_phase.unwrap_or(0.0)),
+        || chords::detect_with_key(&chroma, complexity, key_hint),
+        |bpm| {
+            chords::detect_with_grid_key(
+                &chroma,
+                complexity,
+                bpm,
+                grid_phase.unwrap_or(0.0),
+                key_hint,
+            )
+        },
     );
     Analysis {
         segments,
-        key: key::detect(&chroma),
+        key: key.map(|(key, _)| key),
         bpm,
         beat_phase: grid_phase,
         complexity,

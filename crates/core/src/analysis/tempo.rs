@@ -201,6 +201,17 @@ pub fn detect_downbeat(chroma: &Chroma, bpm: f32, beat_phase: f32) -> Option<f32
         })
         .collect();
 
+    // How much the harmony moves between one beat and the next. A real song
+    // changes chord on the bar line far more often than on beat 2 or 4, so the
+    // offset that collects the strongest changes is the downbeat. This matters
+    // when a track has only two bars to compare: self-similarity alone can
+    // pick beat 2, which shifts every chord boundary by a beat and hides the
+    // half-bar changes the grid exists to catch.
+    let novelty: Vec<f32> = beats
+        .windows(2)
+        .map(|pair| 1.0 - pair[0].iter().zip(pair[1]).map(|(a, b)| a * b).sum::<f32>())
+        .collect();
+
     let mut best: Option<(usize, f32)> = None;
     for offset in 0..BEATS_PER_BAR {
         let mut score = 0.0;
@@ -216,10 +227,33 @@ pub fn detect_downbeat(chroma: &Chroma, bpm: f32, beat_phase: f32) -> Option<f32
             score += similarity;
             pairs += 1;
         }
-        if pairs == 0 {
+        let mut changes = 0.0;
+        let mut boundaries = 0usize;
+        for beat in (offset..beats.len()).step_by(BEATS_PER_BAR) {
+            if beat == 0 {
+                continue;
+            }
+            if let Some(value) = novelty.get(beat - 1) {
+                changes += value;
+                boundaries += 1;
+            }
+        }
+        if pairs == 0 && boundaries == 0 {
             continue;
         }
-        let score = score / pairs as f32;
+        let similarity = if pairs == 0 {
+            0.0
+        } else {
+            score / pairs as f32
+        };
+        let novelty = if boundaries == 0 {
+            0.0
+        } else {
+            changes / boundaries as f32
+        };
+        // Both cues are on a 0–1 scale. Similarity says the bar repeats;
+        // novelty says the harmony restarts here.
+        let score = 0.5 * similarity + 0.5 * novelty;
         // Strict comparison keeps the lowest offset when bars repeat evenly.
         if best.is_none_or(|(_, best_score)| score > best_score) {
             best = Some((offset, score));
@@ -228,5 +262,12 @@ pub fn detect_downbeat(chroma: &Chroma, bpm: f32, beat_phase: f32) -> Option<f32
 
     let (offset, _) = best?;
     let bar = period * BEATS_PER_BAR as f32;
-    Some((beat_phase + offset as f32 * period).rem_euclid(bar))
+    // Slide the phase by whole beats until the first grid beat on or after
+    // zero is a downbeat. Returning the raw beat phase here would leave the
+    // decoder placing bar one at an arbitrary index, so changes that really
+    // land on the bar line were charged the weak-beat penalty — and dropped.
+    let mut phase = beat_phase + offset as f32 * period;
+    let first_beat = ((0.0 - phase) / period).floor() as i64;
+    phase += first_beat.rem_euclid(BEATS_PER_BAR as i64) as f32 * period;
+    Some(phase.rem_euclid(bar))
 }

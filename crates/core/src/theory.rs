@@ -62,7 +62,11 @@ pub struct ChordSegment {
 /// 3: the grid is anchored to a detected downbeat, not an arbitrary beat.
 /// 4: basic labels are plain triads, chord changes need stronger evidence, and
 ///    tempo detection folds high subdivision reads back to half time.
-pub const ANALYSIS_REVISION: u32 = 4;
+/// 5: chroma follows spectral peaks instead of every FFT bin, and a confident
+///    key biases near-ties toward scale chords.
+/// 6: the key is read from a I–IV–V profile, downbeats are aligned to the bar
+///    properly, and a count-in fragment is folded into the first chord.
+pub const ANALYSIS_REVISION: u32 = 6;
 
 /// The complete result of analysing one audio file.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

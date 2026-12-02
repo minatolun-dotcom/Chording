@@ -9,7 +9,7 @@
 //! CHORDAI_TUNE_AUDIO=/tmp/song.wav cargo test -p chordai-core --test tune -- --ignored --nocapture
 //! ```
 
-use chordai_core::analysis::{ChordComplexity, analyze, chords, chroma};
+use chordai_core::analysis::{ChordComplexity, analyze, analyze_with, chords, chroma};
 use chordai_core::audio::{Audio, decode, from_pcm};
 
 const RATE: u32 = 44_100;
@@ -71,7 +71,7 @@ fn quality(chord: &str) -> [u32; 3] {
 fn root_of(chord: &str) -> f32 {
     let mut cut = chord.chars().next().map_or(0, |ch| ch.len_utf8());
     if matches!(chord.chars().nth(1), Some('#' | 'b')) {
-        cut += 2;
+        cut += 1;
     }
     midi(&chord[..cut])
 }
@@ -139,19 +139,23 @@ fn mix(progression: &[(&str, u32)], bpm: f32) -> Audio {
 }
 
 fn report(name: &str, audio: &Audio, expected: Option<&[(&str, u32)]>) {
-    let analysis = analyze(audio);
+    let complexity = match std::env::var("CHORDAI_TUNE_COMPLEXITY").as_deref() {
+        Ok("basic") => ChordComplexity::Basic,
+        _ => ChordComplexity::Precise,
+    };
+    let analysis = analyze_with(audio, complexity);
     let bpm = analysis.bpm.unwrap_or(0.0);
     let beat = 60.0 / bpm;
     let grid = match (analysis.bpm, analysis.beat_phase) {
         (Some(bpm), phase) => chords::detect_with_grid(
             &chroma::compute(audio),
-            ChordComplexity::Precise,
+            complexity,
             bpm,
             phase.unwrap_or(0.0),
         ),
         _ => Vec::new(),
     };
-    let raw_frames = chords::detect_with(&chroma::compute(audio), ChordComplexity::Precise);
+    let raw_frames = chords::detect_with(&chroma::compute(audio), complexity);
     let frame_based = raw_frames.len();
     println!("\n=== {name} ===");
     println!(
@@ -329,6 +333,51 @@ fn half_bar_changes_survive_the_mix() {
             segment
         );
     }
+}
+
+/// A D-major worship loop must not grow a Dm. The parallel minor is what a
+/// blurred third used to produce: the tonic's major third was read as a minor
+/// one, so the key's own tonic came back as a chord the song never plays.
+#[test]
+fn major_song_does_not_grow_a_minor_tonic() {
+    let worship = [
+        ("D", 4),
+        ("A", 4),
+        ("Bm", 4),
+        ("G", 4),
+        ("D", 4),
+        ("A", 4),
+        ("Bm", 4),
+        ("G", 4),
+    ];
+    let analysis = analyze(&mix(&worship, 96.0));
+    assert_eq!(analysis.key.as_deref(), Some("D"));
+    let chords: Vec<&str> = analysis
+        .segments
+        .iter()
+        .map(|segment| segment.chord.as_str())
+        .collect();
+    assert!(!chords.contains(&"Dm"), "chords were {chords:?}");
+    assert!(chords.contains(&"Bm"), "chords were {chords:?}");
+}
+
+/// A B-major loop with the same shape: the key profile must not slide a fifth
+/// to F# major, which shares most of the notes and used to happen on real
+/// recordings transposed into B.
+#[test]
+fn key_does_not_slide_to_the_dominant() {
+    let worship = [
+        ("B", 4),
+        ("F#", 4),
+        ("G#m", 4),
+        ("E", 4),
+        ("B", 4),
+        ("F#", 4),
+        ("G#m", 4),
+        ("E", 4),
+    ];
+    let analysis = analyze(&mix(&worship, 96.0));
+    assert_eq!(analysis.key.as_deref(), Some("B"));
 }
 
 #[test]
