@@ -15,10 +15,13 @@ use crate::ui::theme::{self, Icon};
 /// Width of one beat on screen. This is the zoom level of the whole timeline:
 /// chords stay readable while the song scrolls at a steady musical pace.
 const BEAT_WIDTH: f32 = 32.0;
-/// The timeline canvas: the waveform and the time ruler under it.
-const CANVAS_HEIGHT: f32 = 136.0;
-/// Where the playhead sits across the canvas while it follows the song.
-const PLAYHEAD_ANCHOR: f32 = 0.36;
+const WAVE_HEIGHT: f32 = 92.0;
+/// The row of beat cells under the waveform.
+const BEAT_STRIP_HEIGHT: f32 = 26.0;
+const RULER_HEIGHT: f32 = 14.0;
+/// The timeline canvas: waveform, beat strip and time ruler, plus the 10 point
+/// margin the card leaves around them.
+const CANVAS_HEIGHT: f32 = WAVE_HEIGHT + 6.0 + BEAT_STRIP_HEIGHT + 6.0 + RULER_HEIGHT + 20.0;
 
 pub fn show(app: &mut ChordaiApp, ui: &mut egui::Ui) {
     let Some(selected_id) = app.selected_id.clone() else {
@@ -66,6 +69,7 @@ pub fn show(app: &mut ChordaiApp, ui: &mut egui::Ui) {
         Some(TimelineOutcome::TogglePlay) => app.toggle_play(),
         Some(TimelineOutcome::Jog { time, rate }) => app.jog_playback(time, rate),
         Some(TimelineOutcome::JogEnd(time)) => app.end_jog(time),
+        Some(TimelineOutcome::Scrub(time)) => app.scrub_to(time),
         None => {}
     }
 
@@ -238,6 +242,9 @@ enum TimelineOutcome {
     Jog { time: f32, rate: f32 },
     /// The jogging finger lifted: settle the audio at `time` at normal speed.
     JogEnd(f32),
+    /// The timeline scrolled while paused: move the cursor under the needle
+    /// without touching playback.
+    Scrub(f32),
 }
 
 /// The song timeline: chord pills, a drawn waveform, one box per beat labelled
@@ -281,58 +288,68 @@ fn timeline(
         };
         let response = response.on_hover_cursor(pointer_icon);
 
-        // One camera offset in seconds drives every layer. While playing (or
-        // just after a seek) it eases towards a playhead held a third of the
-        // way in. While a finger is down it only pans at the edges, so the
-        // playhead stays under the finger instead of sliding away from it.
+        // The needle is fixed at the centre of the canvas; the song scrolls
+        // underneath it. The camera is therefore derived from the cursor, and
+        // the offset is allowed to go negative so the first seconds still sit
+        // under the needle instead of the playhead sitting on the left edge.
         let inner = canvas.shrink(10.0);
-        let wave = Rect::from_min_size(inner.min, Vec2::new(inner.width(), 96.0));
-        let ruler = Rect::from_min_size(
+        let wave = Rect::from_min_size(inner.min, Vec2::new(inner.width(), WAVE_HEIGHT));
+        let strip = Rect::from_min_size(
             Pos2::new(inner.left(), wave.bottom() + 6.0),
-            Vec2::new(inner.width(), 14.0),
+            Vec2::new(inner.width(), BEAT_STRIP_HEIGHT),
+        );
+        let ruler = Rect::from_min_size(
+            Pos2::new(inner.left(), strip.bottom() + 6.0),
+            Vec2::new(inner.width(), RULER_HEIGHT),
         );
         let span = canvas.width() / px_per_sec;
-        let max_offset = (duration - span).max(0.0);
+        let half = span * 0.5;
+        let min_offset = -half;
+        let max_offset = (duration - half).max(min_offset);
         let mut cursor_time = cursor.unwrap_or(0.0).clamp(0.0, duration);
         let first_frame = state.offset.is_none();
-        let target = if *state.follow || first_frame {
-            (cursor_time - span * PLAYHEAD_ANCHOR).clamp(0.0, max_offset)
-        } else {
-            state.offset.unwrap_or(0.0)
-        };
+        let target = (cursor_time - half).clamp(min_offset, max_offset);
         let mut offset = state.offset.unwrap_or(target);
         if response.dragged() {
             // The waveform is the transport surface: the song moves with the
-            // finger. While playing, the audio follows the swipe rate instead
-            // of stopping, so a fast swipe plays fast.
+            // finger and the needle stays put. While playing, the audio follows
+            // the swipe rate instead of stopping, so a fast swipe plays fast.
             let (delta, dt) = ui
                 .ctx()
                 .input(|input| (input.pointer.delta().x, input.stable_dt.max(1.0e-3)));
             let shift = -delta / px_per_sec;
-            offset = (offset + shift).clamp(0.0, max_offset);
+            cursor_time = (cursor_time + shift).clamp(0.0, duration);
+            offset = (cursor_time - half).clamp(min_offset, max_offset);
             *state.follow = false;
             if state.playing {
-                cursor_time = (cursor_time + shift).clamp(0.0, duration);
                 *state.momentum = 0.0;
                 outcome = Some(TimelineOutcome::Jog {
                     time: cursor_time,
                     rate: shift / dt,
                 });
             } else {
-                // Paused: keep the flick glide, so scrolling still feels native.
+                // Paused: scrolling scrubs, and the flick glides on after the
+                // finger lifts so the timeline still feels native.
                 *state.momentum = (shift / dt).clamp(-span * 3.0, span * 3.0);
+                outcome = Some(TimelineOutcome::Scrub(cursor_time));
             }
             ui.ctx().request_repaint();
-        } else if response.drag_stopped() && state.playing {
-            *state.momentum = 0.0;
-            outcome = Some(TimelineOutcome::JogEnd(cursor_time));
+        } else if response.drag_stopped() {
+            if state.playing {
+                *state.momentum = 0.0;
+                outcome = Some(TimelineOutcome::JogEnd(cursor_time));
+            } else {
+                outcome = Some(TimelineOutcome::Scrub(cursor_time));
+            }
         } else if *state.momentum != 0.0 {
             let dt = ui.ctx().input(|input| input.stable_dt.min(0.1));
-            let next = (offset + *state.momentum * dt).clamp(0.0, max_offset);
+            let next = (offset + *state.momentum * dt).clamp(min_offset, max_offset);
             if next == offset {
                 *state.momentum = 0.0;
             } else {
                 offset = next;
+                cursor_time = (offset + half).clamp(0.0, duration);
+                outcome = Some(TimelineOutcome::Scrub(cursor_time));
                 *state.momentum *= (-dt * 5.0).exp();
                 if (*state.momentum).abs() < 0.02 {
                     *state.momentum = 0.0;
@@ -346,7 +363,7 @@ fn timeline(
                 ui.ctx().request_repaint();
             }
         }
-        offset = offset.clamp(0.0, max_offset);
+        offset = offset.clamp(min_offset, max_offset);
         *state.offset = Some(offset);
 
         let painter = ui.painter_at(canvas);
@@ -391,6 +408,14 @@ fn timeline(
             Stroke::new(1.0, theme::CREAM.gamma_multiply(0.10)),
         );
 
+        // The song only exists between zero and its duration; with the
+        // needle centred, the empty lead-in and tail are simply left blank.
+        let song_left = x_of(0.0).max(wave.left());
+        let song_right = x_of(duration).min(wave.right());
+        let song_area = Rect::from_min_max(
+            Pos2::new(song_left, wave.top()),
+            Pos2::new(song_right, wave.bottom()),
+        );
         if waveform.is_empty() {
             painter.text(
                 wave.center(),
@@ -403,7 +428,8 @@ fn timeline(
                 theme::regular(12.0),
                 theme::MUTED,
             );
-        } else {
+        } else if song_area.width() > 1.0 {
+            let painter = painter.with_clip_rect(song_area);
             paint_wave(
                 &painter,
                 wave,
@@ -421,19 +447,21 @@ fn timeline(
             // the playhead, so progress reads at a glance.
             let playhead_x = x_of(cursor_time).clamp(wave.left(), wave.right());
             let played = Rect::from_min_max(wave.min, Pos2::new(playhead_x, wave.bottom()));
-            paint_wave(
-                &painter.with_clip_rect(played),
-                wave,
-                waveform,
-                duration,
-                offset,
-                px_per_sec,
-                WaveStyle {
-                    fill: alpha(theme::CREAM, 205),
-                    line: theme::CREAM,
-                    width: 1.2,
-                },
-            );
+            if played.width() > 1.0 {
+                paint_wave(
+                    &painter.with_clip_rect(played.intersect(song_area)),
+                    wave,
+                    waveform,
+                    duration,
+                    offset,
+                    px_per_sec,
+                    WaveStyle {
+                        fill: alpha(theme::CREAM, 205),
+                        line: theme::CREAM,
+                        width: 1.2,
+                    },
+                );
+            }
         }
 
         // Time ruler.
@@ -459,12 +487,60 @@ fn timeline(
             tick += step;
         }
 
-        // Playhead, drawn last so it sits above the waveform.
+        // Beat strip: one cell per beat, labelled with the chord that sounds in
+        // it, so the harmonic rhythm is visible at a glance.
+        painter.rect_filled(strip, CornerRadius::same(8), theme::BG);
+        if analysis.bpm.is_some() {
+            let first = ((offset - phase) / beat_period).floor() as i64 - 1;
+            for index in first..first + 512 {
+                let time = phase + index as f32 * beat_period;
+                let end = time + beat_period;
+                if time > offset + span {
+                    break;
+                }
+                // Beats before the song starts and after it ends are not part
+                // of the track; leave them out instead of drawing empty cells.
+                if end < offset || end <= 0.0 || time >= duration {
+                    continue;
+                }
+                let left = x_of(time).max(strip.left() + 1.0);
+                let right = x_of(end).min(strip.right() - 1.0);
+                if right - left < 2.0 {
+                    continue;
+                }
+                let bar = index.rem_euclid(4) == 0;
+                let cell = Rect::from_min_max(
+                    Pos2::new(left + 0.5, strip.top() + 2.0),
+                    Pos2::new(right - 0.5, strip.bottom() - 2.0),
+                );
+                painter.rect_filled(
+                    cell,
+                    CornerRadius::same(4),
+                    theme::CREAM.gamma_multiply(if bar { 0.12 } else { 0.05 }),
+                );
+                if cell.width() < 26.0 {
+                    continue;
+                }
+                let Some(chord_index) = segment_index_at(analysis, time + beat_period * 0.5) else {
+                    continue;
+                };
+                painter.text(
+                    cell.center(),
+                    Align2::CENTER_CENTER,
+                    &analysis.segments[chord_index].chord,
+                    theme::medium(10.5),
+                    theme::INK.gamma_multiply(if bar { 1.0 } else { 0.72 }),
+                );
+            }
+        }
+
+        // Playhead, drawn last so it sits above the waveform. It stays in the
+        // middle of the canvas and the song moves under it.
         let playhead_x = x_of(cursor_time).clamp(wave.left(), wave.right());
         painter.line_segment(
             [
                 Pos2::new(playhead_x, wave.top() - 2.0),
-                Pos2::new(playhead_x, wave.bottom() + 2.0),
+                Pos2::new(playhead_x, strip.bottom() + 2.0),
             ],
             Stroke::new(1.6, theme::CREAM),
         );
@@ -556,7 +632,7 @@ fn timeline(
         ui.add_space(2.0);
         theme::caption(
             ui,
-            "Swipe the waveform to scroll. While it plays, the audio follows your swipe. Tap the ruler to jump.",
+            "Drag the waveform to move the song under the playhead. While it plays, the audio follows your swipe. Tap the ruler to jump.",
         );
     });
     outcome

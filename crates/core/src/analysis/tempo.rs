@@ -6,7 +6,19 @@ use crate::audio::Audio;
 const HOP_SIZE: usize = 512;
 const MIN_DURATION_SECONDS: f32 = 2.0;
 const MIN_BPM: f32 = 60.0;
-const MAX_BPM: f32 = 180.0;
+/// Tempos above this are almost always a subdivision (eighth notes, a busy
+/// hi-hat) rather than the beat a player would tap.
+const MAX_BPM: f32 = 150.0;
+/// Centre of the tempo prior, in BPM. Popular music clusters around 100, and
+/// the earlier 120 centre pulled slow songs up an octave.
+const PREFERRED_BPM: f32 = 100.0;
+const PRIOR_SIGMA: f32 = 0.75;
+/// Anything faster than this is re-checked against half time: a 140 BPM read
+/// of a 70 BPM song is the same pulse, but the finger taps 70.
+const HALF_TIME_ABOVE_BPM: f32 = 135.0;
+/// How much of the best peak's strength the half-time lag must keep before the
+/// slower reading wins. The pulse repeats at both, so this is usually ~1.
+const HALF_TIME_RATIO: f32 = 0.7;
 
 /// Positive energy increases, one spike per note or beat onset, plus the
 /// envelope's frame rate.
@@ -44,26 +56,54 @@ pub fn detect_bpm(audio: &Audio) -> Option<f32> {
         return None;
     }
 
-    let mut best: Option<(usize, f32)> = None;
-    for lag in min_lag..=max_lag {
-        let mut correlation = 0.0;
-        for i in lag..onset.len() {
-            correlation += onset[i] * onset[i - lag];
+    let correlation = |lag: usize| -> f32 {
+        if lag == 0 || lag >= onset.len() {
+            return 0.0;
         }
-        if correlation <= 0.0 {
+        (lag..onset.len())
+            .map(|i| onset[i] * onset[i - lag])
+            .sum::<f32>()
+            / (onset.len() - lag) as f32
+    };
+
+    let mut best: Option<(usize, f32, f32)> = None;
+    for lag in min_lag..=max_lag {
+        let strength = correlation(lag);
+        if strength <= 0.0 {
             continue;
         }
-        let overlap = (onset.len() - lag) as f32;
         let bpm = 60.0 * frame_rate / lag as f32;
-        // Mild preference for tempos around 120 BPM avoids octave errors.
-        let prior = (-0.5 * ((bpm / 120.0).log2() / 0.9).powi(2)).exp();
-        let score = correlation / overlap * prior;
-        if best.is_none_or(|(_, best_score)| score > best_score) {
-            best = Some((lag, score));
+        let prior = (-0.5 * ((bpm / PREFERRED_BPM).log2() / PRIOR_SIGMA).powi(2)).exp();
+        let score = strength * prior;
+        if best.is_none_or(|(_, _, best_score)| score > best_score) {
+            best = Some((lag, strength, score));
         }
     }
 
-    best.map(|(lag, _)| 60.0 * frame_rate / lag as f32)
+    let (lag, strength, _) = best?;
+    let bpm = 60.0 * frame_rate / lag as f32;
+    if bpm <= HALF_TIME_ABOVE_BPM {
+        return Some(bpm);
+    }
+
+    // The song is probably counted at half this speed. Only fold when the
+    // slower pulse is genuinely there, not just an artifact of the window.
+    let half_bpm = bpm / 2.0;
+    if half_bpm < MIN_BPM {
+        return Some(bpm);
+    }
+    let half_lag = lag * 2;
+    let half_strength = correlation(half_lag);
+    let ratio = if strength > 0.0 {
+        half_strength / strength
+    } else {
+        0.0
+    };
+    Some(if ratio >= HALF_TIME_RATIO && half_bpm >= 65.0 {
+        half_bpm
+    } else {
+        bpm
+    })
 }
 
 /// Time of the first beat, in seconds, for a known BPM.

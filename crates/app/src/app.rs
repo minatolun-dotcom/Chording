@@ -29,7 +29,13 @@ pub(crate) enum Screen {
 struct Settings {
     #[serde(default)]
     complexity: ChordComplexity,
+    /// Settings written before this field existed default to 0. Version 1 made
+    /// plain triads the default, so an old file is migrated to `Basic` once.
+    #[serde(default)]
+    schema: u32,
 }
+
+const SETTINGS_SCHEMA: u32 = 1;
 
 /// Long-running work kept off the UI thread.
 pub(crate) enum Job {
@@ -81,6 +87,8 @@ pub struct ChordaiApp {
     /// Last rate sent to the player, so a drag does not re-configure the audio
     /// engine on every frame.
     pub(crate) jog_rate: f32,
+    /// When that rate was last sent; every change is a JNI round trip.
+    pub(crate) jog_rate_at: Option<Instant>,
     /// Leftmost visible second of the timeline; `None` until it is placed.
     pub(crate) timeline_offset: Option<f32>,
     /// Jump the timeline back to the playhead after a seek or a fresh play.
@@ -185,7 +193,15 @@ impl ChordaiApp {
         let complexity = std::fs::read_to_string(root.join("settings.json"))
             .ok()
             .and_then(|text| serde_json::from_str::<Settings>(&text).ok())
-            .map(|settings| settings.complexity)
+            .map(|settings| {
+                if settings.schema < SETTINGS_SCHEMA {
+                    // The old file only ever stored the default, so it cannot
+                    // express a deliberate choice of compound labels.
+                    ChordComplexity::Basic
+                } else {
+                    settings.complexity
+                }
+            })
             .unwrap_or_default();
         #[cfg(target_os = "android")]
         let player = Player::new(android_app.clone());
@@ -213,6 +229,7 @@ impl ChordaiApp {
             jogging: false,
             jog_seek_at: None,
             jog_rate: 1.0,
+            jog_rate_at: None,
             timeline_offset: None,
             follow_cursor: false,
             timeline_momentum: 0.0,
@@ -237,7 +254,10 @@ impl ChordaiApp {
             return;
         }
         self.complexity = complexity;
-        let settings = Settings { complexity };
+        let settings = Settings {
+            complexity,
+            schema: SETTINGS_SCHEMA,
+        };
         let saved = serde_json::to_string_pretty(&settings)
             .map_err(|error| error.to_string())
             .and_then(|text| std::fs::write(self.settings_path(), text).map_err(|e| e.to_string()));
@@ -293,7 +313,15 @@ impl ChordaiApp {
             return;
         };
         let from = self.cursor_time.unwrap_or(0.0);
-        match self.player.play(&path, from) {
+        // Pausing keeps the file open, so resuming is immediate. Reopening it
+        // each time made the button feel like it had lagged behind the tap.
+        let started = if self.player.is_loaded() {
+            self.player.seek(from);
+            self.player.resume()
+        } else {
+            self.player.play(&path, from)
+        };
+        match started {
             Ok(()) => {
                 self.follow_cursor = true;
                 self.set_status("Playing.");
@@ -311,10 +339,16 @@ impl ChordaiApp {
         }
     }
 
+    /// Move the playhead while paused without starting playback.
+    pub(crate) fn scrub_to(&mut self, seconds: f32) {
+        self.cursor_time = Some(seconds);
+    }
+
     pub(crate) fn stop_playback(&mut self) {
         self.jogging = false;
         self.jog_seek_at = None;
         self.jog_rate = 1.0;
+        self.jog_rate_at = None;
         self.player.stop();
     }
 
@@ -330,9 +364,13 @@ impl ChordaiApp {
         self.jogging = true;
         if rate > 0.0 {
             let speed = rate.clamp(0.5, 4.0);
-            if (speed - self.jog_rate).abs() >= 0.05 {
+            let due = self
+                .jog_rate_at
+                .is_none_or(|at| at.elapsed() >= Duration::from_millis(120));
+            if due && (speed - self.jog_rate).abs() >= 0.05 {
                 self.player.set_speed(speed);
                 self.jog_rate = speed;
+                self.jog_rate_at = Some(Instant::now());
             }
         } else {
             self.player.set_speed(1.0);
@@ -350,6 +388,7 @@ impl ChordaiApp {
     pub(crate) fn end_jog(&mut self, time: f32) {
         self.jogging = false;
         self.jog_seek_at = None;
+        self.jog_rate_at = None;
         self.cursor_time = Some(time);
         if self.player.is_playing() {
             self.player.set_speed(1.0);
@@ -680,6 +719,8 @@ impl ChordaiApp {
     pub(crate) fn draw(&mut self, ui: &mut egui::Ui) {
         self.refresh_insets();
         self.poll_jobs();
+        // One platform-clock read per frame at most; the rest is extrapolated.
+        self.player.tick();
         if self.screen == Screen::Analysis {
             self.update_playhead();
         } else if self.player.is_playing() {
@@ -933,13 +974,13 @@ mod tests {
         app.selected_id = Some(id);
         app.analysis = Some(Analysis {
             segments: Vec::new(),
-            complexity: ChordComplexity::Precise,
+            complexity: ChordComplexity::Basic,
             duration: 10.0,
             ..Default::default()
         });
 
-        app.set_complexity(ChordComplexity::Basic);
-        assert_eq!(app.complexity, ChordComplexity::Basic);
+        app.set_complexity(ChordComplexity::Precise);
+        assert_eq!(app.complexity, ChordComplexity::Precise);
         assert_eq!(app.jobs.len(), 1);
         assert!(matches!(app.jobs[0], Job::Analyse { .. }));
         assert!(root.join("settings.json").exists());

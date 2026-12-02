@@ -5,6 +5,15 @@
 //! decoded PCM with rodio while developing the UI on a host.
 
 use std::path::Path;
+use std::time::{Duration, Instant};
+
+/// How often the platform clock is sampled. The position is extrapolated
+/// between samples so the playhead still moves every frame.
+const SAMPLE_INTERVAL: Duration = Duration::from_millis(100);
+
+/// How long the platform player may report "not playing" while it prepares a
+/// freshly opened file. Cold devices can take several seconds.
+const PREPARE_GRACE: Duration = Duration::from_secs(5);
 
 #[cfg(target_os = "android")]
 mod android {
@@ -13,63 +22,127 @@ mod android {
     use jni::{JValue, jni_sig, jni_str};
     use winit::platform::android::activity::AndroidApp;
 
-    /// JNI `FindClass` uses the *system* class loader when called from an
-    /// attached native thread, so it cannot see the app's own `AudioPlayer`
-    /// class. Run every call on Java's main thread, where the app class loader
-    /// is active, and wait for the result.
-    fn with_env<T: Send + 'static>(
+    // JNI `FindClass` uses the *system* class loader when called from an
+    // attached native thread, so it cannot see the app's own `AudioPlayer`
+    // class. Every call runs on Java's main thread, where the app class loader
+    // is active.
+
+    /// Fire-and-forget: post the call and let the UI carry on. Waiting for the
+    /// Java main thread on every command stalled the frame, and turned into an
+    /// ANR whenever that thread was busy (for example during a resize).
+    fn post(
         app: Option<&AndroidApp>,
-        call: impl FnOnce(&mut jni::Env<'_>) -> Result<T, jni::errors::Error> + Send + 'static,
-    ) -> Option<T> {
-        let app = app?;
+        call: impl FnOnce(&mut jni::Env<'_>) -> Result<(), jni::errors::Error> + Send + 'static,
+    ) {
+        let Some(app) = app else {
+            return;
+        };
         if app.vm_as_ptr().is_null() {
-            return None;
+            return;
         }
-        // One handle posts the work, a second one lives inside the closure.
-        // Reusing the same binding would move it while it is borrowed.
-        let caller = app.clone();
         let worker = app.clone();
-        let (sender, receiver) = std::sync::mpsc::channel();
-        caller.run_on_java_main_thread(Box::new(move || {
-            let result = (|| -> Result<T, jni::errors::Error> {
-                let vm =
-                    unsafe { jni::JavaVM::from_raw(worker.vm_as_ptr() as *mut jni::sys::JavaVM) };
-                vm.attach_current_thread(|env| {
-                    let outcome = call(env);
-                    // A failed FindClass/method call leaves a pending Java
-                    // exception on the main thread. Describe and clear it so
-                    // it cannot surface on an unrelated frame later.
-                    if env.exception_check() {
-                        env.exception_describe();
-                        env.exception_clear();
-                    }
-                    outcome
-                })
-            })();
-            if let Err(error) = &result {
+        let _ = app.run_on_java_main_thread(Box::new(move || {
+            let vm = unsafe { jni::JavaVM::from_raw(worker.vm_as_ptr() as *mut jni::sys::JavaVM) };
+            let result = vm.attach_current_thread(|env| {
+                let outcome = call(env);
+                if env.exception_check() {
+                    env.exception_describe();
+                    env.exception_clear();
+                }
+                outcome
+            });
+            if let Err(error) = result {
                 log::error!("JNI call to the Android audio player failed: {error:?}");
             }
-            let _ = sender.send(result.ok());
         }));
-        // Never block the UI forever if the Java looper is shutting down.
-        receiver
-            .recv_timeout(std::time::Duration::from_secs(5))
-            .ok()
-            .flatten()
+    }
+
+    /// One reading of the platform player, timestamped when it was taken.
+    #[derive(Clone, Copy)]
+    struct Sample {
+        playing: bool,
+        position: f32,
+        at: std::time::Instant,
     }
 
     pub(super) struct Backend {
         app: Option<AndroidApp>,
+        samples: (
+            std::sync::mpsc::Sender<Sample>,
+            std::sync::mpsc::Receiver<Sample>,
+        ),
     }
 
     impl Backend {
         pub(super) fn new(app: Option<AndroidApp>) -> Self {
-            Self { app }
+            Self {
+                app,
+                samples: std::sync::mpsc::channel(),
+            }
+        }
+
+        /// Ask the platform for one reading, without waiting for the answer.
+        ///
+        /// The posted closure captures only the VM pointer, never an
+        /// `AndroidApp`: a long-lived clone makes the activity's `on_destroy`
+        /// wait for it, which freezes the app when the window is recreated.
+        pub(super) fn request_sample(&self) {
+            let Some(app) = self.app.as_ref() else {
+                return;
+            };
+            let vm = app.vm_as_ptr() as usize;
+            if vm == 0 {
+                return;
+            }
+            let sender = self.samples.0.clone();
+            app.run_on_java_main_thread(Box::new(move || {
+                let vm = unsafe { jni::JavaVM::from_raw(vm as *mut jni::sys::JavaVM) };
+                let result = vm.attach_current_thread(|env| -> Result<(), jni::errors::Error> {
+                    let playing = env
+                        .call_static_method(
+                            jni_str!("com/chordairust/app/AudioPlayer"),
+                            jni_str!("isPlaying"),
+                            jni_sig!("()Z"),
+                            &[],
+                        )?
+                        .z()?;
+                    let position = env
+                        .call_static_method(
+                            jni_str!("com/chordairust/app/AudioPlayer"),
+                            jni_str!("positionMs"),
+                            jni_sig!("()I"),
+                            &[],
+                        )?
+                        .i()?;
+                    if env.exception_check() {
+                        env.exception_describe();
+                        env.exception_clear();
+                    }
+                    let _ = sender.send(Sample {
+                        playing,
+                        position: position.max(0) as f32 / 1000.0,
+                        at: std::time::Instant::now(),
+                    });
+                    Ok(())
+                });
+                if let Err(error) = result {
+                    log::error!("JNI call to the Android audio player failed: {error:?}");
+                }
+            }));
+        }
+
+        /// Newest reading, if one has arrived since the last call.
+        pub(super) fn take_sample(&self) -> Option<(bool, f32, std::time::Instant)> {
+            let mut latest = None;
+            while let Ok(sample) = self.samples.1.try_recv() {
+                latest = Some(sample);
+            }
+            latest.map(|sample| (sample.playing, sample.position, sample.at))
         }
 
         pub(super) fn open(&self, path: &Path) -> Result<(), String> {
             let path = path.to_string_lossy().into_owned();
-            let error = with_env(self.app.as_ref(), move |env| {
+            post(self.app.as_ref(), move |env| {
                 let value = env.new_string(path)?;
                 let returned = env
                     .call_static_method(
@@ -80,39 +153,33 @@ mod android {
                     )?
                     .l()?;
                 if returned.as_raw().is_null() {
-                    return Ok(None);
+                    return Ok(());
                 }
                 let string = unsafe { jni::objects::JString::from_raw(env, returned.as_raw()) };
-                Ok(Some(string.try_to_string(env)?))
+                log::error!(
+                    "Android could not open that audio file: {}",
+                    string.try_to_string(env)?
+                );
+                Ok(())
             });
-            match error {
-                Some(None) => Ok(()),
-                Some(Some(message)) => {
-                    Err(format!("Android could not open that audio file: {message}"))
-                }
-                None => Err("Android could not reach the audio player".to_string()),
-            }
+            Ok(())
         }
 
         pub(super) fn start(&self) -> Result<(), String> {
-            let started = with_env(self.app.as_ref(), |env| {
+            post(self.app.as_ref(), |env| {
                 env.call_static_method(
                     jni_str!("com/chordairust/app/AudioPlayer"),
                     jni_str!("start"),
                     jni_sig!("()Z"),
                     &[],
-                )?
-                .z()
-            });
-            if started == Some(true) {
+                )?;
                 Ok(())
-            } else {
-                Err("Android could not start playback".to_string())
-            }
+            });
+            Ok(())
         }
 
         pub(super) fn pause(&self) {
-            let _ = with_env(self.app.as_ref(), |env| {
+            post(self.app.as_ref(), |env| {
                 env.call_static_method(
                     jni_str!("com/chordairust/app/AudioPlayer"),
                     jni_str!("pause"),
@@ -124,24 +191,20 @@ mod android {
         }
 
         pub(super) fn resume(&self) -> Result<(), String> {
-            let resumed = with_env(self.app.as_ref(), |env| {
+            post(self.app.as_ref(), |env| {
                 env.call_static_method(
                     jni_str!("com/chordairust/app/AudioPlayer"),
                     jni_str!("resume"),
                     jni_sig!("()Z"),
                     &[],
-                )?
-                .z()
-            });
-            if resumed == Some(true) {
+                )?;
                 Ok(())
-            } else {
-                Err("Android could not resume playback".to_string())
-            }
+            });
+            Ok(())
         }
 
         pub(super) fn set_speed(&self, speed: f32) {
-            let _ = with_env(self.app.as_ref(), move |env| {
+            post(self.app.as_ref(), move |env| {
                 env.call_static_method(
                     jni_str!("com/chordairust/app/AudioPlayer"),
                     jni_str!("setSpeed"),
@@ -154,7 +217,7 @@ mod android {
 
         pub(super) fn seek(&self, seconds: f32) {
             let milliseconds = (seconds.max(0.0) * 1000.0) as i32;
-            let _ = with_env(self.app.as_ref(), move |env| {
+            post(self.app.as_ref(), move |env| {
                 env.call_static_method(
                     jni_str!("com/chordairust/app/AudioPlayer"),
                     jni_str!("seekTo"),
@@ -165,34 +228,8 @@ mod android {
             });
         }
 
-        pub(super) fn position(&self) -> Option<f32> {
-            with_env(self.app.as_ref(), |env| {
-                env.call_static_method(
-                    jni_str!("com/chordairust/app/AudioPlayer"),
-                    jni_str!("positionMs"),
-                    jni_sig!("()I"),
-                    &[],
-                )?
-                .i()
-            })
-            .map(|milliseconds| milliseconds as f32 / 1000.0)
-        }
-
-        pub(super) fn is_playing(&self) -> bool {
-            with_env(self.app.as_ref(), |env| {
-                env.call_static_method(
-                    jni_str!("com/chordairust/app/AudioPlayer"),
-                    jni_str!("isPlaying"),
-                    jni_sig!("()Z"),
-                    &[],
-                )?
-                .z()
-            })
-            .unwrap_or(false)
-        }
-
         pub(super) fn stop(&self) {
-            let _ = with_env(self.app.as_ref(), |env| {
+            post(self.app.as_ref(), |env| {
                 env.call_static_method(
                     jni_str!("com/chordairust/app/AudioPlayer"),
                     jni_str!("stop"),
@@ -332,8 +369,11 @@ mod desktop {
             Some((self.played + elapsed).min(self.duration()))
         }
 
-        pub(super) fn is_playing(&self) -> bool {
-            self.playing
+        pub(super) fn request_sample(&self) {}
+
+        pub(super) fn take_sample(&self) -> Option<(bool, f32, Instant)> {
+            self.position()
+                .map(|position| (self.playing, position, Instant::now()))
         }
 
         pub(super) fn stop(&mut self) {
@@ -349,11 +389,58 @@ mod desktop {
     }
 }
 
+/// The UI-side view of the audio clock. The platform is the source of truth,
+/// but it is only asked a few times a second; in between the position is
+/// advanced from the last reading so the playhead moves every frame.
+struct Clock {
+    loaded: bool,
+    playing: bool,
+    position: f32,
+    anchor: Instant,
+    /// When the platform was last asked for a sample.
+    requested_sample_at: Instant,
+    speed: f32,
+    /// When play was requested. The platform reports `isPlaying == false`
+    /// until it has prepared the file, which must not be mistaken for a stop.
+    requested_at: Option<Instant>,
+    /// Timestamp of the last sample folded into the clock.
+    last_poll: Option<Instant>,
+}
+
+impl Clock {
+    fn idle() -> Self {
+        let now = Instant::now();
+        Self {
+            loaded: false,
+            playing: false,
+            position: 0.0,
+            anchor: now,
+            requested_sample_at: now,
+            speed: 1.0,
+            requested_at: None,
+            last_poll: None,
+        }
+    }
+
+    fn advance(&self) -> f32 {
+        if !self.loaded {
+            return 0.0;
+        }
+        let elapsed = if self.playing {
+            self.anchor.elapsed().as_secs_f32() * self.speed
+        } else {
+            0.0
+        };
+        (self.position + elapsed).max(0.0)
+    }
+}
+
 pub struct Player {
     #[cfg(target_os = "android")]
     inner: android::Backend,
     #[cfg(not(target_os = "android"))]
     inner: desktop::Backend,
+    clock: Clock,
 }
 
 impl Player {
@@ -361,6 +448,7 @@ impl Player {
     pub fn new(app: Option<winit::platform::android::activity::AndroidApp>) -> Self {
         Self {
             inner: android::Backend::new(app),
+            clock: Clock::idle(),
         }
     }
 
@@ -368,7 +456,52 @@ impl Player {
     pub fn new() -> Self {
         Self {
             inner: desktop::Backend::new(),
+            clock: Clock::idle(),
         }
+    }
+
+    /// Ask for a fresh clock reading if one is due, and fold in any answer.
+    /// Never waits for the platform: the request is posted and the reply is
+    /// collected on a later frame.
+    pub fn tick(&mut self) {
+        if !self.clock.playing {
+            return;
+        }
+        if let Some((playing, position, at)) = self.inner.take_sample() {
+            self.apply_sample(playing, position, at);
+        }
+        if self.clock.requested_sample_at.elapsed() >= SAMPLE_INTERVAL {
+            self.clock.requested_sample_at = Instant::now();
+            self.inner.request_sample();
+        }
+    }
+
+    fn apply_sample(&mut self, playing: bool, position: f32, at: Instant) {
+        if self.clock.last_poll == Some(at) {
+            return;
+        }
+        // A sample taken before the last play/seek command still describes the
+        // old position and must not win over the command.
+        if self
+            .clock
+            .requested_at
+            .is_some_and(|requested| at < requested)
+        {
+            return;
+        }
+        self.clock.last_poll = Some(at);
+        let preparing = !playing
+            && self
+                .clock
+                .requested_at
+                .is_some_and(|requested| at.saturating_duration_since(requested) < PREPARE_GRACE);
+        if preparing {
+            return;
+        }
+        self.clock.position = position;
+        self.clock.anchor = at;
+        self.clock.requested_at = None;
+        self.clock.playing = playing;
     }
 
     /// Load a file and start playing from `from` seconds.
@@ -380,42 +513,90 @@ impl Player {
             if from > 0.0 {
                 self.inner.seek(from);
             }
+            self.clock = Clock {
+                loaded: true,
+                playing: true,
+                position: from,
+                anchor: Instant::now(),
+                requested_sample_at: Instant::now(),
+                speed: 1.0,
+                requested_at: Some(Instant::now()),
+                last_poll: None,
+            };
             Ok(())
         }
         #[cfg(not(target_os = "android"))]
-        self.inner.load(path, from)
+        {
+            self.inner.load(path, from).inspect(|()| {
+                self.clock = Clock {
+                    loaded: true,
+                    playing: true,
+                    position: from,
+                    anchor: Instant::now(),
+                    requested_sample_at: Instant::now(),
+                    speed: 1.0,
+                    requested_at: Some(Instant::now()),
+                    last_poll: None,
+                };
+            })
+        }
     }
 
     pub fn pause(&mut self) {
         self.inner.pause();
+        self.clock.position = self.clock.advance();
+        self.clock.playing = false;
+        self.clock.requested_at = None;
+        self.clock.anchor = Instant::now();
     }
 
     pub fn resume(&mut self) -> Result<(), String> {
-        self.inner.resume()
+        let resumed = self.inner.resume();
+        if resumed.is_ok() {
+            self.clock.playing = true;
+            self.clock.anchor = Instant::now();
+            self.clock.requested_at = Some(Instant::now());
+            self.clock.last_poll = None;
+        }
+        resumed
     }
 
     pub fn seek(&mut self, seconds: f32) {
         self.inner.seek(seconds);
+        let now = Instant::now();
+        self.clock.position = seconds.max(0.0);
+        self.clock.anchor = now;
+        if self.clock.playing {
+            // Ignore samples that still describe the pre-seek position.
+            self.clock.requested_at = Some(now);
+        }
     }
 
     /// Playback rate while jogging the waveform; 1.0 is normal speed.
     pub fn set_speed(&mut self, speed: f32) {
+        let position = self.clock.advance();
+        self.clock.position = position;
+        self.clock.anchor = Instant::now();
+        self.clock.speed = speed.max(0.01);
         self.inner.set_speed(speed);
     }
 
     pub fn position(&self) -> Option<f32> {
-        self.inner.position()
+        self.clock.loaded.then(|| self.clock.advance())
     }
 
     pub fn is_playing(&self) -> bool {
-        #[cfg(target_os = "android")]
-        return self.inner.is_playing();
-        #[cfg(not(target_os = "android"))]
-        return self.inner.is_playing();
+        self.clock.playing
+    }
+
+    /// True when a file is open, so play can resume instead of reloading it.
+    pub fn is_loaded(&self) -> bool {
+        self.clock.loaded
     }
 
     pub fn stop(&mut self) {
         self.inner.stop();
+        self.clock = Clock::idle();
     }
 }
 

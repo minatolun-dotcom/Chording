@@ -81,6 +81,28 @@ fn click_track() -> Audio {
     from_pcm(samples, RATE)
 }
 
+/// A slow song with busy eighth-note subdivisions: the beat is 70, but the
+/// strongest pulse in the onset envelope is twice that.
+#[test]
+fn subdivided_slow_song_is_not_read_at_double_time() {
+    let mut samples = vec![0.0f32; RATE as usize * 20];
+    let beat = 60.0 / 70.0;
+    for index in 0..((20.0 / (beat / 2.0)) as usize) {
+        let time = index as f32 * beat / 2.0;
+        let start = (time * RATE as f32) as usize;
+        let loud = index % 2 == 0;
+        let length = if loud { 400 } else { 90 };
+        let height = if loud { 1.0 } else { 0.25 };
+        for offset in 0..length {
+            if let Some(sample) = samples.get_mut(start + offset) {
+                *sample = height * (1.0 - offset as f32 / length as f32);
+            }
+        }
+    }
+    let bpm = tempo::detect_bpm(&from_pcm(samples, RATE)).expect("tempo should be detected");
+    assert!((65.0..=75.0).contains(&bpm), "bpm was {bpm}");
+}
+
 #[test]
 fn tempo_at_120_bpm() {
     let bpm = tempo::detect_bpm(&click_track()).expect("tempo should be detected");

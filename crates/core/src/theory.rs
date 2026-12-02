@@ -12,9 +12,10 @@ pub struct Chord {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum ChordComplexity {
     /// Major and minor triads only — easier to read while learning a song.
+    /// This is the default: a song shows F, not FM7, unless asked otherwise.
+    #[default]
     Basic,
     /// Triads plus sevenths, suspended, diminished, augmented and sixth chords.
-    #[default]
     Precise,
 }
 
@@ -59,7 +60,9 @@ pub struct ChordSegment {
 ///
 /// 2: chords are decoded on the beat grid with a harmonic-rhythm model.
 /// 3: the grid is anchored to a detected downbeat, not an arbitrary beat.
-pub const ANALYSIS_REVISION: u32 = 3;
+/// 4: basic labels are plain triads, chord changes need stronger evidence, and
+///    tempo detection folds high subdivision reads back to half time.
+pub const ANALYSIS_REVISION: u32 = 4;
 
 /// The complete result of analysing one audio file.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

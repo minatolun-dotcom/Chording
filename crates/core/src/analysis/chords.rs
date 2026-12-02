@@ -29,10 +29,11 @@ struct Template {
     suffix: &'static str,
 }
 
-/// The reference app's `basic_list` resource: major/minor triads, dominant and
-/// major sevenths, diminished, augmented, suspended and half-diminished.
-/// `Precise` adds the remaining extensions (sus2, sixths, minor sevenths).
-const BASIC_TEMPLATES: [Template; 8] = [
+/// Basic is what a player reads off a lead sheet: major and minor triads only.
+/// Sevenths, suspensions and altered chords all collapse to their underlying
+/// triad, which keeps the timeline free of `FM7` and `m7b5` on songs that are
+/// simply F and C. `Precise` adds the extensions for people who want them.
+const BASIC_TEMPLATES: [Template; 2] = [
     Template {
         intervals: &[0, 4, 7],
         suffix: "",
@@ -40,30 +41,6 @@ const BASIC_TEMPLATES: [Template; 8] = [
     Template {
         intervals: &[0, 3, 7],
         suffix: "m",
-    },
-    Template {
-        intervals: &[0, 4, 7, 10],
-        suffix: "7",
-    },
-    Template {
-        intervals: &[0, 4, 7, 11],
-        suffix: "M7",
-    },
-    Template {
-        intervals: &[0, 3, 6],
-        suffix: "dim",
-    },
-    Template {
-        intervals: &[0, 4, 8],
-        suffix: "aug",
-    },
-    Template {
-        intervals: &[0, 5, 7],
-        suffix: "sus4",
-    },
-    Template {
-        intervals: &[0, 3, 6, 10],
-        suffix: "m7b5",
     },
 ];
 
@@ -294,10 +271,11 @@ const BEATS_PER_BAR: i64 = 4;
 /// The grid is anchored to a detected downbeat, so these positions are the
 /// real bar. A change on a weak beat therefore has to beat the current chord
 /// by more than a whole unit of evidence before it wins.
-const CHANGE_COST: [f32; BEATS_PER_BAR as usize] = [0.0, 0.9, 0.10, 1.0];
+const CHANGE_COST: [f32; BEATS_PER_BAR as usize] = [0.0, 1.0, 0.30, 1.1];
 /// Base cost of leaving a chord, so a marginally better label does not win on
-/// every single beat.
-const SWITCH_COST: f32 = 0.14;
+/// every single beat. Real songs hold a chord for a bar or half a bar, so the
+/// decoder must be slow to change its mind.
+const SWITCH_COST: f32 = 0.30;
 /// Every chord is held for at least this many beats: half a bar in 4/4. This is
 /// the harmonic-rhythm floor that keeps passing tones out of the timeline.
 const MIN_CHORD_BEATS: i64 = 2;
@@ -580,26 +558,24 @@ mod tests {
                 .map(|segment| segment.chord.as_str().to_string())
         };
 
-        // Both vocabularies know the reference app's basic chord types.
+        // Basic is triads only: an added seventh or sixth is reported as the
+        // underlying major triad, never as a compound label.
         assert_eq!(
             label(&[0, 4, 7, 11], ChordComplexity::Basic).as_deref(),
-            Some("CM7")
+            Some("C")
         );
         assert_eq!(
             label(&[0, 4, 7, 11], ChordComplexity::Precise).as_deref(),
             Some("CM7")
         );
 
-        // A sus2 is a sus4 from another root, so the basic vocabulary keeps a
-        // valid sus4 spelling while the precise one can name it Csus2.
+        // A sus2 is a sus4 from another root; precise can name it, basic has
+        // no triad to fall back to and reports nothing.
         assert_eq!(
             label(&[0, 2, 7], ChordComplexity::Precise).as_deref(),
             Some("Csus2")
         );
-        assert_eq!(
-            label(&[0, 2, 7], ChordComplexity::Basic).as_deref(),
-            Some("Gsus4")
-        );
+        assert_eq!(label(&[0, 2, 7], ChordComplexity::Basic), None);
         // Sixths are precise-only: basic falls back to the major triad.
         assert_eq!(
             label(&[0, 4, 7, 9], ChordComplexity::Precise).as_deref(),
