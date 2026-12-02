@@ -76,10 +76,13 @@ pub struct ChordaiApp {
     pub(crate) complexity: ChordComplexity,
     /// Draw chords snapped to the detected beat grid when a tempo is known.
     pub(crate) snap_to_beat: bool,
-    /// Horizontal scroll of the beat timeline, in pixels.
-    pub(crate) timeline_scroll: f32,
+    /// Leftmost visible second of the timeline; `None` until it is placed.
+    pub(crate) timeline_offset: Option<f32>,
     /// Jump the timeline back to the playhead after a seek or a fresh play.
     pub(crate) follow_cursor: bool,
+    /// True while a finger is dragging the timeline, so the player cannot
+    /// overwrite the previewed playhead with its own position.
+    pub(crate) scrubbing: bool,
     /// Audio playback for the selected song.
     pub(crate) player: Player,
     #[cfg(target_os = "android")]
@@ -209,8 +212,9 @@ impl ChordaiApp {
             jobs: Vec::new(),
             complexity,
             snap_to_beat: true,
-            timeline_scroll: 0.0,
+            timeline_offset: None,
             follow_cursor: false,
+            scrubbing: false,
             player,
             #[cfg(target_os = "android")]
             android_app,
@@ -277,6 +281,7 @@ impl ChordaiApp {
     }
 
     pub(crate) fn toggle_play(&mut self) {
+        self.scrubbing = false;
         if self.player.is_playing() {
             self.player.pause();
             self.set_status("Paused.");
@@ -297,6 +302,7 @@ impl ChordaiApp {
     }
 
     pub(crate) fn seek_playback(&mut self, seconds: f32) {
+        self.scrubbing = false;
         self.cursor_time = Some(seconds);
         self.follow_cursor = true;
         if self.player.is_playing() {
@@ -304,12 +310,19 @@ impl ChordaiApp {
         }
     }
 
+    /// Move the playhead with a finger without seeking the audio yet.
+    pub(crate) fn preview_seek(&mut self, seconds: f32) {
+        self.scrubbing = true;
+        self.cursor_time = Some(seconds);
+        self.follow_cursor = true;
+    }
+
     pub(crate) fn stop_playback(&mut self) {
         self.player.stop();
     }
 
     pub(crate) fn update_playhead(&mut self) {
-        if !self.player.is_playing() {
+        if self.scrubbing || !self.player.is_playing() {
             return;
         }
         if let Some(position) = self.player.position() {
@@ -340,8 +353,9 @@ impl ChordaiApp {
         self.waveform.clear();
         self.cursor_time = None;
         self.confirm_delete = None;
-        self.timeline_scroll = 0.0;
+        self.timeline_offset = None;
         self.follow_cursor = false;
+        self.scrubbing = false;
         // A preview for the previous song must not land on this one.
         self.jobs.retain(|job| !matches!(job, Job::Waveform { .. }));
 
@@ -626,6 +640,13 @@ impl ChordaiApp {
         } else if self.player.is_playing() {
             self.stop_playback();
         }
+        // egui only redraws on input, so a playing song has to ask for frames
+        // of its own or the playhead and the timeline sit still.
+        if self.player.is_playing() {
+            ui.ctx().request_repaint_after(Duration::from_millis(33));
+        } else if self.is_busy() || self.waveform_pending() {
+            ui.ctx().request_repaint_after(Duration::from_millis(120));
+        }
         let show_nav = matches!(
             self.screen,
             Screen::Library | Screen::Dictionary | Screen::About
@@ -750,7 +771,7 @@ pub(crate) fn waveform_preview(path: &Path) -> Vec<f32> {
 }
 
 fn waveform_from_samples(samples: &[f32]) -> Vec<f32> {
-    const COLUMNS: usize = 600;
+    const COLUMNS: usize = 2000;
     if samples.is_empty() {
         return Vec::new();
     }

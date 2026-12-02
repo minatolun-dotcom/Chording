@@ -12,10 +12,13 @@ use eframe::egui::{
 use crate::app::ChordaiApp;
 use crate::ui::theme::{self, Icon};
 
-/// One beat is always this wide, so the timeline scrolls at a uniform musical
-/// speed instead of stretching to fit the whole song.
-const PX_PER_BEAT: f32 = 42.0;
-const TIMELINE_HEIGHT: f32 = 168.0;
+/// Width of one beat on screen. This is the zoom level of the whole timeline:
+/// chords stay readable while the song scrolls at a steady musical pace.
+const BEAT_WIDTH: f32 = 32.0;
+/// The timeline canvas: chord pills, waveform, beat boxes and time ruler.
+const CANVAS_HEIGHT: f32 = 196.0;
+/// Where the playhead sits across the canvas while it follows the song.
+const PLAYHEAD_ANCHOR: f32 = 0.36;
 
 pub fn show(app: &mut ChordaiApp, ui: &mut egui::Ui) {
     let Some(selected_id) = app.selected_id.clone() else {
@@ -53,13 +56,14 @@ pub fn show(app: &mut ChordaiApp, ui: &mut egui::Ui) {
     let pending = app.waveform_pending();
     let mut state = TimelineState {
         snap: &mut app.snap_to_beat,
-        scroll: &mut app.timeline_scroll,
+        offset: &mut app.timeline_offset,
         follow: &mut app.follow_cursor,
         playing: app.player.is_playing(),
     };
     let outcome = timeline(ui, &analysis, &app.waveform, cursor, pending, &mut state);
     match outcome {
-        Some(TimelineOutcome::Scrub(time)) => app.seek_playback(time),
+        Some(TimelineOutcome::Scrub(time)) => app.preview_seek(time),
+        Some(TimelineOutcome::Seek(time)) => app.seek_playback(time),
         Some(TimelineOutcome::TogglePlay) => app.toggle_play(),
         None => {}
     }
@@ -198,20 +202,15 @@ fn detail_toggle(app: &mut ChordaiApp, ui: &mut egui::Ui) {
         ui.spacing_mut().item_spacing.x = 6.0;
         theme::caption(ui, "Chord detail");
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let precise = theme::segment_button(
-                ui,
-                "Precise",
-                app.complexity == ChordComplexity::Precise,
-                82.0,
-            );
-            ui.add_space(6.0);
-            let basic =
-                theme::segment_button(ui, "Basic", app.complexity == ChordComplexity::Basic, 70.0);
-            if basic.clicked() {
-                app.set_complexity(ChordComplexity::Basic);
-            }
-            if precise.clicked() {
-                app.set_complexity(ChordComplexity::Precise);
+            let selected = usize::from(app.complexity == ChordComplexity::Precise);
+            if let Some(index) =
+                theme::switch(ui, "song_detail", ["Basic", "Precise"], selected, 152.0)
+            {
+                app.set_complexity(if index == 0 {
+                    ChordComplexity::Basic
+                } else {
+                    ChordComplexity::Precise
+                });
             }
         });
     });
@@ -230,21 +229,25 @@ fn snap_time(time: f32, analysis: &Analysis) -> f32 {
 /// Mutable timeline state, grouped so the draw helper stays readable.
 struct TimelineState<'a> {
     snap: &'a mut bool,
-    scroll: &'a mut f32,
+    /// Leftmost visible second of the timeline, kept across frames.
+    offset: &'a mut Option<f32>,
     follow: &'a mut bool,
     playing: bool,
 }
 
-/// What the beat timeline asked the app to do after this frame's input.
+/// What the timeline asked the app to do after this frame's input.
 enum TimelineOutcome {
-    /// Scrub playback to this time (tap or drag on the timeline).
+    /// Preview this time under the finger, without touching the audio yet.
     Scrub(f32),
-    /// Toggle playback from the overlay play/pause button on the waveform.
+    /// Commit the seek: move the playhead and seek the audio to this time.
+    Seek(f32),
+    /// Toggle playback from the transport button under the canvas.
     TogglePlay,
 }
 
-/// The scrolling timeline. Scrubs on tap or drag, or toggles playback when the
-/// overlay play/pause button on the waveform is used.
+/// The song timeline: chord pills, a drawn waveform, one box per beat labelled
+/// with its chord, and a time ruler. Every layer shares the same camera offset,
+/// so the whole picture moves together with the playhead.
 fn timeline(
     ui: &mut egui::Ui,
     analysis: &Analysis,
@@ -259,6 +262,9 @@ fn timeline(
         .filter(|bpm| *bpm > 0.0)
         .map(|bpm| 60.0 / bpm)
         .unwrap_or(1.0);
+    let px_per_sec = BEAT_WIDTH / beat_period;
+    let duration = analysis.duration.max(1.0);
+
     theme::card(ui, |ui| {
         ui.horizontal(|ui| {
             theme::section(ui, "Timeline");
@@ -273,355 +279,565 @@ fn timeline(
                         *state.snap = !*state.snap;
                     }
                 } else {
-                    theme::caption(ui, "Tap to move");
+                    theme::caption(ui, "No tempo detected");
                 }
             });
         });
         ui.add_space(10.0);
 
-        let viewport = ui.available_width().max(120.0);
-        let duration = analysis.duration.max(1.0);
-        let content = (duration / beat_period * PX_PER_BEAT).max(viewport);
-        let scrollable = content > viewport + 0.5;
-        // Follow the playhead while playing, and jump to it once after a seek.
-        // At all other times keep whatever the user swiped to, so the timeline
-        // never snaps back under their finger.
-        let desired = if state.playing || *state.follow {
-            let cursor_x = cursor.unwrap_or(0.0) / beat_period * PX_PER_BEAT;
-            (cursor_x - viewport * 0.35).clamp(0.0, (content - viewport).max(0.0))
+        let width = ui.available_width().max(120.0);
+        let (canvas, response) =
+            ui.allocate_exact_size(Vec2::new(width, CANVAS_HEIGHT), Sense::click_and_drag());
+        let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+
+        // One camera offset in seconds drives every layer. While playing (or
+        // just after a seek) it eases towards a playhead held a third of the
+        // way in. While a finger is down it only pans at the edges, so the
+        // playhead stays under the finger instead of sliding away from it.
+        let inner = canvas.shrink(10.0);
+        let lane = Rect::from_min_size(inner.min, Vec2::new(inner.width(), 30.0));
+        let wave = Rect::from_min_size(
+            Pos2::new(inner.left(), lane.bottom() + 8.0),
+            Vec2::new(inner.width(), 74.0),
+        );
+        let strip = Rect::from_min_size(
+            Pos2::new(inner.left(), wave.bottom() + 10.0),
+            Vec2::new(inner.width(), 34.0),
+        );
+        let ruler = Rect::from_min_size(
+            Pos2::new(inner.left(), strip.bottom() + 5.0),
+            Vec2::new(inner.width(), 14.0),
+        );
+        let span = canvas.width() / px_per_sec;
+        let max_offset = (duration - span).max(0.0);
+        let cursor_time = cursor.unwrap_or(0.0).clamp(0.0, duration);
+        let first_frame = state.offset.is_none();
+        let target = if state.playing || *state.follow || first_frame {
+            (cursor_time - span * PLAYHEAD_ANCHOR).clamp(0.0, max_offset)
         } else {
-            *state.scroll
+            state.offset.unwrap_or(0.0)
         };
-        let scroll_state = egui::ScrollArea::horizontal()
-            .id_salt("chord_timeline")
-            .auto_shrink([false, false])
-            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
-            .scroll_offset(Vec2::new(desired, 0.0))
-            .show(ui, |ui| {
-                let (rect, response) = ui.allocate_exact_size(
-                    Vec2::new(content, TIMELINE_HEIGHT),
-                    Sense::click_and_drag(),
-                );
-                let painter = ui.painter();
-
-                let pill_top = rect.top();
-                let well_top = rect.top() + 38.0;
-                let well_bottom = rect.bottom() - 30.0;
-                let ruler_y = rect.bottom() - 16.0;
-                let overlay_button = Rect::from_min_size(
-                    Pos2::new(rect.left() + 10.0, well_bottom - 44.0),
-                    Vec2::new(44.0, 44.0),
-                );
-
-                // Chord names sit above the waveform, exactly as in the original.
-                for segment in &analysis.segments {
-                    let (start, end) = if *state.snap {
-                        (
-                            snap_time(segment.start, analysis),
-                            snap_time(segment.end, analysis),
-                        )
-                    } else {
-                        (segment.start, segment.end)
-                    };
-                    let x0 = rect.left() + (start / beat_period) * PX_PER_BEAT;
-                    let x1 = rect.left() + (end / beat_period) * PX_PER_BEAT;
-                    let width = (x1 - x0) - 3.0;
-                    if width < 8.0 {
-                        continue;
-                    }
-                    let pill =
-                        Rect::from_min_size(Pos2::new(x0 + 1.5, pill_top), Vec2::new(width, 28.0));
-                    let highlighted = cursor
-                        .map(|time| time >= segment.start && time < segment.end)
-                        .unwrap_or(false);
-                    painter.rect_filled(
-                        pill,
-                        CornerRadius::same(8),
-                        if highlighted {
-                            theme::CREAM
-                        } else {
-                            theme::CREAM.gamma_multiply(0.82)
-                        },
-                    );
-                    painter.line_segment(
-                        [Pos2::new(x0, pill.bottom()), Pos2::new(x0, well_top)],
-                        Stroke::new(1.0, theme::CREAM.gamma_multiply(0.45)),
-                    );
-                    if width >= 26.0 {
-                        let label =
-                            clip_text(ui, &segment.chord, theme::semibold(12.5), width - 14.0);
-                        // Left-align on the entry point instead of centring in
-                        // the pill: the name reads exactly where the chord hits.
-                        painter.text(
-                            Pos2::new(x0 + 6.0, pill.center().y),
-                            Align2::LEFT_CENTER,
-                            label,
-                            theme::semibold(12.5),
-                            theme::NAVY,
-                        );
-                    }
+        let mut offset = state.offset.unwrap_or(target);
+        let dragging = response.dragged();
+        if dragging {
+            // Holding a finger near an edge pans the song, so one continuous
+            // drag can reach any part of a long track instead of stopping at
+            // the edge of the visible window.
+            if let Some(position) = response.interact_pointer_pos() {
+                let dt = ui.ctx().input(|input| input.stable_dt).min(0.1);
+                let edge = 42.0f32.min(inner.width() * 0.25);
+                let shift = ((position.x - (inner.right() - edge)) / edge).clamp(0.0, 1.0)
+                    - ((inner.left() + edge - position.x) / edge).clamp(0.0, 1.0);
+                if shift != 0.0 {
+                    offset = (offset + shift * span * dt * 1.4).clamp(0.0, max_offset);
+                    ui.ctx().request_repaint();
                 }
-
-                let well = Rect::from_min_max(
-                    Pos2::new(rect.left(), well_top),
-                    Pos2::new(rect.right(), well_bottom),
-                );
-                painter.rect_filled(well, CornerRadius::same(10), theme::BG_DEEP);
-
-                // A small marker where each chord enters the waveform. It sits
-                // on top of the waveform so the overlay is unambiguous.
-                for segment in &analysis.segments {
-                    let (start, _) = if *state.snap {
-                        (
-                            snap_time(segment.start, analysis),
-                            snap_time(segment.end, analysis),
-                        )
-                    } else {
-                        (segment.start, segment.end)
-                    };
-                    let x = rect.left() + (start / beat_period) * PX_PER_BEAT;
-                    if x < well.left() + 4.0 || x > well.right() - 4.0 {
-                        continue;
-                    }
-                    painter.add(egui::Shape::convex_polygon(
-                        vec![
-                            Pos2::new(x - 4.0, well.top()),
-                            Pos2::new(x + 4.0, well.top()),
-                            Pos2::new(x, well.top() + 6.0),
-                        ],
-                        theme::CREAM.gamma_multiply(0.9),
-                        Stroke::NONE,
-                    ));
-                }
-
-                // Beat grid: faint beat lines, brighter bar lines. The phase
-                // comes from the onset envelope, so it is approximate.
-                if analysis.bpm.is_some() {
-                    let period = beat_period;
-                    let phase = analysis.beat_phase.unwrap_or(0.0).rem_euclid(period);
-                    let mut index = 0usize;
-                    loop {
-                        let time = phase + index as f32 * period;
-                        if time > duration {
-                            break;
-                        }
-                        let x = rect.left() + (time / period) * PX_PER_BEAT;
-                        let color = if index.is_multiple_of(4) {
-                            theme::CREAM.gamma_multiply(0.22)
-                        } else {
-                            theme::CREAM.gamma_multiply(0.10)
-                        };
-                        painter.line_segment(
-                            [Pos2::new(x, well.top()), Pos2::new(x, well.bottom())],
-                            Stroke::new(1.0, color),
-                        );
-                        index += 1;
-                    }
-                }
-
-                if waveform.is_empty() {
-                    painter.text(
-                        well.center(),
-                        Align2::CENTER_CENTER,
-                        if waveform_pending {
-                            "Loading waveform…"
-                        } else {
-                            "Waveform unavailable"
-                        },
-                        theme::regular(12.0),
-                        theme::MUTED,
-                    );
-                } else {
-                    let middle = well.center().y;
-                    let half = well.height() * 0.46;
-                    let step = well.width() / waveform.len() as f32;
-                    for (index, sample) in waveform.iter().enumerate() {
-                        let x = well.left() + index as f32 * step;
-                        let amplitude = sample.clamp(0.0, 1.0).powf(0.75) * half;
-                        painter.line_segment(
-                            [
-                                Pos2::new(x, middle - amplitude),
-                                Pos2::new(x, middle + amplitude),
-                            ],
-                            Stroke::new(step.max(1.0), theme::CREAM.gamma_multiply(0.78)),
-                        );
-                    }
-                }
-
-                // Time ruler.
-                let tick = tick_step(duration, rect.width());
-                let mut time = 0.0;
-                while time <= duration + 0.01 {
-                    let x = rect.left() + (time / beat_period) * PX_PER_BEAT;
-                    painter.line_segment(
-                        [
-                            Pos2::new(x, well_bottom + 1.0),
-                            Pos2::new(x, well_bottom + 5.0),
-                        ],
-                        Stroke::new(1.0, theme::MUTED.gamma_multiply(0.6)),
-                    );
-                    painter.text(
-                        Pos2::new(x + 3.0, ruler_y),
-                        Align2::LEFT_CENTER,
-                        theme::format_time(time),
-                        theme::regular(10.5),
-                        theme::MUTED,
-                    );
-                    time += tick;
-                }
-
-                if let Some(cursor) = cursor {
-                    let x = rect.left() + (cursor.clamp(0.0, duration) / beat_period) * PX_PER_BEAT;
-                    painter.line_segment(
-                        [
-                            Pos2::new(x, well_top - 2.0),
-                            Pos2::new(x, well_bottom + 2.0),
-                        ],
-                        Stroke::new(2.0, theme::CREAM),
-                    );
-                    painter.circle_filled(Pos2::new(x, well_top - 2.0), 3.0, theme::CREAM);
-                    let tag = Rect::from_center_size(
-                        Pos2::new(x, well_bottom + 9.0),
-                        Vec2::new(44.0, 18.0),
-                    );
-                    painter.rect_filled(tag, CornerRadius::same(9), theme::CREAM);
-                    painter.text(
-                        tag.center(),
-                        Align2::CENTER_CENTER,
-                        theme::format_time(cursor),
-                        theme::medium(10.5),
-                        theme::NAVY,
-                    );
-                }
-
-                if response.dragged()
-                    && let Some(position) = response.interact_pointer_pos()
-                {
-                    // Dragging the waveform scrubs playback.
-                    let time = (position.x - rect.left()) / PX_PER_BEAT * beat_period;
-                    outcome = Some(TimelineOutcome::Scrub(time.clamp(0.0, duration)));
-                }
-                if response.clicked()
-                    && let Some(position) = response.interact_pointer_pos()
-                {
-                    if overlay_button.contains(position) {
-                        outcome = Some(TimelineOutcome::TogglePlay);
-                    } else {
-                        let time = (position.x - rect.left()) / PX_PER_BEAT * beat_period;
-                        outcome = Some(TimelineOutcome::Scrub(time.clamp(0.0, duration)));
-                    }
-                }
-
-                // Overlay play/pause, bottom-left of the waveform well, with
-                // press and hover motion following the motion-design timing rules.
-                let overlay_id = ui.scope_id().with("play_overlay");
-                let overlay_hovered = ui.rect_contains_pointer(overlay_button);
-                let overlay_pressed = ui.input(|i| i.pointer.primary_down()) && overlay_hovered;
-                let pressed_t = ui.ctx().animate_bool_with_time_and_easing(
-                    overlay_id,
-                    overlay_pressed,
-                    0.16,
-                    egui::emath::easing::cubic_out,
-                );
-                let hovered_t = ui.ctx().animate_bool_with_time_and_easing(
-                    overlay_id.with("hover"),
-                    overlay_hovered,
-                    0.12,
-                    egui::emath::easing::cubic_out,
-                );
-                let scale = (1.0 - 0.07 * (1.0 - pressed_t)) * (1.0 + 0.06 * hovered_t);
-                let size = Vec2::new(
-                    overlay_button.width() * scale,
-                    overlay_button.height() * scale,
-                );
-                let center = Pos2::new(
-                    overlay_button.left() + overlay_button.width() * 0.5,
-                    overlay_button.top() + overlay_button.height() * 0.5,
-                );
-                painter.rect_filled(
-                    Rect::from_min_size(overlay_button.min, size),
-                    CornerRadius::same((size.x * 0.28).round() as u8),
-                    theme::CREAM,
-                );
-                let half = size.x * 0.32;
-                if state.playing {
-                    painter.rect_filled(
-                        Rect::from_min_size(
-                            Pos2::new(center.x - half * 0.5, center.y - half * 0.85),
-                            Vec2::new(half * 0.22, half * 1.7),
-                        ),
-                        CornerRadius::same((half * 0.1).round() as u8),
-                        theme::NAVY,
-                    );
-                    painter.rect_filled(
-                        Rect::from_min_size(
-                            Pos2::new(center.x + half * 0.5 - half * 0.22, center.y - half * 0.85),
-                            Vec2::new(half * 0.22, half * 1.7),
-                        ),
-                        CornerRadius::same((half * 0.1).round() as u8),
-                        theme::NAVY,
-                    );
-                } else {
-                    painter.add(egui::Shape::convex_polygon(
-                        vec![
-                            Pos2::new(center.x - half, center.y - half * 0.85),
-                            Pos2::new(center.x + half, center.y - half * 0.85),
-                            Pos2::new(center.x, center.y + half * 0.85),
-                        ],
-                        theme::NAVY,
-                        Stroke::NONE,
-                    ));
-                }
-            })
-            .state;
-        *state.scroll = scroll_state.clamped_offset().x;
-        if !state.playing {
+            }
+        } else if !first_frame {
+            let dt = ui.ctx().input(|input| input.stable_dt).min(0.1);
+            offset += (target - offset) * (1.0 - (-dt * 14.0).exp());
+        }
+        offset = offset.clamp(0.0, max_offset);
+        *state.offset = Some(offset);
+        if (state.playing || *state.follow) && (offset - target).abs() > 0.001 {
+            ui.ctx().request_repaint();
+        }
+        if !state.playing && (offset - target).abs() < 0.01 {
             *state.follow = false;
         }
-        // Beat-sized chunks that fill in as the song progresses.
-        let beat_rect = ui
-            .allocate_exact_size(
-                Vec2::new(ui.available_width().max(120.0), 18.0),
-                Sense::hover(),
-            )
-            .0;
-        let beat_painter = ui.painter();
-        beat_painter.rect_filled(beat_rect, CornerRadius::same(9), theme::BG_DEEP);
-        let phase = analysis.beat_phase.unwrap_or(0.0).rem_euclid(beat_period);
-        let mut beat_start = phase;
-        while beat_start < duration {
-            let x0 = beat_rect.left() + (beat_start / beat_period) * PX_PER_BEAT;
-            let fraction = (cursor.unwrap_or(0.0).clamp(0.0, duration) - beat_start)
-                .clamp(0.0, beat_period)
-                / beat_period;
-            if fraction > 0.0 {
-                beat_painter.rect_filled(
-                    Rect::from_min_size(
-                        Pos2::new(x0, beat_rect.top() + 5.0),
-                        Vec2::new(PX_PER_BEAT * fraction, 8.0),
-                    ),
-                    CornerRadius::same(4),
-                    theme::CREAM.gamma_multiply(0.85),
+
+        let painter = ui.painter_at(canvas);
+        painter.rect_filled(canvas, CornerRadius::same(16), theme::BG_DEEP);
+
+        let x_of = |time: f32| inner.left() + (time - offset) * px_per_sec;
+
+        // Chord pills, clipped to the visible window. A long chord keeps its
+        // name pinned to the left edge while it is under the playhead.
+        for segment in &analysis.segments {
+            let (start, end) = if *state.snap {
+                (
+                    snap_time(segment.start, analysis),
+                    snap_time(segment.end, analysis),
+                )
+            } else {
+                (segment.start, segment.end)
+            };
+            let left = x_of(start).max(lane.left());
+            let right = x_of(end).min(lane.right());
+            if right - left < 3.0 {
+                continue;
+            }
+            let pill = Rect::from_min_max(
+                Pos2::new(left + 1.5, lane.top()),
+                Pos2::new(right - 1.5, lane.bottom()),
+            );
+            let active = cursor_time >= segment.start && cursor_time < segment.end;
+            painter.rect_filled(
+                pill,
+                CornerRadius::same(9),
+                if active {
+                    theme::CREAM
+                } else {
+                    theme::CREAM.gamma_multiply(0.78)
+                },
+            );
+            if pill.width() >= 26.0 {
+                let label = clip_text(
+                    ui,
+                    &segment.chord,
+                    theme::semibold(12.5),
+                    pill.width() - 14.0,
+                );
+                painter.text(
+                    Pos2::new(pill.left() + 7.0, pill.center().y),
+                    Align2::LEFT_CENTER,
+                    label,
+                    theme::semibold(12.5),
+                    theme::NAVY,
                 );
             }
-            beat_start += beat_period;
         }
+
+        // Waveform well: a slightly lighter inset with the beat grid behind it.
+        painter.rect_filled(wave, CornerRadius::same(10), theme::BG);
+        let phase = analysis.beat_phase.unwrap_or(0.0).rem_euclid(beat_period);
+        if analysis.bpm.is_some() {
+            let first = ((offset - phase) / beat_period).floor() as i64 - 1;
+            for index in first..first + 512 {
+                let time = phase + index as f32 * beat_period;
+                if time > offset + span {
+                    break;
+                }
+                if time < 0.0 {
+                    continue;
+                }
+                let x = x_of(time);
+                if x < wave.left() - 1.0 || x > wave.right() + 1.0 {
+                    continue;
+                }
+                let bar = index.rem_euclid(4) == 0;
+                painter.line_segment(
+                    [Pos2::new(x, wave.top()), Pos2::new(x, wave.bottom())],
+                    Stroke::new(
+                        1.0,
+                        theme::CREAM.gamma_multiply(if bar { 0.16 } else { 0.07 }),
+                    ),
+                );
+            }
+        }
+        painter.line_segment(
+            [
+                Pos2::new(wave.left(), wave.center().y),
+                Pos2::new(wave.right(), wave.center().y),
+            ],
+            Stroke::new(1.0, theme::CREAM.gamma_multiply(0.10)),
+        );
+
+        if waveform.is_empty() {
+            painter.text(
+                wave.center(),
+                Align2::CENTER_CENTER,
+                if waveform_pending {
+                    "Loading waveform…"
+                } else {
+                    "Waveform unavailable"
+                },
+                theme::regular(12.0),
+                theme::MUTED,
+            );
+        } else {
+            paint_wave(
+                &painter,
+                wave,
+                waveform,
+                duration,
+                offset,
+                px_per_sec,
+                WaveStyle {
+                    fill: alpha(theme::CREAM, 62),
+                    line: theme::CREAM.gamma_multiply(0.55),
+                    width: 1.0,
+                },
+            );
+            // The part already played is drawn again, brighter and clipped at
+            // the playhead, so progress reads at a glance.
+            let playhead_x = x_of(cursor_time).clamp(wave.left(), wave.right());
+            let played = Rect::from_min_max(wave.min, Pos2::new(playhead_x, wave.bottom()));
+            paint_wave(
+                &painter.with_clip_rect(played),
+                wave,
+                waveform,
+                duration,
+                offset,
+                px_per_sec,
+                WaveStyle {
+                    fill: alpha(theme::CREAM, 205),
+                    line: theme::CREAM,
+                    width: 1.2,
+                },
+            );
+        }
+
+        // One rounded box per beat, scrolling with the music and labelled with
+        // the chord sounding on that beat.
+        if analysis.bpm.is_some() {
+            let first = ((offset - phase) / beat_period).floor() as i64 - 1;
+            let last = ((offset + span - phase) / beat_period).ceil() as i64 + 1;
+            for index in first..=last {
+                let start = phase + index as f32 * beat_period;
+                let end = (start + beat_period).min(duration);
+                if end <= 0.0 || start >= duration {
+                    continue;
+                }
+                let left = x_of(start.max(0.0));
+                let right = x_of(end);
+                if right < strip.left() || left > strip.right() {
+                    continue;
+                }
+                let cell = Rect::from_min_max(
+                    Pos2::new(left.max(strip.left()) + 1.5, strip.top()),
+                    Pos2::new(right.min(strip.right()) - 1.5, strip.bottom()),
+                );
+                if cell.width() < 4.0 {
+                    continue;
+                }
+                let active = cursor_time >= start && cursor_time < start + beat_period;
+                let passed = cursor_time >= start + beat_period;
+                let bar = index.rem_euclid(4) == 0;
+                let fill = if active {
+                    theme::CREAM
+                } else if passed || bar {
+                    theme::SURFACE_3
+                } else {
+                    theme::SURFACE_2
+                };
+                painter.rect_filled(cell, CornerRadius::same(7), fill);
+
+                let chord = current_segment(analysis, (start + 0.001).max(0.0))
+                    .map(|segment| segment.chord.as_str())
+                    .unwrap_or("");
+                if chord.is_empty() || cell.width() < 20.0 {
+                    continue;
+                }
+                let previous = current_segment(analysis, (start - 0.001).max(0.0))
+                    .map(|segment| segment.chord.as_str())
+                    .unwrap_or("");
+                let colour = if active {
+                    theme::NAVY
+                } else if passed {
+                    alpha(theme::CREAM, 140)
+                } else if chord == previous {
+                    alpha(theme::CREAM, 170)
+                } else {
+                    theme::CREAM
+                };
+                let label = clip_text(ui, chord, theme::semibold(10.5), cell.width() - 8.0);
+                painter.text(
+                    Pos2::new(cell.left() + 4.0, cell.center().y),
+                    Align2::LEFT_CENTER,
+                    label,
+                    theme::semibold(10.5),
+                    colour,
+                );
+            }
+        } else {
+            // Without a tempo the boxes fall back to chord blocks.
+            for segment in &analysis.segments {
+                let left = x_of(segment.start);
+                let right = x_of(segment.end);
+                if right < strip.left() || left > strip.right() {
+                    continue;
+                }
+                let cell = Rect::from_min_max(
+                    Pos2::new(left.max(strip.left()) + 1.5, strip.top()),
+                    Pos2::new(right.min(strip.right()) - 1.5, strip.bottom()),
+                );
+                if cell.width() < 4.0 {
+                    continue;
+                }
+                let active = cursor_time >= segment.start && cursor_time < segment.end;
+                painter.rect_filled(
+                    cell,
+                    CornerRadius::same(7),
+                    if active {
+                        theme::CREAM
+                    } else {
+                        theme::SURFACE_2
+                    },
+                );
+                if cell.width() >= 20.0 {
+                    let label = clip_text(
+                        ui,
+                        &segment.chord,
+                        theme::semibold(11.0),
+                        cell.width() - 9.0,
+                    );
+                    painter.text(
+                        Pos2::new(cell.left() + 5.0, cell.center().y),
+                        Align2::LEFT_CENTER,
+                        label,
+                        theme::semibold(11.0),
+                        if active { theme::NAVY } else { theme::CREAM },
+                    );
+                }
+            }
+        }
+
+        // Time ruler.
+        let step = tick_step(px_per_sec);
+        let mut tick = (offset / step).floor() * step;
+        while tick <= offset + span + step {
+            if tick >= 0.0 && tick <= duration {
+                let x = x_of(tick);
+                if x >= ruler.left() - 1.0 && x <= ruler.right() + 1.0 {
+                    painter.line_segment(
+                        [Pos2::new(x, ruler.top()), Pos2::new(x, ruler.top() + 3.0)],
+                        Stroke::new(1.0, theme::MUTED.gamma_multiply(0.55)),
+                    );
+                    painter.text(
+                        Pos2::new(x, ruler.center().y + 2.0),
+                        Align2::CENTER_CENTER,
+                        theme::format_time(tick),
+                        theme::regular(10.0),
+                        theme::MUTED,
+                    );
+                }
+            }
+            tick += step;
+        }
+
+        // Playhead, drawn last so it sits above the waveform and beat boxes.
+        let playhead_x = x_of(cursor_time).clamp(wave.left(), wave.right());
+        painter.line_segment(
+            [
+                Pos2::new(playhead_x, wave.top() - 2.0),
+                Pos2::new(playhead_x, strip.bottom()),
+            ],
+            Stroke::new(1.6, theme::CREAM),
+        );
+        painter.circle_filled(Pos2::new(playhead_x, wave.top() - 2.0), 3.0, theme::CREAM);
+
+        // Dragging only moves the previewed playhead; the audio is seeked once
+        // the finger lifts, so the picture stays glued to the finger instead
+        // of stuttering against a stream of platform seeks.
+        if response.dragged()
+            && let Some(position) = response.interact_pointer_pos()
+        {
+            let time = offset + (position.x - inner.left()) / px_per_sec;
+            outcome = Some(TimelineOutcome::Scrub(time.clamp(0.0, duration)));
+        }
+        if response.drag_stopped() {
+            outcome = Some(TimelineOutcome::Seek(cursor_time));
+        }
+        if response.clicked()
+            && let Some(position) = response.interact_pointer_pos()
+        {
+            let time = offset + (position.x - inner.left()) / px_per_sec;
+            outcome = Some(TimelineOutcome::Seek(time.clamp(0.0, duration)));
+        }
+
+        // Transport under the canvas: the button sits on the left where it
+        // reads as the start of the row, never on top of the waveform.
+        ui.add_space(12.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 14.0;
+            let id = ui.scope_id().with("transport_play");
+            let (rect, response) = ui.allocate_exact_size(Vec2::splat(52.0), Sense::click());
+            let pressed = ui.ctx().animate_bool_with_time_and_easing(
+                id,
+                response.is_pointer_button_down_on(),
+                0.16,
+                egui::emath::easing::cubic_out,
+            );
+            let hovered = ui.ctx().animate_bool_with_time_and_easing(
+                id.with("hover"),
+                response.hovered(),
+                0.12,
+                egui::emath::easing::cubic_out,
+            );
+            let scale = 1.0 - 0.05 * pressed + 0.04 * hovered * (1.0 - pressed);
+            let center = rect.center();
+            ui.painter()
+                .circle_filled(center, rect.width() * 0.5 * scale, theme::CREAM);
+            theme::draw_icon(
+                ui.painter(),
+                if state.playing {
+                    Icon::Pause
+                } else {
+                    Icon::Play
+                },
+                Rect::from_center_size(center, Vec2::splat(21.0 * scale)),
+                theme::NAVY,
+            );
+            if response.clicked() {
+                outcome = Some(TimelineOutcome::TogglePlay);
+            }
+
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                ui.label(
+                    RichText::new(theme::format_time(cursor_time))
+                        .font(theme::semibold(19.0))
+                        .color(theme::INK),
+                );
+                ui.label(
+                    RichText::new(format!("of {}", theme::format_time(duration)))
+                        .font(theme::regular(11.5))
+                        .color(theme::MUTED),
+                );
+            });
+
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let (rect, _) = ui.allocate_exact_size(Vec2::new(112.0, 40.0), Sense::hover());
+                let Some(segment) = current_segment(analysis, cursor_time) else {
+                    return;
+                };
+                ui.painter().text(
+                    Pos2::new(rect.right(), rect.top() + 2.0),
+                    Align2::RIGHT_TOP,
+                    "NOW PLAYING",
+                    theme::medium(9.5),
+                    theme::MUTED,
+                );
+                ui.painter().text(
+                    Pos2::new(rect.right(), rect.bottom()),
+                    Align2::RIGHT_BOTTOM,
+                    &segment.chord,
+                    theme::semibold(18.0),
+                    theme::CREAM,
+                );
+            });
+        });
+
         ui.add_space(2.0);
         theme::caption(
             ui,
-            if scrollable {
-                "Cream pills are chord changes. Swipe the timeline, or tap to move."
+            if analysis.bpm.is_some() {
+                "Drag the waveform to seek. Each box is a beat, labelled with its chord."
             } else {
-                "Cream pills are chord changes. Tap the timeline to move."
+                "Drag the waveform to seek. Each box is a chord."
             },
         );
     });
     outcome
 }
 
-fn tick_step(duration: f32, width: f32) -> f32 {
-    let mut step = 5.0;
-    while duration / step > (width / 70.0).max(2.0) {
+/// Amplitude at `time`, interpolated between the stored waveform buckets.
+fn wave_at(waveform: &[f32], duration: f32, time: f32) -> f32 {
+    if waveform.is_empty() || duration <= 0.0 {
+        return 0.0;
+    }
+    let position =
+        (time / duration * waveform.len() as f32).clamp(0.0, waveform.len() as f32 - 1.0);
+    let index = position.floor() as usize;
+    let next = (index + 1).min(waveform.len() - 1);
+    let mix = position - index as f32;
+    (waveform[index] * (1.0 - mix) + waveform[next] * mix).clamp(0.0, 1.0)
+}
+
+/// Colours for one pass of the waveform envelope.
+struct WaveStyle {
+    fill: egui::Color32,
+    line: egui::Color32,
+    width: f32,
+}
+
+/// A mirrored waveform: a soft gradient envelope with traced top and bottom
+/// edges, so it reads like a player rather than a chart.
+fn paint_wave(
+    painter: &egui::Painter,
+    band: Rect,
+    waveform: &[f32],
+    duration: f32,
+    offset: f32,
+    px_per_sec: f32,
+    style: WaveStyle,
+) {
+    let columns = (band.width() / 2.0).ceil().max(8.0) as usize;
+    let raw: Vec<f32> = (0..=columns)
+        .map(|column| {
+            let x = band.left() + column as f32 * band.width() / columns as f32;
+            let time = offset + (x - band.left()) / px_per_sec;
+            wave_at(waveform, duration, time).powf(0.72)
+        })
+        .collect();
+    let middle = band.center().y;
+    let half = band.height() * 0.44;
+    // A three-tap pass turns noisy peak buckets into a readable contour.
+    let amplitudes: Vec<f32> = (0..=columns)
+        .map(|column| {
+            (raw[column.saturating_sub(1)] * 0.25
+                + raw[column] * 0.5
+                + raw[(column + 1).min(columns)] * 0.25)
+                * half
+        })
+        .collect();
+    let x_at = |column: usize| band.left() + column as f32 * band.width() / columns as f32;
+
+    // Fill fades from the centre line out to each peak.
+    let tip = alpha(style.fill, style.fill.a() / 6);
+    let mut mesh = egui::Mesh::default();
+    for column in 0..columns {
+        let (x0, x1) = (x_at(column), x_at(column + 1));
+        let (a0, a1) = (amplitudes[column], amplitudes[column + 1]);
+        fill_quad(
+            &mut mesh,
+            [
+                Pos2::new(x0, middle - a0),
+                Pos2::new(x1, middle - a1),
+                Pos2::new(x1, middle),
+                Pos2::new(x0, middle),
+            ],
+            [tip, tip, style.fill, style.fill],
+        );
+        fill_quad(
+            &mut mesh,
+            [
+                Pos2::new(x0, middle),
+                Pos2::new(x1, middle),
+                Pos2::new(x1, middle + a1),
+                Pos2::new(x0, middle + a0),
+            ],
+            [style.fill, style.fill, tip, tip],
+        );
+    }
+    painter.add(egui::Shape::mesh(mesh));
+
+    let top: Vec<Pos2> = (0..=columns)
+        .map(|column| Pos2::new(x_at(column), middle - amplitudes[column]))
+        .collect();
+    let bottom: Vec<Pos2> = (0..=columns)
+        .map(|column| Pos2::new(x_at(column), middle + amplitudes[column]))
+        .collect();
+    painter.add(egui::Shape::line(top, Stroke::new(style.width, style.line)));
+    painter.add(egui::Shape::line(
+        bottom,
+        Stroke::new(style.width, style.line),
+    ));
+}
+
+/// Add one two-triangle quad with a colour per corner.
+fn fill_quad(mesh: &mut egui::Mesh, points: [Pos2; 4], colors: [egui::Color32; 4]) {
+    let base = mesh.vertices.len() as u32;
+    for (position, color) in points.into_iter().zip(colors) {
+        mesh.vertices.push(egui::epaint::Vertex {
+            pos: position,
+            uv: egui::epaint::WHITE_UV,
+            color,
+        });
+    }
+    mesh.add_triangle(base, base + 1, base + 2);
+    mesh.add_triangle(base, base + 2, base + 3);
+}
+
+fn alpha(color: egui::Color32, alpha: u8) -> egui::Color32 {
+    egui::Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), alpha)
+}
+
+/// Spacing between time labels, in seconds, at least `56` points apart.
+fn tick_step(px_per_sec: f32) -> f32 {
+    let mut step = 1.0;
+    while step * px_per_sec < 56.0 {
         step *= 2.0;
     }
     step

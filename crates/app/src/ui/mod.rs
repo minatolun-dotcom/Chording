@@ -273,26 +273,20 @@ pub fn about(app: &mut ChordaiApp, ui: &mut egui::Ui) {
              sus2 and sixth chords. Changing this re-analyses the open song immediately.",
         );
         ui.add_space(10.0);
-        ui.horizontal(|ui| {
-            let width = (ui.available_width() - 8.0) / 2.0;
-            let basic = if app.complexity == ChordComplexity::Basic {
-                theme::primary_button(ui, "Basic", width)
+        let selected = usize::from(app.complexity == ChordComplexity::Precise);
+        if let Some(index) = theme::switch(
+            ui,
+            "about_detail",
+            ["Basic", "Precise"],
+            selected,
+            ui.available_width(),
+        ) {
+            app.set_complexity(if index == 0 {
+                ChordComplexity::Basic
             } else {
-                theme::secondary_button(ui, "Basic", width)
-            };
-            ui.add_space(8.0);
-            let precise = if app.complexity == ChordComplexity::Precise {
-                theme::primary_button(ui, "Precise", width)
-            } else {
-                theme::secondary_button(ui, "Precise", width)
-            };
-            if basic.clicked() {
-                app.set_complexity(ChordComplexity::Basic);
-            }
-            if precise.clicked() {
-                app.set_complexity(ChordComplexity::Precise);
-            }
-        });
+                ChordComplexity::Precise
+            });
+        }
     });
 
     ui.add_space(14.0);

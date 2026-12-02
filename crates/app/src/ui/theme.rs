@@ -361,19 +361,64 @@ pub fn quiet_button(ui: &mut Ui, text: &str, color: Color32) -> Response {
     )
 }
 
-/// A small segmented-control button for settings that fit on one line.
-pub fn segment_button(ui: &mut Ui, text: &str, selected: bool, width: f32) -> Response {
-    ui.add_sized(
-        Vec2::new(width, 30.0),
-        egui::Button::new(RichText::new(text).font(medium(13.0)).color(if selected {
+/// A two-option pill switch. The cream knob glides between the options, so a
+/// change reads as one movement rather than two buttons swapping colour.
+/// Returns the newly selected index when the user picks the other option.
+pub fn switch(
+    ui: &mut Ui,
+    id_salt: &str,
+    labels: [&str; 2],
+    selected: usize,
+    width: f32,
+) -> Option<usize> {
+    let height = 38.0;
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
+    let id = ui.scope_id().with(id_salt);
+    let glide = ui.ctx().animate_bool_with_time_and_easing(
+        id,
+        selected == 1,
+        0.26,
+        egui::emath::easing::cubic_out,
+    );
+    let inner = rect.shrink(4.0);
+    let half = inner.width() * 0.5;
+    let pill = CornerRadius::same((height * 0.5) as u8);
+    let knob_radius = CornerRadius::same((inner.height() * 0.5) as u8);
+    let painter = ui.painter().clone();
+    painter.rect_filled(rect, pill, SURFACE_2);
+    painter.rect_stroke(rect, pill, Stroke::new(1.0, LINE), StrokeKind::Inside);
+    let knob = Rect::from_min_size(
+        Pos2::new(inner.left() + half * glide, inner.top()),
+        Vec2::new(half, inner.height()),
+    );
+    painter.rect_filled(knob, knob_radius, CREAM);
+
+    let mut changed = None;
+    for (index, label) in labels.iter().enumerate() {
+        let segment = Rect::from_min_size(
+            Pos2::new(inner.left() + half * index as f32, inner.top()),
+            Vec2::new(half, inner.height()),
+        );
+        let response = ui.interact(segment, id.with(index), Sense::click());
+        if response.clicked() && index != selected {
+            changed = Some(index);
+        }
+        let colour = if index == selected {
             NAVY
-        } else {
+        } else if response.hovered() {
             INK
-        }))
-        .fill(if selected { CREAM } else { SURFACE_2 })
-        .stroke(Stroke::new(1.0, if selected { CREAM } else { LINE }))
-        .corner_radius(CornerRadius::same(9)),
-    )
+        } else {
+            MUTED
+        };
+        painter.text(
+            segment.center(),
+            Align2::CENTER_CENTER,
+            *label,
+            medium(13.5),
+            colour,
+        );
+    }
+    changed
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

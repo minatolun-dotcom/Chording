@@ -438,8 +438,13 @@ mod tests {
         app.screen = Screen::Analysis;
         app.selected_id = Some(id);
         app.analysis = Some(analysis());
-        app.waveform = (0..600)
-            .map(|index| ((index as f32) * 0.13).sin().abs() * (1.0 - index as f32 / 700.0))
+        app.waveform = (0..2000)
+            .map(|index| {
+                let sample = index as f32;
+                let pulse = (sample * 0.05).sin().abs();
+                let grain = ((sample * 1.7).sin() * (sample * 0.73).cos()).abs();
+                (0.22 + 0.78 * pulse) * (0.3 + 0.7 * grain)
+            })
             .collect();
         app.cursor_time = Some(42.0);
         preview.capture(&mut app, phone, &directory.join("song.ppm"));
