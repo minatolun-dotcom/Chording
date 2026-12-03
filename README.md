@@ -25,7 +25,8 @@ behaviour. Nothing from it is loaded at runtime.
 - Local and downloaded audio in MP3, M4A/AAC, WAV, FLAC, OGG and AIFF
 - Android file picker (SAF) and a desktop file picker
 - In-app Android updates: the latest GitHub release is checked at launch, the
-  APK downloads in the background, and a banner offers the system installer
+  APK downloads in the background and is staged into an install session right
+  away, so the banner's Install opens the system installer without a copy wait
 - A persistent library (`library.json`, `audio/`, `analyses/`)
 - A dark navy / cream mobile UI modelled on Chordai: bottom tabs, a waveform
   timeline with cream chord pills, and a searchable chord grid. Figtree is
@@ -37,13 +38,16 @@ The app is designed as a phone app first:
 
 - **Songs** - an import card, generated cover tiles, and a library list. Adding
   audio opens the song screen and analyses it automatically.
-- **Song** - a borderless page: key, tempo and length, with the progression in
-  roman numerals underneath; transpose, capo and the Basic/Precise switch share
-  one compact row; then a horizontally scrolling, beat-width timeline with chord
-  names at their entry point, an optional beat grid and a playhead, icon media
-  controls and a draggable seek bar. Dragging the waveform jogs playback;
-  tapping a beat opens the chord correction sheet. Three compact guitar diagrams
-  below the timeline show the previous, current and next chord as playback moves.
+- **Song** - a borderless page that fits one phone screen: key, tempo with a
+  one-BPM trim and Reset, and length, with the progression in roman numerals
+  underneath. The key badge follows transpose and capo, so it always agrees with
+  the chord names. Transpose, capo and the Basic/Precise switch each take an
+  equal third of one row; then a horizontally scrolling, beat-width timeline
+  with chord names at their entry point, an optional beat grid and a playhead,
+  icon media controls and a draggable seek bar. Dragging the waveform jogs
+  playback; tapping a beat opens the chord correction sheet. Three compact
+  guitar diagrams below the timeline share one baseline and show the previous,
+  current and next chord as playback moves.
 - **Chords** - search, a five-way instrument switch (guitar, bass, uke,
   mandolin, banjo), root chips, one large fretboard card, and a chord grid.
 - **Settings** - library count and storage path, inbox rescan, Basic/Precise

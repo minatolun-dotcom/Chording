@@ -361,6 +361,7 @@ mod tests {
             revision: chordai_core::theory::ANALYSIS_REVISION,
             transpose: 0,
             capo: 0,
+            bpm_offset: 0,
             duration: 180.0,
         }
     }
@@ -471,6 +472,11 @@ mod tests {
             Vec2::new(820.0, 600.0),
             &directory.join("song-wide.ppm"),
         );
+
+        if let Some(analysis) = app.analysis.as_mut() {
+            analysis.capo = 2;
+        }
+        preview.capture(&mut app, phone, &directory.join("song-capo.ppm"));
 
         if let Some(analysis) = app.analysis.as_mut() {
             analysis.transpose = 2;

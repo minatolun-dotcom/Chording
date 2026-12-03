@@ -60,6 +60,9 @@ pub struct Updater {
     status: Status,
     rx: Option<Receiver<Event>>,
     apk: Option<PathBuf>,
+    /// A freshly downloaded APK the caller should hand to the installer to
+    /// stage. Taken once, so the copy does not restart every frame.
+    prepare: Option<PathBuf>,
     version: Option<String>,
     notice: Option<String>,
     dismissed: bool,
@@ -71,6 +74,7 @@ impl Default for Updater {
             status: Status::Idle,
             rx: None,
             apk: None,
+            prepare: None,
             version: None,
             notice: None,
             dismissed: false,
@@ -133,6 +137,7 @@ impl Updater {
                             }
                         }
                         Event::Ready { version, path } => {
+                            self.prepare = Some(path.clone());
                             self.apk = Some(path);
                             self.version = Some(version.clone());
                             self.status = Status::Ready { version };
@@ -167,6 +172,12 @@ impl Updater {
         self.apk.as_deref()
     }
 
+    /// The APK that just finished downloading, if the installer should stage
+    /// it. Returns it only once.
+    pub fn take_prepare_request(&mut self) -> Option<PathBuf> {
+        self.prepare.take()
+    }
+
     pub fn should_show(&self) -> bool {
         !self.dismissed && self.status.is_visible()
     }
@@ -179,8 +190,11 @@ impl Updater {
         self.notice = Some(notice.into());
     }
 
-    pub fn is_downloading(&self) -> bool {
-        matches!(self.status, Status::Downloading { .. })
+    /// True while the check or the download is still moving. The UI uses this
+    /// to keep asking for frames: otherwise an idle app never polls the worker,
+    /// so a finished download and its staged session wait for a tap.
+    pub fn is_checking(&self) -> bool {
+        matches!(self.status, Status::Checking | Status::Downloading { .. })
     }
 
     #[cfg(test)]

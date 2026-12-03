@@ -201,6 +201,50 @@ pub fn launch_picker(
     Ok(())
 }
 
+/// Copy the downloaded APK into a PackageInstaller session before the user
+/// asks to install it. The copy is the slow part of opening the system
+/// installer, so doing it once the download is ready makes the Install tap
+/// feel immediate. Failure is silent: `install_apk` still copies on demand.
+#[cfg(target_os = "android")]
+pub fn prepare_apk(app: &winit::platform::android::activity::AndroidApp, apk: &Path) {
+    use jni::objects::JObject;
+    use jni::refs::Global;
+    use jni::{JValue, jni_sig, jni_str};
+
+    let path = apk.to_string_lossy().into_owned();
+    let vm_ptr = app.vm_as_ptr() as usize;
+    let activity_ptr = app.activity_as_ptr() as usize;
+    if vm_ptr == 0 || activity_ptr == 0 {
+        return;
+    }
+
+    // FindClass needs the app's class loader, so this must run on the Java
+    // main thread rather than on the updater's worker.
+    app.run_on_java_main_thread(Box::new(move || {
+        let outcome = std::panic::catch_unwind(|| -> Result<(), jni::errors::Error> {
+            let vm = unsafe { jni::JavaVM::from_raw(vm_ptr as *mut jni::sys::JavaVM) };
+            vm.attach_current_thread(|env| -> Result<(), jni::errors::Error> {
+                let raw_activity = activity_ptr as jni::sys::jobject;
+                // SAFETY: the activity pointer is valid while the app lives.
+                let activity = unsafe { env.as_cast_raw::<Global<JObject>>(&raw_activity)? };
+                let path = env.new_string(path)?;
+                env.call_static_method(
+                    jni_str!("com/chordairust/app/UpdateInstaller"),
+                    jni_str!("prepare"),
+                    jni_sig!("(Landroid/content/Context;Ljava/lang/String;)V"),
+                    &[JValue::Object(&*activity), JValue::from(&path)],
+                )?;
+                Ok(())
+            })
+        });
+        match outcome {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => log::warn!("could not stage the update: {error}"),
+            Err(_) => log::warn!("panic while staging the update"),
+        }
+    }));
+}
+
 /// Hand the downloaded APK to Android's PackageInstaller.
 ///
 /// The synchronous return lets the banner explain why nothing opened (usually

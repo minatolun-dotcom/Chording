@@ -16,9 +16,12 @@ use crate::ui::theme::{self, Icon};
 /// Width of one beat on screen. This is the zoom level of the whole timeline:
 /// chords stay readable while the song scrolls at a steady musical pace.
 const BEAT_WIDTH: f32 = 32.0;
-const WAVE_HEIGHT: f32 = 92.0;
+const WAVE_HEIGHT: f32 = 72.0;
 /// The row of beat cells under the waveform.
-const BEAT_STRIP_HEIGHT: f32 = 26.0;
+const BEAT_STRIP_HEIGHT: f32 = 22.0;
+/// Bounds for the manual tempo trim. Anything outside this is not a song.
+const MIN_BPM: f32 = 20.0;
+const MAX_BPM: f32 = 300.0;
 /// The timeline canvas: waveform and beat strip, plus the 10 point margin the
 /// card leaves around them.
 const CANVAS_HEIGHT: f32 = WAVE_HEIGHT + 6.0 + BEAT_STRIP_HEIGHT + 20.0;
@@ -42,16 +45,16 @@ pub fn show(app: &mut ChordaiApp, ui: &mut egui::Ui) {
         return;
     };
 
-    ui.add_space(8.0);
+    ui.add_space(2.0);
     let Some(mut analysis) = app.analysis.take() else {
         analyse_state(app, ui, &entry);
         return;
     };
 
-    let undo_requested = meta_card(app, ui, &analysis);
-    ui.add_space(14.0);
-    let view_changed = song_options(app, ui, &mut analysis);
-    ui.add_space(16.0);
+    let (undo_requested, meta_changed) = meta_card(app, ui, &mut analysis);
+    ui.add_space(8.0);
+    let view_changed = song_options(app, ui, &mut analysis) || meta_changed;
+    ui.add_space(10.0);
 
     // While a chord is being corrected, the sheet takes the timeline's place.
     // The tap that opened it therefore reveals the sheet where the finger is,
@@ -169,43 +172,57 @@ fn bullet(ui: &mut egui::Ui, text: &str) {
 
 /// Key, tempo and length, with the song's progression in roman numerals just
 /// underneath. Everything sits directly on the page rather than in a card.
-fn meta_card(app: &ChordaiApp, ui: &mut egui::Ui, analysis: &Analysis) -> bool {
+///
+/// Transpose and the capo both move the shape key, so the badge, the numerals
+/// and the diagrams always agree. The tempo stepper trims the detected BPM and
+/// Reset puts transpose, capo and tempo back to their defaults. Returns
+/// `(undo, changed)` for the caller to apply after the analysis is restored.
+fn meta_card(app: &ChordaiApp, ui: &mut egui::Ui, analysis: &mut Analysis) -> (bool, bool) {
+    let mut changed = false;
+    let key = display_key(analysis)
+        .map(|key| key_label(&key))
+        .unwrap_or_else(|| "No key".to_string());
     ui.horizontal(|ui| {
-        let key = analysis
-            .key
-            .as_deref()
-            .map(|key| transpose_key(key, analysis.transpose))
-            .map(|key| key_label(&key))
-            .unwrap_or_else(|| "No key".to_string());
+        ui.spacing_mut().item_spacing.x = 8.0;
         theme::key_badge(ui, &key);
-        ui.add_space(6.0);
-        theme::label_value(
-            ui,
-            "TEMPO",
-            analysis
-                .bpm
-                .map(|bpm| format!("{bpm:.0} BPM"))
-                .unwrap_or_else(|| "—".to_string()),
-        );
+        if tempo_stepper(ui, analysis) {
+            changed = true;
+        }
+        // Reset sits immediately after the tempo it follows. Length is the
+        // least important readout, so narrow phones drop it and keep the
+        // action from being clipped.
+        let show_length = ui.available_width() >= 120.0;
+        if is_dirty(analysis) && quiet_text(ui, "Reset", theme::CREAM_DIM).clicked() {
+            analysis.transpose = 0;
+            analysis.capo = 0;
+            analysis.bpm_offset = 0;
+            changed = true;
+        }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.allocate_ui_with_layout(Vec2::new(62.0, 34.0), Layout::top_down(Align::Min), |ui| {
-                ui.spacing_mut().item_spacing.y = 2.0;
-                ui.label(
-                    RichText::new("LENGTH")
-                        .font(theme::medium(11.5))
-                        .color(theme::MUTED),
+            if show_length {
+                ui.allocate_ui_with_layout(
+                    Vec2::new(62.0, 34.0),
+                    Layout::top_down(Align::Min),
+                    |ui| {
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        ui.label(
+                            RichText::new("LENGTH")
+                                .font(theme::medium(11.5))
+                                .color(theme::MUTED),
+                        );
+                        ui.label(
+                            RichText::new(theme::format_time(analysis.duration))
+                                .font(theme::medium(15.0))
+                                .color(theme::INK),
+                        );
+                    },
                 );
-                ui.label(
-                    RichText::new(theme::format_time(analysis.duration))
-                        .font(theme::medium(15.0))
-                        .color(theme::INK),
-                );
-            });
+            }
         });
     });
 
     let mut undo = false;
-    ui.add_space(7.0);
+    ui.add_space(5.0);
     ui.horizontal(|ui| {
         if let Some(numerals) = progression(analysis) {
             ui.label(
@@ -222,20 +239,83 @@ fn meta_card(app: &ChordaiApp, ui: &mut egui::Ui, analysis: &Analysis) -> bool {
             });
         }
     });
-    undo
+    (undo, changed)
 }
 
-/// The first chord changes of the song as roman numerals in its sounding key.
+/// The tempo readout with a one-BPM trim on each side. The detected value is
+/// never rewritten; the trim is stored next to it so Reset can drop it.
+fn tempo_stepper(ui: &mut egui::Ui, analysis: &mut Analysis) -> bool {
+    let mut changed = false;
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = 2.0;
+        ui.label(
+            RichText::new("TEMPO")
+                .font(theme::medium(11.5))
+                .color(theme::MUTED),
+        );
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            let Some(base) = analysis.bpm else {
+                ui.label(
+                    RichText::new("—")
+                        .font(theme::medium(15.0))
+                        .color(theme::INK),
+                );
+                return;
+            };
+            let current = effective_bpm(analysis).unwrap_or(base);
+            if plain_step(ui, "−", current > MIN_BPM).clicked() && current > MIN_BPM {
+                analysis.bpm_offset -= 1;
+                changed = true;
+            }
+            ui.allocate_ui_with_layout(
+                Vec2::new(64.0, 22.0),
+                Layout::centered_and_justified(egui::Direction::LeftToRight),
+                |ui| {
+                    ui.label(
+                        RichText::new(format!("{current:.0} BPM"))
+                            .font(theme::medium(15.0))
+                            .color(theme::INK),
+                    );
+                },
+            );
+            if plain_step(ui, "+", current < MAX_BPM).clicked() && current < MAX_BPM {
+                analysis.bpm_offset += 1;
+                changed = true;
+            }
+        });
+    });
+    changed
+}
+
+/// True when a practice control no longer holds its default.
+fn is_dirty(analysis: &Analysis) -> bool {
+    analysis.transpose != 0 || analysis.capo != 0 || analysis.bpm_offset != 0
+}
+
+/// The tempo the grid and the readout use: the detection plus the manual trim.
+fn effective_bpm(analysis: &Analysis) -> Option<f32> {
+    analysis
+        .bpm
+        .map(|bpm| (bpm + analysis.bpm_offset as f32).clamp(MIN_BPM, MAX_BPM))
+}
+
+/// The key of the shapes on screen, after transpose and capo.
+fn display_key(analysis: &Analysis) -> Option<String> {
+    analysis
+        .key
+        .as_deref()
+        .map(|key| transpose_key(key, display_shift(analysis)))
+}
+
+/// The first chord changes of the song as roman numerals in its shape key.
 /// Repeated chords are skipped, and a long song is capped so the line stays
 /// quiet under the key.
 fn progression(analysis: &Analysis) -> Option<Vec<String>> {
-    let key = analysis
-        .key
-        .as_deref()
-        .map(|key| transpose_key(key, analysis.transpose))?;
+    let key = display_key(analysis)?;
     let mut numerals: Vec<String> = Vec::new();
     for segment in &analysis.segments {
-        let chord = transpose_chord(&segment.chord, analysis.transpose);
+        let chord = shown_chord(analysis, &segment.chord);
         let Some(numeral) = roman_numeral(&chord, &key) else {
             continue;
         };
@@ -269,95 +349,91 @@ fn shown_chord(analysis: &Analysis, chord: &str) -> String {
 }
 
 /// The controls the song screen always shows - transpose, capo and chord
-/// detail - share one row because they act on the same view. Tapping a value
-/// pill resets that control, so no separate Reset button is needed.
+/// detail - share one row because they act on the same view. Each takes an
+/// equal third of the width, so the row reads as three deliberate controls
+/// rather than a cluster at the left. Tapping a value pill resets that control.
 fn song_options(app: &mut ChordaiApp, ui: &mut egui::Ui, analysis: &mut Analysis) -> bool {
     let mut changed = false;
     let mut detail = None;
-    let mut stacked = false;
     let selected = usize::from(app.complexity == ChordComplexity::Precise);
+    let gap = 8.0;
+    let column = ((ui.available_width() - gap * 2.0) / 3.0).max(64.0);
     ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 6.0;
-        let transpose = signed(analysis.transpose);
-        match compact_stepper(
-            ui,
-            "Transpose",
-            &transpose,
-            analysis.transpose > -11,
-            analysis.transpose < 11,
-        ) {
-            Some(Step::By(delta)) => {
-                analysis.transpose = (analysis.transpose + delta).clamp(-11, 11);
-                changed = true;
-            }
-            Some(Step::Reset) => {
-                if analysis.transpose != 0 {
-                    analysis.transpose = 0;
-                    changed = true;
-                }
-            }
-            None => {}
-        }
-
-        let capo = if analysis.capo == 0 {
-            "Off".to_string()
-        } else {
-            analysis.capo.to_string()
-        };
-        match compact_stepper(ui, "Capo", &capo, analysis.capo > 0, analysis.capo < 11) {
-            Some(Step::By(delta)) => {
-                analysis.capo = (i32::from(analysis.capo) + delta).clamp(0, 11) as u8;
-                changed = true;
-            }
-            Some(Step::Reset) => {
-                if analysis.capo != 0 {
-                    analysis.capo = 0;
-                    changed = true;
-                }
-            }
-            None => {}
-        }
-
-        // The switch shares the row whenever it fits; tiny screens drop
-        // it underneath rather than pushing the card past the page edge.
-        let remaining = ui.available_width() - ui.spacing().item_spacing.x;
-        if remaining >= 96.0 {
-            // The switch sits on the same line as the values, not on a
-            // baseline of its own.
-            ui.vertical(|ui| {
-                ui.add_space(16.0);
-                if let Some(index) = theme::switch(
+        ui.spacing_mut().item_spacing.x = gap;
+        ui.allocate_ui_with_layout(
+            Vec2::new(column, 52.0),
+            Layout::top_down(Align::Center),
+            |ui| {
+                ui.set_width(column);
+                let transpose = signed(analysis.transpose);
+                match compact_stepper(
                     ui,
-                    "song_detail",
-                    ["Basic", "Precise"],
-                    selected,
-                    remaining.min(112.0),
+                    "Transpose",
+                    &transpose,
+                    analysis.transpose > -11,
+                    analysis.transpose < 11,
                 ) {
+                    Some(Step::By(delta)) => {
+                        analysis.transpose = (analysis.transpose + delta).clamp(-11, 11);
+                        changed = true;
+                    }
+                    Some(Step::Reset) => {
+                        if analysis.transpose != 0 {
+                            analysis.transpose = 0;
+                            changed = true;
+                        }
+                    }
+                    None => {}
+                }
+            },
+        );
+
+        ui.allocate_ui_with_layout(
+            Vec2::new(column, 52.0),
+            Layout::top_down(Align::Center),
+            |ui| {
+                ui.set_width(column);
+                let capo = if analysis.capo == 0 {
+                    "Off".to_string()
+                } else {
+                    analysis.capo.to_string()
+                };
+                match compact_stepper(ui, "Capo", &capo, analysis.capo > 0, analysis.capo < 11) {
+                    Some(Step::By(delta)) => {
+                        analysis.capo = (i32::from(analysis.capo) + delta).clamp(0, 11) as u8;
+                        changed = true;
+                    }
+                    Some(Step::Reset) => {
+                        if analysis.capo != 0 {
+                            analysis.capo = 0;
+                            changed = true;
+                        }
+                    }
+                    None => {}
+                }
+            },
+        );
+
+        ui.allocate_ui_with_layout(
+            Vec2::new(column, 52.0),
+            Layout::top_down(Align::Center),
+            |ui| {
+                ui.set_width(column);
+                // Line the switch up with the value pills, whose centre sits
+                // just below the label row above them.
+                ui.add_space(14.0);
+                if let Some(index) =
+                    theme::switch(ui, "song_detail", ["Basic", "Precise"], selected, column)
+                {
                     detail = Some(if index == 0 {
                         ChordComplexity::Basic
                     } else {
                         ChordComplexity::Precise
                     });
                 }
-            });
-        } else {
-            stacked = true;
-        }
+            },
+        );
     });
-    if stacked {
-        ui.add_space(4.0);
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if let Some(index) =
-                theme::switch(ui, "song_detail", ["Basic", "Precise"], selected, 112.0)
-            {
-                detail = Some(if index == 0 {
-                    ChordComplexity::Basic
-                } else {
-                    ChordComplexity::Precise
-                });
-            }
-        });
-    }
     if let Some(complexity) = detail {
         app.set_complexity(complexity);
     }
@@ -377,7 +453,7 @@ enum Step {
     Reset,
 }
 
-/// A tiny label-over-value stepper, sized so three controls fit on one row.
+/// A tiny label-over-value stepper, centred in its third of the row.
 fn compact_stepper(
     ui: &mut egui::Ui,
     label: &str,
@@ -386,7 +462,7 @@ fn compact_stepper(
     can_increase: bool,
 ) -> Option<Step> {
     let mut step = None;
-    ui.vertical(|ui| {
+    ui.vertical_centered(|ui| {
         ui.spacing_mut().item_spacing.y = 3.0;
         ui.label(
             RichText::new(label)
@@ -394,14 +470,14 @@ fn compact_stepper(
                 .color(theme::MUTED),
         );
         ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 3.0;
-            if mini_chip(ui, "−", false).clicked() && can_decrease {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            if plain_step(ui, "−", can_decrease).clicked() && can_decrease {
                 step = Some(Step::By(-1));
             }
-            if mini_chip(ui, value, true).clicked() {
+            if value_pill(ui, value).clicked() {
                 step = Some(Step::Reset);
             }
-            if mini_chip(ui, "+", false).clicked() && can_increase {
+            if plain_step(ui, "+", can_increase).clicked() && can_increase {
                 step = Some(Step::By(1));
             }
         });
@@ -409,34 +485,65 @@ fn compact_stepper(
     step
 }
 
-fn mini_chip(ui: &mut egui::Ui, text: &str, selected: bool) -> egui::Response {
+/// The cream value pill. Tapping it resets the control it belongs to.
+fn value_pill(ui: &mut egui::Ui, text: &str) -> egui::Response {
     let font = theme::medium(13.0);
-    let color = if selected { theme::NAVY } else { theme::INK };
-    let galley = ui.painter().layout_no_wrap(text.to_owned(), font, color);
-    let width = (galley.size().x + 10.0).max(24.0);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text.to_owned(), font, theme::NAVY);
+    let width = (galley.size().x + 14.0).max(34.0);
     let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 30.0), Sense::click());
     let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
-    let radius = CornerRadius::same(15);
-    let painter = ui.painter();
-    if selected {
-        painter.rect_filled(rect, radius, theme::CREAM);
+    let fill = if response.is_pointer_button_down_on() {
+        theme::CREAM.gamma_multiply(0.85)
+    } else if response.hovered() {
+        theme::CREAM.gamma_multiply(0.93)
     } else {
-        let fill = if response.is_pointer_button_down_on() {
-            theme::SURFACE_2.gamma_multiply(0.8)
-        } else if response.hovered() {
-            theme::SURFACE_3
-        } else {
-            theme::SURFACE_2
-        };
-        painter.rect_filled(rect, radius, fill);
-        painter.rect_stroke(
-            rect,
-            radius,
-            Stroke::new(1.0, theme::LINE),
-            egui::StrokeKind::Inside,
-        );
-    }
-    painter.galley(rect.center() - galley.size() * 0.5, galley, color);
+        theme::CREAM
+    };
+    ui.painter().rect_filled(rect, CornerRadius::same(15), fill);
+    ui.painter()
+        .galley(rect.center() - galley.size() * 0.5, galley, theme::NAVY);
+    response
+}
+
+/// A bare step glyph: no pill, so the numbers stay the only filled shapes.
+fn plain_step(ui: &mut egui::Ui, text: &str, enabled: bool) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(22.0, 30.0), Sense::click());
+    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+    let color = if !enabled {
+        theme::MUTED.gamma_multiply(0.35)
+    } else if response.hovered() {
+        theme::INK
+    } else {
+        theme::MUTED
+    };
+    ui.painter().text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        text,
+        theme::medium(17.0),
+        color,
+    );
+    response
+}
+
+/// A text-only action, used where a filled button would compete with the
+/// controls around it.
+fn quiet_text(ui: &mut egui::Ui, text: &str, color: egui::Color32) -> egui::Response {
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text.to_owned(), theme::medium(12.5), color);
+    let width = galley.size().x + 8.0;
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 26.0), Sense::click());
+    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+    let color = if response.hovered() {
+        theme::INK
+    } else {
+        color
+    };
+    ui.painter()
+        .galley(rect.center() - galley.size() * 0.5, galley, color);
     response
 }
 
@@ -538,15 +645,19 @@ fn chord_carousel(ui: &mut egui::Ui, analysis: &Analysis, cursor: Option<f32>) {
     let next = &order[(position + 1) % count];
     let open_notes = theme::tuning_notes("guitar");
     let width = ((ui.available_width() - 16.0) / 3.0).max(64.0);
+    // One explicit row height keeps all three diagrams on the same baseline;
+    // centring zero-height columns made them step down across the row.
+    let board_height = 68.0;
+    let row_height = 20.0 + 3.0 + board_height;
 
-    ui.add_space(18.0);
+    ui.add_space(10.0);
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 8.0;
         for (chord, is_current) in [(previous, false), (&current, true), (next, false)] {
             let shown = shown_chord(analysis, chord);
             let fingering = dictionary::fingering(&shown, "guitar");
             ui.allocate_ui_with_layout(
-                Vec2::new(width, 0.0),
+                Vec2::new(width, row_height),
                 Layout::top_down(Align::Center),
                 |ui| {
                     ui.set_width(width);
@@ -567,7 +678,7 @@ fn chord_carousel(ui: &mut egui::Ui, analysis: &Analysis, cursor: Option<f32>) {
                     if is_current {
                         theme::fretboard(
                             ui,
-                            Vec2::new(width, 82.0),
+                            Vec2::new(width, board_height),
                             fingering.as_ref(),
                             &open_notes,
                         );
@@ -576,7 +687,7 @@ fn chord_carousel(ui: &mut egui::Ui, analysis: &Analysis, cursor: Option<f32>) {
                             ui.set_opacity(0.45);
                             theme::fretboard(
                                 ui,
-                                Vec2::new(width, 82.0),
+                                Vec2::new(width, board_height),
                                 fingering.as_ref(),
                                 &open_notes,
                             );
@@ -629,24 +740,16 @@ fn timeline(
     state: &mut TimelineState<'_>,
 ) -> Option<TimelineOutcome> {
     let mut outcome: Option<TimelineOutcome> = None;
-    let beat_period = analysis
-        .bpm
+    let bpm = effective_bpm(analysis);
+    let beat_period = bpm
         .filter(|bpm| *bpm > 0.0)
         .map(|bpm| 60.0 / bpm)
         .unwrap_or(1.0);
     let px_per_sec = BEAT_WIDTH / beat_period;
     let duration = analysis.duration.max(1.0);
 
-    ui.horizontal(|ui| {
-        theme::section(ui, "Timeline");
-        if analysis.bpm.is_none() {
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                theme::caption(ui, "No tempo detected");
-            });
-        }
-    });
-    ui.add_space(8.0);
-
+    // No section heading: the waveform is its own anchor, and every point it
+    // saves keeps the whole song page inside one phone screen.
     let width = ui.available_width().max(120.0);
     let (canvas, response) =
         ui.allocate_exact_size(Vec2::new(width, CANVAS_HEIGHT), Sense::click_and_drag());
@@ -745,14 +848,14 @@ fn timeline(
     // Driving this from the cursor rather than wall time keeps the highlight
     // on the beat the ear hears, including while scrubbing or jogging.
     let active_beat = cursor.and_then(|time| {
-        if analysis.bpm.is_none() {
+        if bpm.is_none() {
             return None;
         }
         let beats = (time - phase) / beat_period;
         let index = beats.floor() as i64;
         (index >= 0).then(|| (index, beats - index as f32))
     });
-    if analysis.bpm.is_some() {
+    if bpm.is_some() {
         let first = ((offset - phase) / beat_period).floor() as i64 - 1;
         for index in first..first + 512 {
             let time = phase + index as f32 * beat_period;
@@ -843,7 +946,7 @@ fn timeline(
     // Beat strip: one cell per beat, labelled with the chord that sounds in
     // it, so the harmonic rhythm is visible at a glance.
     painter.rect_filled(strip, CornerRadius::same(8), theme::BG);
-    if analysis.bpm.is_some() {
+    if bpm.is_some() {
         let first = ((offset - phase) / beat_period).floor() as i64 - 1;
         for index in first..first + 512 {
             let time = phase + index as f32 * beat_period;
@@ -946,7 +1049,7 @@ fn timeline(
 
     // Transport under the canvas: the button sits on the left where it
     // reads as the start of the row, never on top of the waveform.
-    ui.add_space(12.0);
+    ui.add_space(8.0);
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 14.0;
         let id = ui.scope_id().with("transport_play");
@@ -1004,7 +1107,7 @@ fn timeline(
         });
     });
 
-    ui.add_space(10.0);
+    ui.add_space(6.0);
     if let Some(time) = progress_bar(ui, cursor_time, duration) {
         outcome = Some(TimelineOutcome::Seek(time));
     }
@@ -1015,7 +1118,7 @@ fn timeline(
 /// shows position, so the row above keeps just the controls and the chord.
 fn progress_bar(ui: &mut egui::Ui, time: f32, duration: f32) -> Option<f32> {
     let width = ui.available_width();
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 24.0), Sense::click_and_drag());
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 20.0), Sense::click_and_drag());
     let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
     let track = Rect::from_center_size(rect.center(), Vec2::new(rect.width(), 4.0));
     let progress = (time / duration.max(0.001)).clamp(0.0, 1.0);
@@ -1248,6 +1351,38 @@ mod tests {
         // move with the transpose, then back down with the capo.
         analysis.transpose = 5;
         assert_eq!(shown_chord(&analysis, "C"), "D#");
+    }
+
+    #[test]
+    fn the_tempo_trim_moves_the_grid_within_bounds() {
+        let mut analysis = Analysis {
+            bpm: Some(104.0),
+            ..Default::default()
+        };
+        assert_eq!(effective_bpm(&analysis), Some(104.0));
+        analysis.bpm_offset = 3;
+        assert_eq!(effective_bpm(&analysis), Some(107.0));
+        analysis.bpm_offset = 1_000;
+        assert_eq!(effective_bpm(&analysis), Some(MAX_BPM));
+        analysis.bpm = None;
+        assert_eq!(effective_bpm(&analysis), None);
+    }
+
+    #[test]
+    fn the_shape_key_follows_transpose_and_capo() {
+        let mut analysis = Analysis {
+            key: Some("D".into()),
+            ..Default::default()
+        };
+        assert_eq!(display_key(&analysis).as_deref(), Some("D"));
+        analysis.transpose = 2;
+        assert_eq!(display_key(&analysis).as_deref(), Some("E"));
+        // A capo two frets up brings the shapes back to C, matching the
+        // diagrams and the roman numerals.
+        analysis.capo = 2;
+        assert_eq!(display_key(&analysis).as_deref(), Some("D"));
+        analysis.transpose = 0;
+        assert_eq!(display_key(&analysis).as_deref(), Some("C"));
     }
 
     #[test]

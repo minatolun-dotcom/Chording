@@ -234,10 +234,15 @@ pub struct Analysis {
     /// diagrams, not the stored chords; the detector never writes this.
     #[serde(default)]
     pub transpose: i32,
-    /// Capo fret chosen on the song screen. Chord labels and diagrams show
-    /// shapes at this position while the key stays the sounding one.
+    /// Capo fret chosen on the song screen. Chord labels, diagrams and the
+    /// key badge follow it, so everything on screen is in shape key.
     #[serde(default)]
     pub capo: u8,
+    /// Manual tempo trim from the song screen's BPM stepper, in beats per
+    /// minute, added to the detected `bpm` for the readout and the beat grid.
+    /// Zero shows the detection exactly as it was measured.
+    #[serde(default)]
+    pub bpm_offset: i32,
     pub duration: f32,
 }
 

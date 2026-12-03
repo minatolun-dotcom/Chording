@@ -857,7 +857,17 @@ impl ChordaiApp {
         if self.updater.poll() {
             ui.ctx().request_repaint();
         }
-        if self.updater.is_downloading() {
+        // A freshly downloaded APK is staged right away: the session copy is
+        // what used to make tapping Install feel slow.
+        if let Some(path) = self.updater.take_prepare_request() {
+            #[cfg(target_os = "android")]
+            if let Some(app) = self.android_app.as_ref() {
+                crate::android::prepare_apk(app, &path);
+            }
+            #[cfg(not(target_os = "android"))]
+            let _ = path;
+        }
+        if self.updater.is_checking() {
             ui.ctx().request_repaint_after(Duration::from_millis(250));
         }
         // One platform-clock read per frame at most; the rest is extrapolated.
@@ -956,7 +966,13 @@ impl ChordaiApp {
                             Screen::About => ui::about(self, ui),
                             Screen::Library => {}
                         });
-                        ui.add_space(24.0);
+                        // The song page is designed to end inside one screen;
+                        // the other pages keep room under their last card.
+                        ui.add_space(if self.screen == Screen::Analysis {
+                            8.0
+                        } else {
+                            24.0
+                        });
                     });
             });
     }
@@ -1318,6 +1334,7 @@ mod tests {
             revision: ANALYSIS_REVISION,
             transpose: 2,
             capo: 1,
+            bpm_offset: 0,
             duration: 24.0,
         });
         app.save_analysis();
@@ -1463,6 +1480,7 @@ mod tests {
             revision: ANALYSIS_REVISION,
             transpose: 0,
             capo: 0,
+            bpm_offset: 0,
             duration: 180.0,
         });
         app.waveform = (0..600)
