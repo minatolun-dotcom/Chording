@@ -71,9 +71,6 @@ pub struct ChordaiApp {
     /// `None` shows every root; otherwise a label from `C` to `B`.
     pub(crate) chord_root: Option<String>,
     pub(crate) selected_chord: Option<String>,
-    /// Chord selected in the song's diagram card, stored as the detected
-    /// (sounding) label so transposing or moving the capo keeps it selected.
-    pub(crate) song_chord: Option<String>,
     /// Segment being corrected in the chord editor, if the editor is open.
     pub(crate) editing_segment: Option<usize>,
     pub(crate) edit_text: String,
@@ -243,7 +240,6 @@ impl ChordaiApp {
             chord_query: String::new(),
             chord_root: None,
             selected_chord: Some("C".to_string()),
-            song_chord: None,
             editing_segment: None,
             edit_text: String::new(),
             edit_error: None,
@@ -467,7 +463,6 @@ impl ChordaiApp {
         self.waveform.clear();
         self.cursor_time = None;
         self.confirm_delete = None;
-        self.song_chord = None;
         self.editing_segment = None;
         self.edit_text.clear();
         self.edit_error = None;
@@ -511,7 +506,6 @@ impl ChordaiApp {
             .and_then(|analysis| analysis.segments.first())
         {
             self.selected_chord = Some(first.chord.clone());
-            self.song_chord = Some(first.chord.clone());
         }
         let has_analysis = self.analysis.is_some();
         if let Some(path) = audio_path {
@@ -624,10 +618,6 @@ impl ChordaiApp {
                                 .first()
                                 .map(|segment| segment.chord.clone());
                         }
-                        self.song_chord = analysis
-                            .segments
-                            .first()
-                            .map(|segment| segment.chord.clone());
                         self.editing_segment = None;
                         self.edit_text.clear();
                         self.edit_error = None;
@@ -758,7 +748,6 @@ impl ChordaiApp {
         }
         let old = std::mem::replace(&mut segment.chord, chord.to_string());
         self.undo_chords.push(ChordEdit { index, chord: old });
-        self.song_chord = Some(chord.to_string());
         self.editing_segment = None;
         self.edit_text.clear();
         self.edit_error = None;
@@ -778,7 +767,6 @@ impl ChordaiApp {
             return;
         };
         segment.chord = edit.chord.clone();
-        self.song_chord = Some(edit.chord);
         self.save_analysis();
         self.set_status("Chord correction undone.");
     }
@@ -840,7 +828,6 @@ impl ChordaiApp {
                     self.analysis = None;
                     self.waveform.clear();
                     self.cursor_time = None;
-                    self.song_chord = None;
                     self.editing_segment = None;
                     self.edit_text.clear();
                     self.edit_error = None;
@@ -961,6 +948,7 @@ impl ChordaiApp {
                 egui::ScrollArea::vertical()
                     .id_salt(id)
                     .auto_shrink([false, false])
+                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
                     .show(ui, |ui| {
                         theme::centered(ui, |ui| match self.screen {
                             Screen::Analysis => ui::analysis::show(self, ui),

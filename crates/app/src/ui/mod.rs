@@ -251,8 +251,6 @@ pub fn about(app: &mut ChordaiApp, ui: &mut egui::Ui) {
 
     ui.add_space(8.0);
     theme::title(ui, "Settings");
-    ui.add_space(2.0);
-    theme::caption(ui, "A songbook that runs entirely on this device.");
     ui.add_space(18.0);
 
     theme::card(ui, |ui| {

@@ -59,6 +59,7 @@ pub fn show(app: &mut ChordaiApp, ui: &mut egui::Ui) {
             egui::ScrollArea::vertical()
                 .id_salt("song_list")
                 .auto_shrink([false, false])
+                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
                 .show(ui, |ui| {
                     ui.set_width(width);
                     for entry in entries.iter().rev() {
@@ -126,12 +127,6 @@ fn empty_state(ui: &mut egui::Ui) {
                 RichText::new("Your first song goes here")
                     .font(theme::semibold(17.0))
                     .color(theme::INK),
-            );
-            ui.add_space(2.0);
-            ui.label(
-                RichText::new("Import a track to see its chords, key and tempo.")
-                    .font(theme::regular(13.5))
-                    .color(theme::MUTED),
             );
         });
     });

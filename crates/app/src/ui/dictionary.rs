@@ -126,10 +126,6 @@ pub fn show(app: &mut ChordaiApp, ui: &mut egui::Ui) {
     if let Some(name) = chosen {
         app.selected_chord = Some(name);
     }
-    if names.len() > shown {
-        ui.add_space(4.0);
-        theme::caption(ui, "Refine the search to see the rest.");
-    }
 }
 
 fn search(app: &mut ChordaiApp, ui: &mut egui::Ui) {

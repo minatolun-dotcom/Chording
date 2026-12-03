@@ -16,9 +16,10 @@ pub fn inbox_path(root: &Path) -> PathBuf {
 
 /// Read the status/navigation bar insets from the Android window.
 ///
-/// Android 15 draws every `targetSdk 35` app edge to edge, so the app has to
-/// keep its own content out of the system bars. Older releases inset the
-/// NativeActivity surface themselves, which is why this returns zero there.
+/// The NativeActivity surface is edge to edge on every supported release, so
+/// the app keeps its own content out of the system bars. The platform reports
+/// zero insets when it has already inset the surface, so this is safe to read
+/// everywhere.
 ///
 /// Returns `None` when the decor view has not been attached to a window yet —
 /// this happens during `onCreate`, so callers must retry after the first frame
@@ -28,11 +29,6 @@ pub fn system_insets(app: &winit::platform::android::activity::AndroidApp) -> Op
     use jni::objects::JObject;
     use jni::refs::Global;
     use jni::{jni_sig, jni_str};
-
-    let sdk = app.config().sdk_version();
-    if sdk < 35 {
-        return Some(Insets::default());
-    }
 
     let density = (app.config().density().unwrap_or(160) as f32 / 160.0).max(1.0);
     let vm_ptr = app.vm_as_ptr() as usize;
@@ -230,8 +226,8 @@ pub fn install_apk(
     // a thread attached only for the call cannot see `UpdateInstaller`.
     let (sender, receiver) = std::sync::mpsc::channel();
     app.run_on_java_main_thread(Box::new(move || {
-        let outcome = std::panic::catch_unwind(
-            || -> Result<Result<(), String>, jni::errors::Error> {
+        let outcome =
+            std::panic::catch_unwind(|| -> Result<Result<(), String>, jni::errors::Error> {
                 let vm = unsafe { jni::JavaVM::from_raw(vm_ptr as *mut jni::sys::JavaVM) };
                 vm.attach_current_thread(|env| -> Result<Result<(), String>, jni::errors::Error> {
                     let raw_activity = activity_ptr as jni::sys::jobject;
@@ -254,8 +250,7 @@ pub fn install_apk(
                     let message = unsafe { JString::from_raw(env, returned.as_raw()) };
                     Ok(Err(message.try_to_string(env)?))
                 })
-            },
-        );
+            });
 
         let result = match outcome {
             Ok(Ok(Ok(()))) => Ok(()),

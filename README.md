@@ -37,12 +37,13 @@ The app is designed as a phone app first:
 
 - **Songs** - an import card, generated cover tiles, and a library list. Adding
   audio opens the song screen and analyses it automatically.
-- **Song** - key/tempo/length strip, transpose and capo controls, a Basic/Precise
-  switch, icon media controls, and a horizontally scrolling, beat-width timeline.
-  Chord names sit directly above the waveform at their entry point, with a time
-  ruler, an optional beat grid and a playhead. Tapping or dragging seeks
-  playback; tapping a beat opens the chord correction sheet. A diagram card
-  below the timeline follows the selected chord and the capo.
+- **Song** - a borderless page: key, tempo and length, with the progression in
+  roman numerals underneath; transpose, capo and the Basic/Precise switch share
+  one compact row; then a horizontally scrolling, beat-width timeline with chord
+  names at their entry point, an optional beat grid and a playhead, icon media
+  controls and a draggable seek bar. Dragging the waveform jogs playback;
+  tapping a beat opens the chord correction sheet. Three compact guitar diagrams
+  below the timeline show the previous, current and next chord as playback moves.
 - **Chords** - search, a five-way instrument switch (guitar, bass, uke,
   mandolin, banjo), root chips, one large fretboard card, and a chord grid.
 - **Settings** - library count and storage path, inbox rescan, Basic/Precise

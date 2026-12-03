@@ -133,6 +133,50 @@ pub fn transpose_key(key: &str, semitones: i32) -> String {
     transpose_chord(key, semitones)
 }
 
+/// Roman numeral for a chord in a key: `I`, `vi`, `IV` in D major, or `i`,
+/// `III`, `VII` in A minor. Borrowed chords use ASCII accidentals (`bVII`).
+/// A slash bass is ignored, since the numeral names the chord's function
+/// rather than its inversion.
+///
+/// ```
+/// # use chordai_core::theory::roman_numeral;
+/// assert_eq!(roman_numeral("G", "D").as_deref(), Some("IV"));
+/// assert_eq!(roman_numeral("Bm", "D").as_deref(), Some("vi"));
+/// assert_eq!(roman_numeral("C", "Am").as_deref(), Some("III"));
+/// assert_eq!(roman_numeral("E7", "Am").as_deref(), Some("V"));
+/// assert_eq!(roman_numeral("C/E", "C").as_deref(), Some("I"));
+/// ```
+pub fn roman_numeral(chord: &str, key: &str) -> Option<String> {
+    let (root_len, root) = split_root(chord)?;
+    let (_, tonic) = split_root(key)?;
+    // ASCII accidentals: the bundled UI font has no flat or sharp glyph.
+    const MAJOR: [&str; 12] = [
+        "I", "bII", "II", "bIII", "III", "IV", "bV", "V", "bVI", "VI", "bVII", "VII",
+    ];
+    // Natural minor degrees, with accidentals for borrowed chords.
+    const MINOR: [&str; 12] = [
+        "I", "bII", "II", "III", "#III", "IV", "bV", "V", "VI", "#VI", "VII", "#VII",
+    ];
+    let minor_key = key.ends_with('m') && !key.ends_with("maj");
+    let degree = (root - tonic).rem_euclid(12) as usize;
+    let quality = chord[root_len..].split('/').next().unwrap_or("");
+    let mut numeral = if minor_key {
+        MINOR[degree]
+    } else {
+        MAJOR[degree]
+    }
+    .to_string();
+    let lower = quality.starts_with('m') && !quality.starts_with("maj");
+    let diminished = quality.starts_with('d') || quality.starts_with('°');
+    if lower || diminished {
+        numeral = numeral.to_lowercase();
+    }
+    if diminished {
+        numeral.push('°');
+    }
+    Some(numeral)
+}
+
 /// One detected chord spanning a time range, in seconds.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChordSegment {
@@ -210,6 +254,23 @@ mod tests {
         assert_eq!(transpose_chord("G", 1), "G#");
         assert_eq!(transpose_chord("B", 1), "C");
         assert_eq!(transpose_chord("D", 11), "C#");
+    }
+
+    #[test]
+    fn chords_read_as_roman_numerals_in_their_key() {
+        assert_eq!(roman_numeral("D", "D").as_deref(), Some("I"));
+        assert_eq!(roman_numeral("Em", "D").as_deref(), Some("ii"));
+        assert_eq!(roman_numeral("F#m", "D").as_deref(), Some("iii"));
+        assert_eq!(roman_numeral("G", "D").as_deref(), Some("IV"));
+        assert_eq!(roman_numeral("A", "D").as_deref(), Some("V"));
+        assert_eq!(roman_numeral("Bm", "D").as_deref(), Some("vi"));
+        assert_eq!(roman_numeral("Am", "Am").as_deref(), Some("i"));
+        assert_eq!(roman_numeral("C", "Am").as_deref(), Some("III"));
+        assert_eq!(roman_numeral("F", "Am").as_deref(), Some("VI"));
+        assert_eq!(roman_numeral("G", "Am").as_deref(), Some("VII"));
+        assert_eq!(roman_numeral("Bb", "C").as_deref(), Some("bVII"));
+        assert_eq!(roman_numeral("C#dim", "D").as_deref(), Some("vii°"));
+        assert_eq!(roman_numeral("N.C.", "D"), None);
     }
 
     #[test]
