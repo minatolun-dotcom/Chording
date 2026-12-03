@@ -100,6 +100,8 @@ fn duplicate_import_and_delete() {
         beat_phase: Some(0.0),
         complexity: chordai_core::analysis::ChordComplexity::Precise,
         revision: chordai_core::theory::ANALYSIS_REVISION,
+        transpose: 0,
+        capo: 0,
         duration: 2.0,
     };
     library.set_analysis(&first, &analysis).unwrap();

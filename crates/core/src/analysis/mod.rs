@@ -64,6 +64,8 @@ pub fn analyze_with(audio: &Audio, complexity: ChordComplexity) -> Analysis {
         beat_phase: grid_phase,
         complexity,
         revision: crate::theory::ANALYSIS_REVISION,
+        transpose: 0,
+        capo: 0,
         duration: audio.duration,
     }
 }

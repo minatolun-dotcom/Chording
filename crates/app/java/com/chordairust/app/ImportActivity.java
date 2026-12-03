@@ -2,10 +2,12 @@ package com.chordairust.app;
 
 import android.app.Activity;
 import android.content.Intent;
+import android.content.pm.PackageInstaller;
 import android.database.Cursor;
 import android.net.Uri;
 import android.os.Bundle;
 import android.provider.OpenableColumns;
+import android.util.Log;
 import android.webkit.MimeTypeMap;
 
 import java.io.File;
@@ -21,6 +23,7 @@ import java.util.UUID;
 public class ImportActivity extends Activity {
     private static final int PICK_AUDIO = 1001;
     private static final String EXTRA_INBOX_PATH = "inbox_path";
+    private static final String INSTALL_RESULT = "com.chordairust.app.INSTALL_RESULT";
 
     private String inboxPath;
 
@@ -28,7 +31,27 @@ public class ImportActivity extends Activity {
     protected void onCreate(Bundle savedInstanceState) {
         setTheme(android.R.style.Theme_Translucent_NoTitleBar);
         super.onCreate(savedInstanceState);
-        inboxPath = getIntent().getStringExtra(EXTRA_INBOX_PATH);
+        Intent launch = getIntent();
+        // PackageInstaller delivers its status to this activity. When Android
+        // wants the user to confirm, the status carries the intent that shows
+        // the system's install screen; without starting it nothing happens.
+        if (launch != null && INSTALL_RESULT.equals(launch.getAction())) {
+            int status = launch.getIntExtra(
+                    PackageInstaller.EXTRA_STATUS, PackageInstaller.STATUS_FAILURE);
+            if (status == PackageInstaller.STATUS_PENDING_USER_ACTION) {
+                Intent confirm = launch.getParcelableExtra(Intent.EXTRA_INTENT);
+                if (confirm != null) {
+                    confirm.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                    startActivity(confirm);
+                }
+            } else if (status == PackageInstaller.STATUS_FAILURE) {
+                Log.e("ChordingUpdate", "install failed: "
+                        + launch.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE));
+            }
+            finish();
+            return;
+        }
+        inboxPath = launch == null ? null : launch.getStringExtra(EXTRA_INBOX_PATH);
 
         Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
         intent.addCategory(Intent.CATEGORY_OPENABLE);

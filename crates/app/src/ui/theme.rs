@@ -438,6 +438,7 @@ pub enum Icon {
     Check,
     Minus,
     Close,
+    Download,
     More,
     Play,
     Pause,
@@ -475,6 +476,12 @@ pub fn draw_icon(painter: &Painter, icon: Icon, rect: Rect, color: Color32) {
         Icon::Back => {
             painter.line_segment([p(15.0, 5.0), p(8.0, 12.0)], stroke);
             painter.line_segment([p(8.0, 12.0), p(15.0, 19.0)], stroke);
+        }
+        Icon::Download => {
+            painter.line_segment([p(12.0, 4.0), p(12.0, 15.0)], stroke);
+            painter.line_segment([p(7.0, 10.0), p(12.0, 15.0)], stroke);
+            painter.line_segment([p(17.0, 10.0), p(12.0, 15.0)], stroke);
+            painter.line_segment([p(6.0, 19.0), p(18.0, 19.0)], stroke);
         }
         Icon::Play => {
             painter.add(egui::Shape::convex_polygon(

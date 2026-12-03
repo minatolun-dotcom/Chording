@@ -144,6 +144,103 @@ fn source_label(origin: &str) -> String {
     }
 }
 
+/// A compact update strip above the navigation, or at the bottom of the song
+/// screen. It is deliberately small: the check runs by itself, the APK
+/// downloads in the background, and the strip only asks for the install.
+pub(crate) fn update_banner(app: &mut ChordaiApp, ui: &mut egui::Ui) {
+    if !app.updater.should_show() {
+        return;
+    }
+    let mut install = false;
+    let mut dismiss = false;
+    let nav = matches!(
+        app.screen,
+        Screen::Library | Screen::Dictionary | Screen::About
+    );
+    let bottom_inset = if nav { 0.0 } else { app.insets.bottom };
+    let left = theme::edge_margin(app.insets.left);
+    let right = theme::edge_margin(app.insets.right);
+
+    egui::Panel::bottom("update_banner")
+        .exact_size(62.0 + bottom_inset)
+        .show_separator_line(false)
+        .frame(
+            egui::Frame::default()
+                .fill(theme::SURFACE)
+                .inner_margin(egui::Margin {
+                    left,
+                    right,
+                    top: 7,
+                    bottom: 7 + bottom_inset as i8,
+                }),
+        )
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                let (icon, _) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::hover());
+                theme::draw_icon(ui.painter(), Icon::Download, icon, theme::CREAM);
+                ui.add_space(2.0);
+                let (title, subtitle) = match app.updater.status() {
+                    crate::update::Status::Downloading {
+                        version,
+                        received,
+                        total,
+                    } => {
+                        let detail = total.filter(|total| *total > 0).map_or_else(
+                            || "Downloading in the background…".to_string(),
+                            |total| {
+                                let percent = (*received as f64 / total as f64 * 100.0)
+                                    .clamp(0.0, 100.0)
+                                    as u32;
+                                format!("Downloading… {percent}%")
+                            },
+                        );
+                        (format!("Update {version}"), detail)
+                    }
+                    crate::update::Status::Ready { version } => (
+                        format!("Update {version} ready"),
+                        app.updater
+                            .notice()
+                            .unwrap_or("Tap Install to finish.")
+                            .to_string(),
+                    ),
+                    _ => ("Update".to_string(), String::new()),
+                };
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 1.0;
+                    ui.label(
+                        RichText::new(title)
+                            .font(theme::semibold(13.0))
+                            .color(theme::INK),
+                    );
+                    ui.label(
+                        RichText::new(subtitle)
+                            .font(theme::regular(11.0))
+                            .color(theme::MUTED),
+                    );
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if theme::icon_button_sized(ui, Icon::Close, theme::MUTED, 28.0).clicked() {
+                        dismiss = true;
+                    }
+                    if matches!(app.updater.status(), crate::update::Status::Ready { .. }) {
+                        if theme::chip(ui, "Install", true).clicked() {
+                            install = true;
+                        }
+                    } else {
+                        ui.spinner();
+                    }
+                });
+            });
+        });
+
+    if dismiss {
+        app.updater.dismiss();
+    }
+    if install {
+        app.install_update();
+    }
+}
+
 pub fn about(app: &mut ChordaiApp, ui: &mut egui::Ui) {
     let count = app
         .library

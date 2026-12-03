@@ -205,6 +205,74 @@ pub fn launch_picker(
     Ok(())
 }
 
+/// Hand the downloaded APK to Android's PackageInstaller.
+///
+/// The synchronous return lets the banner explain why nothing opened (usually
+/// the "install unknown apps" permission). PackageInstaller still asks the
+/// user to confirm the install; this call never installs silently.
+#[cfg(target_os = "android")]
+pub fn install_apk(
+    app: &winit::platform::android::activity::AndroidApp,
+    apk: &Path,
+) -> Result<(), String> {
+    use jni::objects::{JObject, JString};
+    use jni::refs::Global;
+    use jni::{JValue, jni_sig, jni_str};
+
+    let path = apk.to_string_lossy().into_owned();
+    let vm_ptr = app.vm_as_ptr() as usize;
+    let activity_ptr = app.activity_as_ptr() as usize;
+    if vm_ptr == 0 || activity_ptr == 0 {
+        return Err("Android is not ready to install the update.".to_string());
+    }
+
+    // Run on the Java main thread so `FindClass` uses the app's class loader;
+    // a thread attached only for the call cannot see `UpdateInstaller`.
+    let (sender, receiver) = std::sync::mpsc::channel();
+    app.run_on_java_main_thread(Box::new(move || {
+        let outcome = std::panic::catch_unwind(
+            || -> Result<Result<(), String>, jni::errors::Error> {
+                let vm = unsafe { jni::JavaVM::from_raw(vm_ptr as *mut jni::sys::JavaVM) };
+                vm.attach_current_thread(|env| -> Result<Result<(), String>, jni::errors::Error> {
+                    let raw_activity = activity_ptr as jni::sys::jobject;
+                    // SAFETY: the activity pointer is valid while the app lives.
+                    let activity = unsafe { env.as_cast_raw::<Global<JObject>>(&raw_activity)? };
+                    let path = env.new_string(path)?;
+                    let returned = env
+                        .call_static_method(
+                            jni_str!("com/chordairust/app/UpdateInstaller"),
+                            jni_str!("install"),
+                            jni_sig!(
+                                "(Landroid/content/Context;Ljava/lang/String;)Ljava/lang/String;"
+                            ),
+                            &[JValue::Object(&*activity), JValue::from(&path)],
+                        )?
+                        .l()?;
+                    if returned.as_raw().is_null() {
+                        return Ok(Ok(()));
+                    }
+                    let message = unsafe { JString::from_raw(env, returned.as_raw()) };
+                    Ok(Err(message.try_to_string(env)?))
+                })
+            },
+        );
+
+        let result = match outcome {
+            Ok(Ok(Ok(()))) => Ok(()),
+            Ok(Ok(Err(reason))) => Err(reason),
+            Ok(Err(error)) => Err(format!("Could not start the installer: {error}")),
+            Err(_) => Err("Could not start the installer.".to_string()),
+        };
+        let _ = sender.send(result);
+    }));
+
+    match receiver.recv_timeout(std::time::Duration::from_secs(4)) {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(reason)) => Err(reason),
+        Err(_) => Err("The installer did not respond.".to_string()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

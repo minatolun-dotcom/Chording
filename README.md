@@ -15,12 +15,17 @@ behaviour. Nothing from it is loaded at runtime.
   names overlaid exactly where each chord enters the waveform
 - Simple media controls: play/pause, back and forward ten seconds, and a seek bar
 - Key and BPM detection, with an estimated beat phase for the timeline grid
+- Transpose and capo on the song screen; chord names and diagrams change
+  without re-analysing the audio
+- Tap a beat to correct its chord, saved with the song, with undo
 - Basic/Precise chord detail switch on the song screen, using the reference
   app's basic chord list; switching re-analyses the song immediately
 - Chord dictionary with generated guitar/other fingerings and fretboard diagrams
 - URL import: direct audio URLs, YouTube, and SoundCloud
 - Local and downloaded audio in MP3, M4A/AAC, WAV, FLAC, OGG and AIFF
 - Android file picker (SAF) and a desktop file picker
+- In-app Android updates: the latest GitHub release is checked at launch, the
+  APK downloads in the background, and a banner offers the system installer
 - A persistent library (`library.json`, `audio/`, `analyses/`)
 - A dark navy / cream mobile UI modelled on Chordai: bottom tabs, a waveform
   timeline with cream chord pills, and a searchable chord grid. Figtree is
@@ -32,10 +37,12 @@ The app is designed as a phone app first:
 
 - **Songs** - an import card, generated cover tiles, and a library list. Adding
   audio opens the song screen and analyses it automatically.
-- **Song** - key/tempo/length strip, a Basic/Precise switch, icon media controls,
-  and a horizontally scrolling, beat-width timeline. Chord names sit directly
-  above the waveform at their entry point, with a time ruler, an optional beat
-  grid and a playhead. Tapping or dragging seeks playback.
+- **Song** - key/tempo/length strip, transpose and capo controls, a Basic/Precise
+  switch, icon media controls, and a horizontally scrolling, beat-width timeline.
+  Chord names sit directly above the waveform at their entry point, with a time
+  ruler, an optional beat grid and a playhead. Tapping or dragging seeks
+  playback; tapping a beat opens the chord correction sheet. A diagram card
+  below the timeline follows the selected chord and the capo.
 - **Chords** - search, a five-way instrument switch (guitar, bass, uke,
   mandolin, banjo), root chips, one large fretboard card, and a chord grid.
 - **Settings** - library count and storage path, inbox rescan, Basic/Precise
@@ -62,7 +69,8 @@ for tempo. There are no ML models in this version.
 ## Repository layout
 
 ```
-crates/core/        Pure Rust engine (no Android dependencies)
+scripts/             Fetch helpers for the real-recording benchmark
+crates/core/         Pure Rust engine (no Android dependencies)
   src/audio.rs      Symphonia decoding to mono 44.1 kHz PCM
   src/analysis/     Chroma, chords, key, tempo, top-level analyze()
   src/dictionary.rs Embedded chord/tuning data and fingering generation
@@ -131,6 +139,16 @@ cargo run -p chordai-app
 
 Desktop data lives in `~/.local/share/chordai-rs` by default. Override it with
 `CHORDAI_DATA_DIR=/some/dir`.
+
+Real-recording benchmark (key and tempo regression on ten worship tracks):
+
+```bash
+scripts/fetch-real-recordings.sh   # downloads into the gitignored tests/data/real
+cargo test -p chordai-core --test real_world -- --ignored --nocapture
+```
+
+The audio is not checked in. Tempo passes at half or double time; key must
+match. Set `CHORDAI_REAL_DIR` to use recordings from another folder.
 
 To render the phone layout without a display server (the test writes PPM files):
 

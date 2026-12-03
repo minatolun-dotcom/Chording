@@ -3,8 +3,9 @@
 //! is the screen the original app opens a song into.
 
 use chordai_core::analysis::ChordComplexity;
+use chordai_core::dictionary;
 use chordai_core::library::LibraryEntry;
-use chordai_core::theory::{Analysis, ChordSegment};
+use chordai_core::theory::{Analysis, ChordSegment, transpose_chord, transpose_key};
 use eframe::egui::{
     self, Align, Align2, CornerRadius, Layout, Pos2, Rect, RichText, Sense, Stroke, Vec2,
 };
@@ -43,38 +44,57 @@ pub fn show(app: &mut ChordaiApp, ui: &mut egui::Ui) {
     };
 
     ui.add_space(8.0);
-    let Some(analysis) = app.analysis.take() else {
+    let Some(mut analysis) = app.analysis.take() else {
         analyse_state(app, ui, &entry);
         return;
     };
 
     meta_card(ui, &analysis);
     ui.add_space(8.0);
+    let view_changed = transpose_capo_card(ui, &mut analysis);
+    ui.add_space(8.0);
     detail_toggle(app, ui);
     ui.add_space(12.0);
 
-    // Read whole-app helpers first: they borrow `app` as a whole, which would
-    // conflict with the timeline's field-level mutable borrows below.
-    let cursor = app.cursor_time;
-    let pending = app.waveform_pending();
-    let mut state = TimelineState {
-        offset: &mut app.timeline_offset,
-        follow: &mut app.follow_cursor,
-        momentum: &mut app.timeline_momentum,
-        playing: app.player.is_playing(),
-    };
-    let outcome = timeline(ui, &analysis, &app.waveform, cursor, pending, &mut state);
-    match outcome {
-        Some(TimelineOutcome::Seek(time)) => app.seek_playback(time),
-        Some(TimelineOutcome::TogglePlay) => app.toggle_play(),
-        Some(TimelineOutcome::Jog { time, rate }) => app.jog_playback(time, rate),
-        Some(TimelineOutcome::JogEnd(time)) => app.end_jog(time),
-        Some(TimelineOutcome::Scrub(time)) => app.scrub_to(time),
-        None => {}
+    // While a chord is being corrected, the sheet takes the timeline's place.
+    // The tap that opened it therefore reveals the sheet where the finger is,
+    // instead of an editor below the fold or a floating window.
+    let editing = app.editing_segment.is_some();
+    let mut edit_request = None;
+    if !editing {
+        // Read whole-app helpers first: they borrow `app` as a whole, which
+        // would conflict with the timeline's field-level mutable borrows below.
+        let cursor = app.cursor_time;
+        let pending = app.waveform_pending();
+        let mut state = TimelineState {
+            offset: &mut app.timeline_offset,
+            follow: &mut app.follow_cursor,
+            momentum: &mut app.timeline_momentum,
+            playing: app.player.is_playing(),
+        };
+        let outcome = timeline(ui, &analysis, &app.waveform, cursor, pending, &mut state);
+        match outcome {
+            Some(TimelineOutcome::Seek(time)) => app.seek_playback(time),
+            Some(TimelineOutcome::TogglePlay) => app.toggle_play(),
+            Some(TimelineOutcome::Jog { time, rate }) => app.jog_playback(time, rate),
+            Some(TimelineOutcome::JogEnd(time)) => app.end_jog(time),
+            Some(TimelineOutcome::Scrub(time)) => app.scrub_to(time),
+            Some(TimelineOutcome::EditChord(index)) => edit_request = Some(index),
+            None => {}
+        }
     }
 
     // The analysis lives in `app` for persistence, so put it back after the frame.
     app.analysis = Some(analysis);
+    if view_changed {
+        app.save_analysis();
+    }
+    if let Some(index) = edit_request {
+        app.begin_chord_edit(index);
+        ui.ctx().request_repaint();
+    }
+    chord_editor(app, ui);
+    song_chords(app, ui);
 }
 
 fn missing(ui: &mut egui::Ui, title: &str, detail: &str) {
@@ -158,7 +178,8 @@ fn meta_card(ui: &mut egui::Ui, analysis: &Analysis) {
             let key = analysis
                 .key
                 .as_deref()
-                .map(key_label)
+                .map(|key| transpose_key(key, analysis.transpose))
+                .map(|key| key_label(&key))
                 .unwrap_or_else(|| "No key".to_string());
             theme::key_badge(ui, &key);
             ui.add_space(6.0);
@@ -200,6 +221,333 @@ fn key_label(key: &str) -> String {
     }
 }
 
+/// Semitones applied to displayed chord labels. Transpose moves the song;
+/// the capo then moves the shapes back down, so the shapes sound in the
+/// transposed key. The detector and the stored chords are never touched.
+fn display_shift(analysis: &Analysis) -> i32 {
+    analysis.transpose - i32::from(analysis.capo)
+}
+
+fn shown_chord(analysis: &Analysis, chord: &str) -> String {
+    transpose_chord(chord, display_shift(analysis))
+}
+
+/// Transpose and capo, grouped where the user reads the key.
+fn transpose_capo_card(ui: &mut egui::Ui, analysis: &mut Analysis) -> bool {
+    let mut changed = false;
+    theme::card(ui, |ui| {
+        ui.horizontal(|ui| {
+            theme::section(ui, "Transpose & capo");
+            if analysis.transpose != 0 || analysis.capo != 0 {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if theme::quiet_button(ui, "Reset", theme::CREAM).clicked() {
+                        analysis.transpose = 0;
+                        analysis.capo = 0;
+                        changed = true;
+                    }
+                });
+            }
+        });
+        ui.add_space(2.0);
+        let transpose = signed(analysis.transpose);
+        if let Some(delta) = stepper(
+            ui,
+            "Transpose",
+            &transpose,
+            analysis.transpose > -11,
+            analysis.transpose < 11,
+        ) {
+            analysis.transpose = (analysis.transpose + delta).clamp(-11, 11);
+            changed = true;
+        }
+        let capo = if analysis.capo == 0 {
+            "Off".to_string()
+        } else {
+            analysis.capo.to_string()
+        };
+        if let Some(delta) = stepper(ui, "Capo", &capo, analysis.capo > 0, analysis.capo < 11) {
+            analysis.capo = (i32::from(analysis.capo) + delta).clamp(0, 11) as u8;
+            changed = true;
+        }
+
+        ui.add_space(2.0);
+        ui.horizontal(|ui| {
+            let sounding = analysis
+                .key
+                .as_deref()
+                .map(|key| transpose_key(key, analysis.transpose))
+                .map(|key| key_label(&key));
+            let text = if analysis.capo > 0 {
+                match &sounding {
+                    Some(key) => format!(
+                        "Capo {}: play the shapes shown; they sound in {key}.",
+                        analysis.capo
+                    ),
+                    None => format!("Capo {}: play the shapes shown.", analysis.capo),
+                }
+            } else if analysis.transpose != 0 {
+                format!(
+                    "Chords and diagrams are {} semitone{} {}; the audio is unchanged.",
+                    analysis.transpose.abs(),
+                    if analysis.transpose.abs() == 1 {
+                        ""
+                    } else {
+                        "s"
+                    },
+                    if analysis.transpose > 0 { "up" } else { "down" }
+                )
+            } else {
+                "Chords and diagrams follow the detected key.".to_string()
+            };
+            theme::caption(ui, text);
+        });
+    });
+    changed
+}
+
+fn signed(value: i32) -> String {
+    if value == 0 {
+        "0".to_string()
+    } else {
+        format!("{value:+}")
+    }
+}
+
+/// One labelled minus/value/plus row. Returns the requested change.
+fn stepper(
+    ui: &mut egui::Ui,
+    label: &str,
+    value: &str,
+    can_decrease: bool,
+    can_increase: bool,
+) -> Option<i32> {
+    let mut delta = None;
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new(label)
+                .font(theme::medium(14.0))
+                .color(theme::INK),
+        );
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 5.0;
+            if theme::chip(ui, "+", false).clicked() && can_increase {
+                delta = Some(1);
+            }
+            let _ = theme::chip(ui, value, true);
+            if theme::chip(ui, "−", false).clicked() && can_decrease {
+                delta = Some(-1);
+            }
+        });
+    });
+    delta
+}
+
+/// The correction sheet for one detected chord. It edits the sounding label;
+/// transpose and capo remain a display choice.
+fn chord_editor(app: &mut ChordaiApp, ui: &mut egui::Ui) {
+    let Some(index) = app.editing_segment else {
+        return;
+    };
+    let Some(analysis) = app.analysis.clone() else {
+        app.editing_segment = None;
+        return;
+    };
+    let Some(segment) = analysis.segments.get(index) else {
+        app.editing_segment = None;
+        return;
+    };
+    let chord = segment.chord.clone();
+    let (start, end) = (segment.start, segment.end);
+    let shown = shown_chord(&analysis, &chord);
+    let detected = if shown == chord {
+        format!("detected {chord}")
+    } else {
+        format!("detected {chord}, shown as {shown}")
+    };
+
+    let mut apply = false;
+    let mut cancel = false;
+    theme::card(ui, |ui| {
+        theme::section(ui, "Correct this chord");
+        ui.add_space(2.0);
+        theme::caption(
+            ui,
+            format!(
+                "{}–{} · {}",
+                theme::format_time(start),
+                theme::format_time(end),
+                detected
+            ),
+        );
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            let width = (ui.available_width() - 92.0).max(110.0);
+            let field = theme::text_field(ui, &mut app.edit_text, "Chord name", width);
+            if field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)) {
+                apply = true;
+            }
+            if theme::primary_button(ui, "Save", 84.0).clicked() {
+                apply = true;
+            }
+        });
+        if let Some(error) = &app.edit_error {
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(error)
+                    .font(theme::regular(12.5))
+                    .color(egui::Color32::from_rgb(232, 156, 146)),
+            );
+        }
+        ui.add_space(6.0);
+        theme::caption(
+            ui,
+            "Type a dictionary name such as D, Bm7 or C/E. This edits the sounding chord; with a capo, type the chord you hear.",
+        );
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            theme::caption(ui, "Saved with the song.");
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if theme::quiet_button(ui, "Cancel", theme::MUTED).clicked() {
+                    cancel = true;
+                }
+            });
+        });
+    });
+
+    if cancel {
+        app.editing_segment = None;
+        app.edit_error = None;
+    } else if apply {
+        let text = app.edit_text.clone();
+        app.apply_chord_edit(index, &text);
+    }
+}
+
+/// One large diagram for the chord being studied, plus every chord in the
+/// song. Both follow transpose and capo without touching the analysis.
+fn song_chords(app: &mut ChordaiApp, ui: &mut egui::Ui) {
+    let Some(analysis) = app.analysis.clone() else {
+        return;
+    };
+    if analysis.segments.is_empty() {
+        return;
+    }
+    let mut chords: Vec<(String, String)> = Vec::new();
+    for segment in &analysis.segments {
+        let shown = shown_chord(&analysis, &segment.chord);
+        if !chords.iter().any(|(_, label)| *label == shown) {
+            chords.push((segment.chord.clone(), shown));
+        }
+    }
+    if chords.is_empty() {
+        return;
+    }
+    let selected = app
+        .song_chord
+        .clone()
+        .filter(|chord| chords.iter().any(|(original, _)| original == chord))
+        .or_else(|| {
+            current_segment(&analysis, app.cursor_time.unwrap_or(0.0))
+                .map(|segment| segment.chord.clone())
+        })
+        .unwrap_or_else(|| chords[0].0.clone());
+    let shown = shown_chord(&analysis, &selected);
+    let sounding = transpose_chord(&selected, analysis.transpose);
+    let instrument = app.instrument.clone();
+    let fingering = dictionary::fingering(&shown, &instrument);
+    let open_notes = theme::tuning_notes(&instrument);
+    let notes = dictionary::chords()
+        .iter()
+        .find(|chord| chord.name == shown)
+        .map(|chord| chord.notes.join("  "))
+        .unwrap_or_default();
+    let mut chosen: Option<String> = None;
+    let mut undo = false;
+
+    ui.add_space(10.0);
+    theme::card(ui, |ui| {
+        ui.horizontal(|ui| {
+            theme::section(ui, "Chords in this song");
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if !app.undo_chords.is_empty() && theme::chip(ui, "Undo fix", false).clicked() {
+                    undo = true;
+                }
+                theme::caption(ui, format!("{} chords", chords.len()));
+            });
+        });
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(&shown)
+                    .font(theme::light(36.0))
+                    .color(theme::CREAM),
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                theme::caption(ui, instrument_label(&instrument));
+            });
+        });
+        let detail = if analysis.capo > 0 {
+            format!(
+                "Capo {} · shape {} sounds {}{}",
+                analysis.capo,
+                shown,
+                sounding,
+                if notes.is_empty() {
+                    String::new()
+                } else {
+                    format!(" · {notes}")
+                }
+            )
+        } else if notes.is_empty() {
+            instrument_label(&instrument)
+        } else {
+            format!("{notes}  ·  {}", instrument_label(&instrument))
+        };
+        theme::caption(ui, detail);
+        ui.add_space(8.0);
+        theme::fretboard(
+            ui,
+            Vec2::new(ui.available_width(), 148.0),
+            fingering.as_ref(),
+            &open_notes,
+        );
+        ui.add_space(8.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+            for (original, label) in chords.iter().take(24) {
+                if theme::chip(ui, label, label == &shown).clicked() {
+                    chosen = Some(original.clone());
+                }
+            }
+        });
+        if fingering.is_none() {
+            ui.add_space(4.0);
+            theme::caption(
+                ui,
+                format!(
+                    "No generated {shown} shape on the {}.",
+                    instrument_label(&instrument)
+                ),
+            );
+        }
+    });
+
+    if undo {
+        app.undo_chord_edit();
+    } else if let Some(original) = chosen {
+        app.song_chord = Some(original);
+    }
+}
+
+fn instrument_label(instrument: &str) -> String {
+    let mut chars = instrument.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+        None => instrument.to_string(),
+    }
+}
+
 /// The Basic / Precise switch belongs next to the chords it changes, so it is
 /// shown on the song screen as well as in About. Switching re-analyses the song.
 fn detail_toggle(app: &mut ChordaiApp, ui: &mut egui::Ui) {
@@ -235,6 +583,8 @@ struct TimelineState<'a> {
 enum TimelineOutcome {
     /// Commit the seek: move the playhead and seek the audio to this time.
     Seek(f32),
+    /// Open the chord editor for one detected segment.
+    EditChord(usize),
     /// Toggle playback from the transport button under the canvas.
     TogglePlay,
     /// A drag while the song plays: move the playhead to `time` and let the
@@ -376,6 +726,17 @@ fn timeline(
         // Keep the detected downbeat as given: wrapping it into one beat would
         // keep the lines in place but shift which one is drawn as a bar.
         let phase = analysis.beat_phase.unwrap_or(0.0);
+        // The beat under the playhead and how far into it the audio clock is.
+        // Driving this from the cursor rather than wall time keeps the highlight
+        // on the beat the ear hears, including while scrubbing or jogging.
+        let active_beat = cursor.and_then(|time| {
+            if analysis.bpm.is_none() {
+                return None;
+            }
+            let beats = (time - phase) / beat_period;
+            let index = beats.floor() as i64;
+            (index >= 0).then(|| (index, beats - index as f32))
+        });
         if analysis.bpm.is_some() {
             let first = ((offset - phase) / beat_period).floor() as i64 - 1;
             for index in first..first + 512 {
@@ -518,6 +879,21 @@ fn timeline(
                     CornerRadius::same(4),
                     theme::CREAM.gamma_multiply(if bar { 0.12 } else { 0.05 }),
                 );
+                // The beat being heard is lit from the audio clock. Its weight
+                // crosses over to the neighbouring cell at the boundary, so the
+                // highlight arrives with the beat instead of jumping frames.
+                let weight = active_beat.map_or(0.0, |(active, progress)| {
+                    beat_highlight(index, active, progress)
+                });
+                if weight > 0.0 {
+                    painter.rect_filled(
+                        cell,
+                        CornerRadius::same(4),
+                        theme::CREAM.gamma_multiply(0.28 * weight),
+                    );
+                }
+                let active_here =
+                    weight > 0.0 && active_beat.is_some_and(|(active, _)| index == active);
                 if cell.width() < 26.0 {
                     continue;
                 }
@@ -527,17 +903,25 @@ fn timeline(
                 // Name a chord once, where it enters. Repeats stay blank so the
                 // eye only has to read the changes, not every beat of a held
                 // chord. The first cell of a scrolled-in chord is also blank;
-                // its name is on the pill above the waveform.
+                // its name is on the pill above the waveform. The active beat
+                // always shows its chord, so a held chord still reads while it
+                // is the one sounding.
                 let chord = &analysis.segments[chord_index];
-                if chord.start < time - 0.01 || chord.start >= end {
+                let starts_here = chord.start >= time - 0.01 && chord.start < end;
+                if !starts_here && !active_here {
                     continue;
                 }
+                let label = shown_chord(analysis, &chord.chord);
                 painter.text(
                     cell.center(),
                     Align2::CENTER_CENTER,
-                    &chord.chord,
+                    &label,
                     theme::medium(10.5),
-                    theme::INK.gamma_multiply(if bar { 1.0 } else { 0.72 }),
+                    if active_here {
+                        theme::INK
+                    } else {
+                        theme::INK.gamma_multiply(if bar { 1.0 } else { 0.72 })
+                    },
                 );
             }
         }
@@ -554,14 +938,20 @@ fn timeline(
         );
         painter.circle_filled(Pos2::new(playhead_x, wave.top() - 2.0), 3.0, theme::CREAM);
 
-        // A tap on the ruler is the explicit seek gesture. Taps elsewhere on
-        // the canvas do nothing, so scrolling never jumps the song by accident.
+        // A tap on a beat opens that chord for correction; a tap on the ruler
+        // seeks. Taps elsewhere do nothing, so scrolling never jumps the song
+        // by accident.
         if response.clicked()
             && let Some(position) = response.interact_pointer_pos()
-            && ruler.contains(position)
         {
             let time = offset + (position.x - inner.left()) / px_per_sec;
-            outcome = Some(TimelineOutcome::Seek(time.clamp(0.0, duration)));
+            if strip.contains(position)
+                && let Some(index) = segment_index_at(analysis, time.clamp(0.0, duration))
+            {
+                outcome = Some(TimelineOutcome::EditChord(index));
+            } else if ruler.contains(position) {
+                outcome = Some(TimelineOutcome::Seek(time.clamp(0.0, duration)));
+            }
         }
 
         // Transport under the canvas: the button sits on the left where it
@@ -627,10 +1017,11 @@ fn timeline(
                     theme::medium(9.5),
                     theme::MUTED,
                 );
+                let label = shown_chord(analysis, &segment.chord);
                 ui.painter().text(
                     Pos2::new(rect.right(), rect.bottom()),
                     Align2::RIGHT_BOTTOM,
-                    &segment.chord,
+                    &label,
                     theme::semibold(18.0),
                     theme::CREAM,
                 );
@@ -640,7 +1031,7 @@ fn timeline(
         ui.add_space(2.0);
         theme::caption(
             ui,
-            "Drag the waveform to move the song under the playhead. While it plays, the audio follows your swipe. Tap the ruler to jump.",
+            "Drag the waveform to move the song under the playhead. Tap a beat to correct its chord, or the ruler to jump.",
         );
     });
     outcome
@@ -754,6 +1145,27 @@ fn fill_quad(mesh: &mut egui::Mesh, points: [Pos2; 4], colors: [egui::Color32; 4
     mesh.add_triangle(base, base + 2, base + 3);
 }
 
+/// Highlight weight for one beat cell. The active cell eases in over the first
+/// and out over the last twelfth of the beat, handing over to its neighbour, so
+/// a beat boundary changes the lit cell without a frame-to-frame pop.
+fn beat_highlight(index: i64, active: i64, progress: f32) -> f32 {
+    const HANDOVER: f32 = 0.12;
+    if index == active {
+        smoothstep(0.0, HANDOVER, progress) * (1.0 - smoothstep(1.0 - HANDOVER, 1.0, progress))
+    } else if index == active - 1 {
+        1.0 - smoothstep(0.0, HANDOVER, progress)
+    } else if index == active + 1 {
+        smoothstep(1.0 - HANDOVER, 1.0, progress)
+    } else {
+        0.0
+    }
+}
+
+fn smoothstep(edge0: f32, edge1: f32, value: f32) -> f32 {
+    let t = ((value - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
 fn alpha(color: egui::Color32, alpha: u8) -> egui::Color32 {
     egui::Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), alpha)
 }
@@ -819,5 +1231,45 @@ mod tests {
             current_segment(&analysis, 40.0).map(|segment| segment.chord.as_str()),
             Some("G")
         );
+    }
+
+    #[test]
+    fn transpose_moves_the_song_and_the_capo_moves_the_shapes_back() {
+        let mut analysis = Analysis {
+            segments: Vec::new(),
+            transpose: 2,
+            capo: 0,
+            ..Default::default()
+        };
+        assert_eq!(shown_chord(&analysis, "C"), "D");
+        assert_eq!(shown_chord(&analysis, "Am7"), "Bm7");
+
+        // A capo two frets up makes the sounding D a C shape again.
+        analysis.capo = 2;
+        assert_eq!(shown_chord(&analysis, "C"), "C");
+        assert_eq!(shown_chord(&analysis, "G"), "G");
+
+        // Transposing a song with a capo keeps the shape interval: the shapes
+        // move with the transpose, then back down with the capo.
+        analysis.transpose = 5;
+        assert_eq!(shown_chord(&analysis, "C"), "D#");
+    }
+
+    #[test]
+    fn beat_highlight_hands_over_without_a_jump() {
+        // At the beat boundary the previous cell still carries the highlight
+        // and the new one starts from nothing.
+        assert_eq!(beat_highlight(7, 8, 0.0), 1.0);
+        assert_eq!(beat_highlight(8, 8, 0.0), 0.0);
+        // Mid-beat the active cell is at full weight and its neighbours are out.
+        assert_eq!(beat_highlight(8, 8, 0.5), 1.0);
+        assert_eq!(beat_highlight(7, 8, 0.5), 0.0);
+        assert_eq!(beat_highlight(9, 8, 0.5), 0.0);
+        // The handover is symmetric: half way through it both cells are lit
+        // equally, and just before the next boundary the next cell takes over.
+        assert!((beat_highlight(8, 8, 0.06) - 0.5).abs() < 1.0e-6);
+        assert!((beat_highlight(7, 8, 0.06) - 0.5).abs() < 1.0e-6);
+        assert_eq!(beat_highlight(8, 8, 1.0), 0.0);
+        assert_eq!(beat_highlight(9, 8, 1.0), 1.0);
     }
 }

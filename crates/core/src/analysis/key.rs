@@ -107,6 +107,41 @@ pub fn refine_key(
         root = chord.root;
     }
 
+    // A song can open on a long chord that is not its tonic (an intro on the
+    // dominant or subdominant) and then settle elsewhere. The chroma and the
+    // opening chord both point at that first chord, so the key stays wrong for
+    // the whole song. The chord the song ends on is the strongest remaining
+    // cue: arrangements almost always resolve home. Only accept it when it is
+    // sustained, materially present, and more of the song than the current
+    // tonic; a tie or a short outro chord leaves the key alone.
+    const ENDING_MIN_SECONDS: f32 = 4.0;
+    const ENDING_MIN_SHARE: f32 = 0.15;
+    const ENDING_MARGIN: f32 = 1.15;
+    let mut root_seconds = [0.0f32; 12];
+    let mut chorded_seconds = 0.0f32;
+    for segment in &segments {
+        let seconds = (segment.end - segment.start).max(0.0);
+        if let Some(chord) = Key::parse(&segment.chord) {
+            root_seconds[chord.root] += seconds;
+            chorded_seconds += seconds;
+        }
+    }
+    if chorded_seconds > 0.0
+        && let Some(ending) = segments
+            .iter()
+            .rev()
+            .find(|segment| segment.end - segment.start >= ENDING_MIN_SECONDS)
+        && let Some(ending_key) = Key::parse(&ending.chord)
+    {
+        let share = root_seconds[ending_key.root] / chorded_seconds;
+        if ending_key.root != root
+            && share >= ENDING_MIN_SHARE
+            && root_seconds[ending_key.root] >= root_seconds[root] * ENDING_MARGIN
+        {
+            root = ending_key.root;
+        }
+    }
+
     // Major or minor is the third above the tonic, not the spelling of a
     // noisy opening label: Fm has A-flat, Em has G, G#m has B. The low band
     // carries the chord's actual third; the chord histogram settles the cases

@@ -359,6 +359,8 @@ mod tests {
             beat_phase: Some(0.25),
             complexity: chordai_core::analysis::ChordComplexity::Precise,
             revision: chordai_core::theory::ANALYSIS_REVISION,
+            transpose: 0,
+            capo: 0,
             duration: 180.0,
         }
     }
@@ -469,6 +471,21 @@ mod tests {
             Vec2::new(820.0, 600.0),
             &directory.join("song-wide.ppm"),
         );
+
+        if let Some(analysis) = app.analysis.as_mut() {
+            analysis.transpose = 2;
+            analysis.capo = 2;
+        }
+        preview.capture(&mut app, phone, &directory.join("song-practice.ppm"));
+        app.editing_segment = Some(1);
+        app.edit_text = "D".to_string();
+        preview.capture(&mut app, phone, &directory.join("song-editing.ppm"));
+        app.editing_segment = None;
+        app.updater = crate::update::Updater::preview_ready(
+            "0.4.6",
+            PathBuf::from("/tmp/Chording-0.4.6.apk"),
+        );
+        preview.capture(&mut app, phone, &directory.join("update-banner.ppm"));
 
         app.cursor_time = None;
         app.analysis = None;

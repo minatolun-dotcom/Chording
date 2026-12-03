@@ -37,6 +37,13 @@ struct Settings {
 
 const SETTINGS_SCHEMA: u32 = 1;
 
+/// One user correction to a detected chord, kept so it can be undone.
+pub(crate) struct ChordEdit {
+    pub(crate) index: usize,
+    /// The chord label that was replaced.
+    pub(crate) chord: String,
+}
+
 /// Long-running work kept off the UI thread.
 pub(crate) enum Job {
     Analyse {
@@ -64,6 +71,15 @@ pub struct ChordaiApp {
     /// `None` shows every root; otherwise a label from `C` to `B`.
     pub(crate) chord_root: Option<String>,
     pub(crate) selected_chord: Option<String>,
+    /// Chord selected in the song's diagram card, stored as the detected
+    /// (sounding) label so transposing or moving the capo keeps it selected.
+    pub(crate) song_chord: Option<String>,
+    /// Segment being corrected in the chord editor, if the editor is open.
+    pub(crate) editing_segment: Option<usize>,
+    pub(crate) edit_text: String,
+    pub(crate) edit_error: Option<String>,
+    /// Corrections made this session, newest last.
+    pub(crate) undo_chords: Vec<ChordEdit>,
     pub(crate) waveform: Vec<f32>,
     /// Time the user last tapped on the chord timeline, if any.
     pub(crate) cursor_time: Option<f32>,
@@ -95,6 +111,8 @@ pub struct ChordaiApp {
     pub(crate) follow_cursor: bool,
     /// Seconds per second of glide left over after a flick of the timeline.
     pub(crate) timeline_momentum: f32,
+    /// Launch-time update check and downloaded APK.
+    pub(crate) updater: crate::update::Updater,
     /// Audio playback for the selected song.
     pub(crate) player: Player,
     #[cfg(target_os = "android")]
@@ -148,6 +166,13 @@ impl ChordaiApp {
             android_app,
         );
         app.insets_ready = ready;
+        #[cfg(target_os = "android")]
+        {
+            // Check only on Android: the installer is an Android component and
+            // desktop builds are normally run from source.
+            let updates = app.root.with_file_name("updates");
+            app.updater = crate::update::Updater::check(updates);
+        }
         app
     }
 
@@ -218,6 +243,11 @@ impl ChordaiApp {
             chord_query: String::new(),
             chord_root: None,
             selected_chord: Some("C".to_string()),
+            song_chord: None,
+            editing_segment: None,
+            edit_text: String::new(),
+            edit_error: None,
+            undo_chords: Vec::new(),
             waveform: Vec::new(),
             cursor_time: None,
             confirm_delete: None,
@@ -233,6 +263,7 @@ impl ChordaiApp {
             timeline_offset: None,
             follow_cursor: false,
             timeline_momentum: 0.0,
+            updater: crate::update::Updater::default(),
             player,
             #[cfg(target_os = "android")]
             android_app,
@@ -436,6 +467,11 @@ impl ChordaiApp {
         self.waveform.clear();
         self.cursor_time = None;
         self.confirm_delete = None;
+        self.song_chord = None;
+        self.editing_segment = None;
+        self.edit_text.clear();
+        self.edit_error = None;
+        self.undo_chords.clear();
         self.timeline_offset = None;
         self.follow_cursor = false;
         self.timeline_momentum = 0.0;
@@ -475,6 +511,7 @@ impl ChordaiApp {
             .and_then(|analysis| analysis.segments.first())
         {
             self.selected_chord = Some(first.chord.clone());
+            self.song_chord = Some(first.chord.clone());
         }
         let has_analysis = self.analysis.is_some();
         if let Some(path) = audio_path {
@@ -505,11 +542,24 @@ impl ChordaiApp {
         let (sender, receiver) = mpsc::channel();
         let id = id.to_string();
         let complexity = self.complexity;
+        // Keep the practice view across a re-analysis: it is a display choice,
+        // not part of the detection the user asked to redo.
+        let view = self
+            .analysis
+            .as_ref()
+            .map(|analysis| (analysis.transpose, analysis.capo))
+            .unwrap_or((0, 0));
+        self.editing_segment = None;
+        self.edit_text.clear();
+        self.edit_error = None;
+        self.undo_chords.clear();
         std::thread::spawn(move || {
             let result = (|| -> Result<(Analysis, Vec<f32>), String> {
                 let audio = chordai_core::audio::decode(&path)
                     .map_err(|err| format!("Could not decode audio: {err}"))?;
-                let analysis = chordai_core::analysis::analyze_with(&audio, complexity);
+                let mut analysis = chordai_core::analysis::analyze_with(&audio, complexity);
+                analysis.transpose = view.0;
+                analysis.capo = view.1;
                 let waveform = waveform_from_samples(&audio.samples);
                 Ok((analysis, waveform))
             })();
@@ -574,6 +624,14 @@ impl ChordaiApp {
                                 .first()
                                 .map(|segment| segment.chord.clone());
                         }
+                        self.song_chord = analysis
+                            .segments
+                            .first()
+                            .map(|segment| segment.chord.clone());
+                        self.editing_segment = None;
+                        self.edit_text.clear();
+                        self.edit_error = None;
+                        self.undo_chords.clear();
                         self.analysis = Some(analysis);
                         self.waveform = waveform;
                         self.cursor_time = None;
@@ -640,6 +698,91 @@ impl ChordaiApp {
         self.start_analysis(&id, path);
     }
 
+    /// Write the current analysis, including chord corrections and the
+    /// transpose/capo view, back to the library.
+    pub(crate) fn save_analysis(&mut self) {
+        let Some(id) = self.selected_id.clone() else {
+            return;
+        };
+        let Some(analysis) = self.analysis.as_ref() else {
+            return;
+        };
+        match self
+            .library
+            .as_mut()
+            .map(|library| library.set_analysis(&id, analysis))
+        {
+            Some(Ok(())) => {}
+            Some(Err(error)) => self.set_status(format!("Could not save analysis: {error}")),
+            None => self.set_status("Library is not available."),
+        }
+    }
+
+    /// Open the chord editor on a detected segment.
+    pub(crate) fn begin_chord_edit(&mut self, index: usize) {
+        let Some(segment) = self
+            .analysis
+            .as_ref()
+            .and_then(|analysis| analysis.segments.get(index))
+        else {
+            return;
+        };
+        self.editing_segment = Some(index);
+        self.edit_text = segment.chord.clone();
+        self.edit_error = None;
+    }
+
+    /// Replace one detected chord and remember the old label for undo.
+    pub(crate) fn apply_chord_edit(&mut self, index: usize, chord: &str) {
+        let chord = chord.trim();
+        if chord.is_empty() {
+            self.edit_error = Some("Type a chord name first.".to_string());
+            return;
+        }
+        if !chordai_core::dictionary::chords()
+            .iter()
+            .any(|known| known.name == chord)
+        {
+            self.edit_error = Some(format!("\"{chord}\" is not in the chord dictionary."));
+            return;
+        }
+        let Some(analysis) = self.analysis.as_mut() else {
+            return;
+        };
+        let Some(segment) = analysis.segments.get_mut(index) else {
+            return;
+        };
+        if segment.chord == chord {
+            self.editing_segment = None;
+            return;
+        }
+        let old = std::mem::replace(&mut segment.chord, chord.to_string());
+        self.undo_chords.push(ChordEdit { index, chord: old });
+        self.song_chord = Some(chord.to_string());
+        self.editing_segment = None;
+        self.edit_text.clear();
+        self.edit_error = None;
+        self.save_analysis();
+        self.set_status("Chord corrected.");
+    }
+
+    /// Restore the chord replaced by the most recent correction.
+    pub(crate) fn undo_chord_edit(&mut self) {
+        let Some(edit) = self.undo_chords.pop() else {
+            return;
+        };
+        let Some(analysis) = self.analysis.as_mut() else {
+            return;
+        };
+        let Some(segment) = analysis.segments.get_mut(edit.index) else {
+            return;
+        };
+        segment.chord = edit.chord.clone();
+        self.song_chord = Some(edit.chord);
+        self.save_analysis();
+        self.set_status("Chord correction undone.");
+    }
+
     /// Pick up files the Android picker copied after the app resumed.
     ///
     /// The check is throttled because it runs from inside a UI frame.
@@ -697,6 +840,11 @@ impl ChordaiApp {
                     self.analysis = None;
                     self.waveform.clear();
                     self.cursor_time = None;
+                    self.song_chord = None;
+                    self.editing_segment = None;
+                    self.edit_text.clear();
+                    self.edit_error = None;
+                    self.undo_chords.clear();
                 }
                 self.confirm_delete = None;
                 self.set_status("Song deleted.");
@@ -719,6 +867,12 @@ impl ChordaiApp {
     pub(crate) fn draw(&mut self, ui: &mut egui::Ui) {
         self.refresh_insets();
         self.poll_jobs();
+        if self.updater.poll() {
+            ui.ctx().request_repaint();
+        }
+        if self.updater.is_downloading() {
+            ui.ctx().request_repaint_after(Duration::from_millis(250));
+        }
         // One platform-clock read per frame at most; the rest is extrapolated.
         self.player.tick();
         if self.screen == Screen::Analysis {
@@ -759,6 +913,10 @@ impl ChordaiApp {
                 )
                 .show(ui, |ui| ui::bottom_nav(self, ui));
         }
+
+        // Between the navigation and the content: an update prompt must never
+        // cover the transport controls.
+        ui::update_banner(self, ui);
 
         egui::Panel::top("app_bar")
             .exact_size(theme::APP_BAR + self.insets.top)
@@ -813,6 +971,35 @@ impl ChordaiApp {
                         ui.add_space(24.0);
                     });
             });
+    }
+
+    /// Open Android's installer for the downloaded APK.
+    pub(crate) fn install_update(&mut self) {
+        let Some(path) = self.updater.apk_path().map(Path::to_path_buf) else {
+            self.updater
+                .set_notice("The update has not finished downloading.");
+            return;
+        };
+        #[cfg(target_os = "android")]
+        {
+            let Some(app) = self.android_app.as_ref() else {
+                self.updater.set_notice("Android is not available.");
+                return;
+            };
+            match crate::android::install_apk(app, &path) {
+                Ok(()) => self.updater.set_notice("Opening the Android installer…"),
+                Err(reason) if reason == "permission" => self
+                    .updater
+                    .set_notice("Allow installs from Chording, then tap Install again."),
+                Err(reason) => self.updater.set_notice(reason),
+            }
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            let _ = path;
+            self.updater
+                .set_notice("Installing is only available in the Android build.");
+        }
     }
 }
 
@@ -1102,6 +1289,79 @@ mod tests {
     }
 
     #[test]
+    fn a_chord_correction_persists_and_can_be_undone() {
+        let root = std::env::temp_dir().join(format!(
+            "chordai-edit-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&root).expect("library dir");
+        std::fs::write(root.join("song.mp3"), b"RIFF").expect("song source");
+        let mut app = ChordaiApp::with_root(root.clone(), Insets::default());
+        let id = app
+            .library
+            .as_mut()
+            .expect("library")
+            .add("Song", &root.join("song.mp3"), "local")
+            .expect("entry");
+        app.selected_id = Some(id.clone());
+        app.analysis = Some(Analysis {
+            segments: vec![
+                ChordSegment {
+                    start: 0.0,
+                    end: 12.0,
+                    chord: "C".into(),
+                    confidence: 0.9,
+                },
+                ChordSegment {
+                    start: 12.0,
+                    end: 24.0,
+                    chord: "G".into(),
+                    confidence: 0.8,
+                },
+            ],
+            key: Some("C".into()),
+            bpm: Some(90.0),
+            beat_phase: Some(0.0),
+            complexity: ChordComplexity::Basic,
+            revision: ANALYSIS_REVISION,
+            transpose: 2,
+            capo: 1,
+            duration: 24.0,
+        });
+        app.save_analysis();
+
+        app.begin_chord_edit(0);
+        assert_eq!(app.edit_text, "C");
+        app.apply_chord_edit(0, "D");
+        assert_eq!(app.analysis.as_ref().unwrap().segments[0].chord, "D");
+        assert_eq!(app.undo_chords.len(), 1);
+        assert!(app.editing_segment.is_none());
+
+        let mut reopened = ChordaiApp::with_root(root.clone(), Insets::default());
+        reopened.select_entry(&id);
+        let stored = reopened.analysis.as_ref().expect("stored analysis");
+        assert_eq!(stored.segments[0].chord, "D");
+        assert_eq!(stored.transpose, 2);
+        assert_eq!(stored.capo, 1);
+
+        app.undo_chord_edit();
+        assert_eq!(app.analysis.as_ref().unwrap().segments[0].chord, "C");
+        let mut reopened = ChordaiApp::with_root(root.clone(), Insets::default());
+        reopened.select_entry(&id);
+        assert_eq!(
+            reopened.analysis.as_ref().unwrap().segments[0].chord,
+            "C",
+            "undo must be written back, not only shown"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn segments_to_rows_formats_time_and_labels() {
         let analysis = Analysis {
             segments: vec![
@@ -1213,6 +1473,8 @@ mod tests {
             beat_phase: Some(0.0),
             complexity: ChordComplexity::Precise,
             revision: ANALYSIS_REVISION,
+            transpose: 0,
+            capo: 0,
             duration: 180.0,
         });
         app.waveform = (0..600)
@@ -1221,6 +1483,17 @@ mod tests {
         app.cursor_time = Some(42.0);
         app.screen = Screen::Analysis;
         draw(&mut app);
+        draw(&mut app);
+
+        // The chord editor and the practice view are separate surfaces; both
+        // must lay out without a panic on the phone-sized viewport.
+        if let Some(analysis) = app.analysis.as_mut() {
+            analysis.transpose = 3;
+            analysis.capo = 2;
+        }
+        draw(&mut app);
+        app.editing_segment = Some(1);
+        app.edit_text = "D".to_string();
         draw(&mut app);
 
         let _ = std::fs::remove_dir_all(&root);

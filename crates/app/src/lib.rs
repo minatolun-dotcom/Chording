@@ -2,6 +2,7 @@ pub mod android;
 pub mod app;
 pub mod player;
 pub mod ui;
+pub mod update;
 
 #[cfg(test)]
 mod preview;

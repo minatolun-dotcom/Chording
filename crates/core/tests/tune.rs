@@ -580,6 +580,29 @@ fn key_does_not_slide_to_the_dominant() {
     assert_eq!(analysis.key.as_deref(), Some("B"));
 }
 
+/// A long intro on the dominant must not become the key. This is the shape of
+/// a worship song that starts on A for several bars before settling into D:
+/// the chroma and the opening chord both say A, while the song ends on D and
+/// spends most of its time there.
+#[test]
+fn a_long_intro_on_the_dominant_does_not_become_the_key() {
+    let arrangement = [
+        ("A", 24),
+        ("D", 32),
+        ("G", 8),
+        ("Bm", 8),
+        ("A", 4),
+        ("D", 8),
+    ];
+    let analysis = analyze(&mix(&arrangement, 96.0));
+    assert_eq!(
+        analysis.key.as_deref(),
+        Some("D"),
+        "the intro key won; chords were {:?}",
+        analysis.segments
+    );
+}
+
 #[test]
 #[ignore = "measurement harness, run with --ignored --nocapture"]
 fn tune_chord_rhythm() {
