@@ -6,7 +6,6 @@ use chordai_core::analysis::ChordComplexity;
 use chordai_core::library::Library;
 use chordai_core::theory::{ANALYSIS_REVISION, Analysis};
 use eframe::egui;
-use serde::{Deserialize, Serialize};
 
 #[cfg(target_os = "android")]
 use winit::platform::android::activity::AndroidApp;
@@ -20,22 +19,12 @@ use crate::ui::theme;
 pub(crate) enum Screen {
     Library,
     Analysis,
-    Dictionary,
-    About,
+    Tuner,
 }
 
-/// Small, user-controlled settings stored next to the library.
-#[derive(Debug, Default, Serialize, Deserialize)]
-struct Settings {
-    #[serde(default)]
-    complexity: ChordComplexity,
-    /// Settings written before this field existed default to 0. Version 1 made
-    /// plain triads the default, so an old file is migrated to `Basic` once.
-    #[serde(default)]
-    schema: u32,
-}
-
-const SETTINGS_SCHEMA: u32 = 1;
+/// Chord vocabulary every analysis uses. The old Basic/Precise switch lived in
+/// Settings; the plain triads remain the one the app always ships with.
+const CHORD_DETAIL: ChordComplexity = ChordComplexity::Basic;
 
 /// Where an imported song has got to. The fetch and the analysis that follows
 /// it are one job to the user, so the overlay reports them as one.
@@ -126,11 +115,6 @@ pub struct ChordaiApp {
     pub(crate) history_open: bool,
     /// The add-from-a-link overlay; the file picker is opened directly.
     pub(crate) link_open: bool,
-    pub(crate) instrument: String,
-    pub(crate) chord_query: String,
-    /// `None` shows every root; otherwise a label from `C` to `B`.
-    pub(crate) chord_root: Option<String>,
-    pub(crate) selected_chord: Option<String>,
     /// Segment being corrected in the chord editor, if the editor is open.
     pub(crate) editing_segment: Option<usize>,
     pub(crate) edit_text: String,
@@ -149,8 +133,8 @@ pub struct ChordaiApp {
     /// are still the startup fallback.
     pub(crate) insets_ready: bool,
     pub(crate) jobs: Vec<Job>,
-    /// Chord detail used for new analyses and when re-analysing.
-    pub(crate) complexity: ChordComplexity,
+    /// Microphone and the last note heard by the tuner.
+    pub(crate) tuner: crate::tuner::Tuner,
     /// True while a waveform drag is driving playback, so the playhead follows
     /// the finger instead of the audio clock.
     pub(crate) jogging: bool,
@@ -168,11 +152,6 @@ pub struct ChordaiApp {
     pub(crate) follow_cursor: bool,
     /// Seconds per second of glide left over after a flick of the timeline.
     pub(crate) timeline_momentum: f32,
-    /// Launch-time update check and downloaded APK.
-    pub(crate) updater: crate::update::Updater,
-    /// Result of the asynchronous installer launch, polled from `draw`.
-    #[cfg(target_os = "android")]
-    pub(crate) install_rx: Option<Receiver<Result<(), String>>>,
     /// Audio playback for the selected song.
     pub(crate) player: Player,
     #[cfg(target_os = "android")]
@@ -208,6 +187,13 @@ impl ChordaiApp {
 
         // `onCreate` runs before the decor view is attached, so the first read
         // can fail. Start with safe padding and retry from `draw` later.
+        // The tuner's microphone calls are posted back to the activity later,
+        // so keep a handle before the app owns its copy.
+        #[cfg(target_os = "android")]
+        if let Some(app) = android_app.as_ref() {
+            crate::android::remember_app(app);
+        }
+
         let (initial, ready) = match insets {
             Some(insets) => (insets, true),
             None => (
@@ -226,13 +212,9 @@ impl ChordaiApp {
             android_app,
         );
         app.insets_ready = ready;
-        #[cfg(target_os = "android")]
-        {
-            // Check only on Android: the installer is an Android component and
-            // desktop builds are normally run from source.
-            let updates = app.root.with_file_name("updates");
-            app.updater = crate::update::Updater::check(updates);
-        }
+        // A permission granted in an earlier session should not need a tap.
+        crate::android::refresh_mic_permission();
+        app.tuner.mic = crate::android::mic_permission();
         app
     }
 
@@ -275,19 +257,6 @@ impl ChordaiApp {
                 None
             }
         };
-        let complexity = std::fs::read_to_string(root.join("settings.json"))
-            .ok()
-            .and_then(|text| serde_json::from_str::<Settings>(&text).ok())
-            .map(|settings| {
-                if settings.schema < SETTINGS_SCHEMA {
-                    // The old file only ever stored the default, so it cannot
-                    // express a deliberate choice of compound labels.
-                    ChordComplexity::Basic
-                } else {
-                    settings.complexity
-                }
-            })
-            .unwrap_or_default();
         #[cfg(target_os = "android")]
         let player = Player::new(android_app.clone());
         #[cfg(not(target_os = "android"))]
@@ -304,10 +273,6 @@ impl ChordaiApp {
             import: None,
             history_open: false,
             link_open: false,
-            instrument: "guitar".to_string(),
-            chord_query: String::new(),
-            chord_root: None,
-            selected_chord: Some("C".to_string()),
             editing_segment: None,
             edit_text: String::new(),
             edit_error: None,
@@ -319,7 +284,7 @@ impl ChordaiApp {
             insets,
             insets_ready: true,
             jobs: Vec::new(),
-            complexity,
+            tuner: crate::tuner::Tuner::new(),
             jogging: false,
             jog_seek_at: None,
             jog_rate: 1.0,
@@ -327,9 +292,6 @@ impl ChordaiApp {
             timeline_offset: None,
             follow_cursor: false,
             timeline_momentum: 0.0,
-            updater: crate::update::Updater::default(),
-            #[cfg(target_os = "android")]
-            install_rx: None,
             player,
             #[cfg(target_os = "android")]
             android_app,
@@ -342,33 +304,10 @@ impl ChordaiApp {
         log::info!("{}", message.into());
     }
 
-    fn settings_path(&self) -> PathBuf {
-        self.root.join("settings.json")
-    }
-
-    pub(crate) fn set_complexity(&mut self, complexity: ChordComplexity) {
-        if self.complexity == complexity {
-            return;
-        }
-        self.complexity = complexity;
-        let settings = Settings {
-            complexity,
-            schema: SETTINGS_SCHEMA,
-        };
-        let saved = serde_json::to_string_pretty(&settings)
-            .map_err(|error| error.to_string())
-            .and_then(|text| std::fs::write(self.settings_path(), text).map_err(|e| e.to_string()));
-        if let Err(error) = saved {
-            self.set_status(format!("Could not save settings: {error}"));
-            return;
-        }
-        self.set_status(format!("Chord detail: {}.", complexity.label()));
-        // Re-analyse even if the first pass is still running: that job was
-        // started with the old vocabulary and must not be allowed to finish
-        // over the new one.
-        if self.selected_id.is_some() {
-            self.reanalyse();
-        }
+    /// Show Android's microphone prompt from the tuner.
+    pub(crate) fn request_microphone(&mut self) {
+        crate::android::request_mic();
+        self.tuner.mic = crate::android::MicPermission::Unknown;
     }
 
     fn entry_ids(&self) -> Vec<String> {
@@ -593,16 +532,9 @@ impl ChordaiApp {
         // detector must not be shown as if it came from this build. Dropping
         // it here makes the song re-analyse on open, with no extra tap.
         if self.analysis.as_ref().is_some_and(|analysis| {
-            analysis.complexity != self.complexity || analysis.revision != ANALYSIS_REVISION
+            analysis.complexity != CHORD_DETAIL || analysis.revision != ANALYSIS_REVISION
         }) {
             self.analysis = None;
-        }
-        if let Some(first) = self
-            .analysis
-            .as_ref()
-            .and_then(|analysis| analysis.segments.first())
-        {
-            self.selected_chord = Some(first.chord.clone());
         }
         let has_analysis = self.analysis.is_some();
         if let Some(path) = audio_path {
@@ -632,7 +564,7 @@ impl ChordaiApp {
     pub(crate) fn start_analysis(&mut self, id: &str, path: PathBuf) {
         let (sender, receiver) = mpsc::channel();
         let id = id.to_string();
-        let complexity = self.complexity;
+        let complexity = CHORD_DETAIL;
         // Keep the practice view across a re-analysis: it is a display choice,
         // not part of the detection the user asked to redo.
         let view = self
@@ -718,22 +650,6 @@ impl ChordaiApp {
                         }
                         if !selected {
                             continue;
-                        }
-                        let selected_is_present = self
-                            .selected_chord
-                            .as_deref()
-                            .map(|selected| {
-                                analysis
-                                    .segments
-                                    .iter()
-                                    .any(|segment| segment.chord == selected)
-                            })
-                            .unwrap_or(false);
-                        if !selected_is_present {
-                            self.selected_chord = analysis
-                                .segments
-                                .first()
-                                .map(|segment| segment.chord.clone());
                         }
                         self.editing_segment = None;
                         self.edit_text.clear();
@@ -1030,27 +946,12 @@ impl ChordaiApp {
         }
         self.refresh_insets();
         self.poll_jobs();
-        #[cfg(target_os = "android")]
-        self.poll_install();
-        if self.updater.poll() {
-            ui.ctx().request_repaint();
-        }
-        #[cfg(target_os = "android")]
-        if self.install_rx.is_some() {
-            ui.ctx().request_repaint_after(Duration::from_millis(120));
-        }
-        // A freshly downloaded APK is staged right away: the session copy is
-        // what used to make tapping Install feel slow.
-        if let Some(path) = self.updater.take_prepare_request() {
-            #[cfg(target_os = "android")]
-            if let Some(app) = self.android_app.as_ref() {
-                crate::android::prepare_apk(app, &path);
-            }
-            #[cfg(not(target_os = "android"))]
-            let _ = path;
-        }
-        if self.updater.is_checking() {
-            ui.ctx().request_repaint_after(Duration::from_millis(250));
+        // The tuner listens only while its page is open, so the microphone is
+        // released the moment the player leaves the tab.
+        if self.screen == Screen::Tuner {
+            self.tuner.tick(ui.ctx());
+        } else {
+            self.tuner.stop();
         }
         // One platform-clock read per frame at most; the rest is extrapolated.
         self.player.tick();
@@ -1066,10 +967,7 @@ impl ChordaiApp {
         } else if self.is_busy() || self.waveform_pending() {
             ui.ctx().request_repaint_after(Duration::from_millis(120));
         }
-        let show_nav = matches!(
-            self.screen,
-            Screen::Library | Screen::Dictionary | Screen::About
-        );
+        let show_nav = matches!(self.screen, Screen::Library | Screen::Tuner);
         let left_margin = theme::edge_margin(self.insets.left);
         let right_margin = theme::edge_margin(self.insets.right);
 
@@ -1132,8 +1030,7 @@ impl ChordaiApp {
                 let id = match self.screen {
                     Screen::Library => "library_scroll",
                     Screen::Analysis => "analysis_scroll",
-                    Screen::Dictionary => "dictionary_scroll",
-                    Screen::About => "about_scroll",
+                    Screen::Tuner => "tuner_scroll",
                 };
                 // The home page is one fixed page: it never scrolls as a
                 // whole, so the title and import card stay put and the song
@@ -1151,12 +1048,11 @@ impl ChordaiApp {
                     .show(ui, |ui| {
                         theme::centered(ui, |ui| match self.screen {
                             Screen::Analysis => ui::analysis::show(self, ui),
-                            Screen::Dictionary => ui::dictionary::show(self, ui),
-                            Screen::About => ui::about(self, ui),
+                            Screen::Tuner => ui::tuner::show(self, ui),
                             Screen::Library => {}
                         });
                         // The song page is designed to end inside one screen;
-                        // the other pages keep room under their last card.
+                        // the tuner keeps its needle centred on the page.
                         ui.add_space(if self.screen == Screen::Analysis {
                             8.0
                         } else {
@@ -1164,10 +1060,6 @@ impl ChordaiApp {
                         });
                     });
             });
-
-        // Floating above everything, clear of the navigation and the transport
-        // controls: the update card must never shrink the page or cover a tap.
-        ui::update_popup(self, ui);
 
         // Declare the new state only after the frame has drawn it: a screen
         // opened inside this frame (a selected song) must answer back before
@@ -1183,67 +1075,6 @@ impl ChordaiApp {
             || self.link_open
             || self.editing_segment.is_some()
             || self.screen != Screen::Library
-    }
-
-    /// Open Android's installer for the downloaded APK.
-    pub(crate) fn install_update(&mut self) {
-        let Some(path) = self.updater.apk_path().map(Path::to_path_buf) else {
-            self.updater
-                .set_notice("The update has not finished downloading.");
-            return;
-        };
-        #[cfg(target_os = "android")]
-        {
-            // The Java call only starts the installer; it is answered on the
-            // update card's next frame, so a tap never blocks the UI.
-            if self.install_rx.is_some() {
-                return;
-            }
-            let Some(app) = self.android_app.as_ref() else {
-                self.updater.set_notice("Android is not available.");
-                return;
-            };
-            match crate::android::install_apk(app, &path) {
-                Ok(receiver) => {
-                    self.install_rx = Some(receiver);
-                    self.updater.set_notice("Opening the Android installer…");
-                }
-                Err(reason) => self.updater.set_notice(reason),
-            }
-        }
-        #[cfg(not(target_os = "android"))]
-        {
-            let _ = path;
-            self.updater
-                .set_notice("Installing is only available in the Android build.");
-        }
-    }
-
-    /// Collect the installer's answer without waiting for it. `permission`
-    /// means Android needs the "install unknown apps" toggle first.
-    #[cfg(target_os = "android")]
-    fn poll_install(&mut self) {
-        let Some(receiver) = &self.install_rx else {
-            return;
-        };
-        match receiver.try_recv() {
-            Ok(Ok(())) => self.install_rx = None,
-            Ok(Err(reason)) => {
-                self.install_rx = None;
-                if reason == "permission" {
-                    self.updater
-                        .set_notice("Allow installs from Chording, then tap Install again.");
-                } else {
-                    self.updater.set_notice(reason);
-                }
-            }
-            Err(TryRecvError::Empty) => {}
-            Err(TryRecvError::Disconnected) => {
-                self.install_rx = None;
-                self.updater
-                    .set_notice("The installer did not respond. Tap Install again.");
-            }
-        }
     }
 }
 
@@ -1345,26 +1176,6 @@ mod tests {
     }
 
     #[test]
-    fn settings_survive_a_reopen() {
-        let root = std::env::temp_dir().join(format!(
-            "chordai-settings-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|duration| duration.as_nanos())
-                .unwrap_or(0)
-        ));
-        std::fs::create_dir_all(&root).expect("settings dir");
-        std::fs::write(root.join("settings.json"), r#"{"complexity":"Basic"}"#)
-            .expect("settings file");
-
-        let app = ChordaiApp::with_root(root.clone(), Insets::default());
-        assert_eq!(app.complexity, ChordComplexity::Basic);
-
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
     fn a_new_import_opens_the_last_added_song() {
         let root = std::env::temp_dir().join(format!(
             "chordai-import-{}-{}",
@@ -1404,84 +1215,6 @@ mod tests {
         app.open_newest_import(&[first]);
         assert_eq!(app.selected_id.as_deref(), Some(last.as_str()));
         assert_eq!(app.screen, Screen::Analysis);
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn switching_complexity_reanalyses_the_open_song() {
-        let root = std::env::temp_dir().join(format!(
-            "chordai-switch-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|duration| duration.as_nanos())
-                .unwrap_or(0)
-        ));
-        std::fs::create_dir_all(&root).expect("library dir");
-        std::fs::write(root.join("song.mp3"), b"RIFF").expect("song source");
-        let mut app = ChordaiApp::with_root(root.clone(), Insets::default());
-        let id = app
-            .library
-            .as_mut()
-            .expect("library")
-            .add("Song", &root.join("song.mp3"), "local")
-            .expect("entry");
-        app.selected_id = Some(id);
-        app.analysis = Some(Analysis {
-            segments: Vec::new(),
-            complexity: ChordComplexity::Basic,
-            duration: 10.0,
-            ..Default::default()
-        });
-
-        app.set_complexity(ChordComplexity::Precise);
-        assert_eq!(app.complexity, ChordComplexity::Precise);
-        assert_eq!(app.jobs.len(), 1);
-        assert!(matches!(app.jobs[0], Job::Analyse { .. }));
-        assert!(root.join("settings.json").exists());
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn cached_analysis_from_the_other_complexity_is_discarded() {
-        let root = std::env::temp_dir().join(format!(
-            "chordai-cache-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|duration| duration.as_nanos())
-                .unwrap_or(0)
-        ));
-        std::fs::create_dir_all(&root).expect("library dir");
-        std::fs::write(root.join("settings.json"), r#"{"complexity":"Basic"}"#)
-            .expect("settings file");
-        std::fs::write(root.join("song.mp3"), b"RIFF").expect("song source");
-        let mut app = ChordaiApp::with_root(root.clone(), Insets::default());
-        assert_eq!(app.complexity, ChordComplexity::Basic);
-
-        let id = app
-            .library
-            .as_mut()
-            .expect("library")
-            .add("Song", &root.join("song.mp3"), "local")
-            .expect("entry");
-        let stored = Analysis {
-            segments: Vec::new(),
-            complexity: ChordComplexity::Precise,
-            duration: 10.0,
-            ..Default::default()
-        };
-        app.library
-            .as_mut()
-            .expect("library")
-            .set_analysis(&id, &stored)
-            .expect("cached analysis");
-
-        app.select_entry(&id);
-        assert!(
-            app.analysis.is_none(),
-            "a Precise timeline must not be shown as Basic"
-        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -1700,13 +1433,7 @@ mod tests {
         draw(&mut app);
         assert_eq!(app.library.as_ref().unwrap().entries().len(), 1);
 
-        app.screen = Screen::Dictionary;
-        draw(&mut app);
-        app.chord_query = "maj7".to_string();
-        app.chord_root = Some("C".to_string());
-        draw(&mut app);
-
-        app.screen = Screen::About;
+        app.screen = Screen::Tuner;
         draw(&mut app);
 
         app.selected_id = Some(id);

@@ -40,37 +40,6 @@ impl Preview {
         }
     }
 
-    /// Send a full press/release tap at `pos` and settle one frame after it.
-    pub(crate) fn tap(&mut self, app: &mut ChordaiApp, logical: Vec2, pos: Pos2) {
-        // Settle the anchored area first: an Area registers its hit rect one
-        // frame after it moves, so a press in that frame would be missed.
-        for _ in 0..3 {
-            self.run(app, logical);
-        }
-        let button = egui::PointerButton::Primary;
-        self.run_events(app, logical, vec![egui::Event::PointerMoved(pos)]);
-        self.run_events(
-            app,
-            logical,
-            vec![egui::Event::PointerButton {
-                pos,
-                button,
-                pressed: true,
-                modifiers: egui::Modifiers::default(),
-            }],
-        );
-        self.run_events(
-            app,
-            logical,
-            vec![egui::Event::PointerButton {
-                pos,
-                button,
-                pressed: false,
-                modifiers: egui::Modifiers::default(),
-            }],
-        );
-    }
-
     /// Run the UI several times so the font atlas and scroll areas settle, then
     /// write a PPM of the last frame.
     pub(crate) fn capture(&mut self, app: &mut ChordaiApp, logical: Vec2, path: &Path) {
@@ -547,24 +516,33 @@ mod tests {
         app.search.unfreeze();
         app.song_query.clear();
 
-        app.screen = Screen::Dictionary;
-        preview.capture(&mut app, phone, &directory.join("chords.ppm"));
+        app.screen = Screen::Tuner;
+        app.tuner.mic = crate::android::MicPermission::Granted;
+        app.tuner.reading = Some(chordai_core::tuner::Reading {
+            string: 1,
+            cents: 6.0,
+            frequency: 111.0,
+            clarity: 0.9,
+        });
+        app.tuner.frozen = true;
+        preview.capture(&mut app, phone, &directory.join("tuner.ppm"));
         preview.capture(
             &mut app,
             Vec2::new(320.0, 640.0),
-            &directory.join("chords-small.ppm"),
+            &directory.join("tuner-small.ppm"),
         );
-        app.chord_root = Some("B".to_string());
-        app.chord_query = "m7".to_string();
-        preview.capture(&mut app, phone, &directory.join("chords-filtered.ppm"));
-
-        app.screen = Screen::About;
-        preview.capture(&mut app, phone, &directory.join("settings.ppm"));
-        preview.capture(
-            &mut app,
-            Vec2::new(390.0, 1700.0),
-            &directory.join("settings-tall.ppm"),
-        );
+        app.tuner.reading = Some(chordai_core::tuner::Reading {
+            string: 5,
+            cents: 0.0,
+            frequency: 329.628,
+            clarity: 0.95,
+        });
+        preview.capture(&mut app, phone, &directory.join("tuner-in-tune.ppm"));
+        app.tuner.mic = crate::android::MicPermission::Unknown;
+        app.tuner.reading = None;
+        preview.capture(&mut app, phone, &directory.join("tuner-prompt.ppm"));
+        app.tuner.mic = crate::android::MicPermission::Denied;
+        preview.capture(&mut app, phone, &directory.join("tuner-denied.ppm"));
 
         app.screen = Screen::Analysis;
         app.selected_id = Some(id);
@@ -619,96 +597,10 @@ mod tests {
         app.edit_text = "D".to_string();
         preview.capture(&mut app, phone, &directory.join("song-editing.ppm"));
         app.editing_segment = None;
-        app.updater = crate::update::Updater::preview(crate::update::Status::Downloading {
-            version: "0.4.10".to_string(),
-            received: 7_300_000,
-            total: Some(15_692_741),
-        });
-        preview.capture(&mut app, phone, &directory.join("update-minimized.ppm"));
-        preview.capture(
-            &mut app,
-            Vec2::new(320.0, 640.0),
-            &directory.join("update-minimized-small.ppm"),
-        );
-        app.updater.toggle_expanded();
-        preview.capture(&mut app, phone, &directory.join("update-expanded.ppm"));
-        preview.capture(
-            &mut app,
-            Vec2::new(320.0, 640.0),
-            &directory.join("update-expanded-small.ppm"),
-        );
-        app.updater.toggle_expanded();
-        app.updater = crate::update::Updater::preview(crate::update::Status::Ready {
-            version: "0.4.10".to_string(),
-        });
-        preview.capture(&mut app, phone, &directory.join("update-ready.ppm"));
-        preview.capture(
-            &mut app,
-            Vec2::new(320.0, 640.0),
-            &directory.join("update-ready-small.ppm"),
-        );
-        app.updater.toggle_expanded();
-        preview.capture(
-            &mut app,
-            phone,
-            &directory.join("update-ready-expanded.ppm"),
-        );
-        app.updater.toggle_expanded();
-        app.updater = crate::update::Updater::preview(crate::update::Status::Failed {
-            message: "The download stopped early at 7.3 MB. Tap Resume to continue.".to_string(),
-        });
-        preview.capture(&mut app, phone, &directory.join("update-failed.ppm"));
-        preview.capture(
-            &mut app,
-            Vec2::new(320.0, 640.0),
-            &directory.join("update-failed-small.ppm"),
-        );
-
         app.cursor_time = None;
         app.analysis = None;
         preview.capture(&mut app, phone, &directory.join("song-empty.ppm"));
 
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn update_pill_taps_reach_its_actions() {
-        let root = std::env::temp_dir().join(format!(
-            "chordai-update-tap-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|duration| duration.as_nanos())
-                .unwrap_or(0)
-        ));
-        std::fs::create_dir_all(&root).expect("test root");
-        let mut app = ChordaiApp::with_root(root.clone(), Insets::default());
-        let mut preview = Preview::new(1.0, 1);
-        let screen = Vec2::new(390.0, 844.0);
-        let bottom = app.insets.bottom + theme::NAV_HEIGHT + 14.0;
-        let row_y = screen.y - bottom - 18.0;
-
-        // The Install chip is on the right of the collapsed row. On desktop it
-        // reports that installing is Android-only, which proves the tap ran.
-        app.updater = crate::update::Updater::preview(crate::update::Status::Ready {
-            version: "0.4.13".to_string(),
-        });
-        preview.tap(&mut app, screen, Pos2::new(screen.x * 0.5 + 62.0, row_y));
-        let notice = app.updater.notice().unwrap_or_default().to_string();
-        assert!(
-            notice.contains("Android build"),
-            "tapping Install should run its action, got {notice:?}"
-        );
-
-        // The label sits left of the chip and opens the notes.
-        app.updater = crate::update::Updater::preview(crate::update::Status::Ready {
-            version: "0.4.13".to_string(),
-        });
-        preview.tap(&mut app, screen, Pos2::new(screen.x * 0.5 - 40.0, row_y));
-        assert!(
-            app.updater.is_expanded(),
-            "the pill label must accept a tap"
-        );
         let _ = std::fs::remove_dir_all(&root);
     }
 }

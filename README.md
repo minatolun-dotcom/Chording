@@ -3,8 +3,8 @@
 A forkable, all-Rust re-creation of the [Chordai](https://chordai.net) Android app.
 It imports audio, detects a chord timeline plus key and BPM, and shows chord
 diagrams from a bundled dictionary. The UI runs on `eframe`/`egui`; every line of
-application logic is Rust except one Java `ImportActivity` that opens Android's
-Storage Access Framework picker.
+application logic is Rust except a few small Java helpers for Android's file
+picker, audio playback and microphone capture.
 
 The reference APK (`Chordai.apk`) is only used as a source for data files and
 behaviour. Nothing from it is loaded at runtime.
@@ -18,20 +18,17 @@ behaviour. Nothing from it is loaded at runtime.
 - Transpose and capo on the song screen; chord names and diagrams change
   without re-analysing the audio
 - Tap a beat to correct its chord, saved with the song, with undo
-- Basic/Precise chord detail switch on the song screen, using the reference
-  app's basic chord list; switching re-analyses the song immediately
-- Chord dictionary with generated guitar/other fingerings and fretboard diagrams
+- Generated guitar fingerings and fretboard diagrams for the previous, current
+  and next chord, using the reference app's basic chord list
 - URL import: direct audio URLs, YouTube, and SoundCloud
 - Local and downloaded audio in MP3, M4A/AAC, WAV, FLAC, OGG and AIFF
 - Android file picker (SAF) and a desktop file picker
-- In-app Android updates: the latest release is checked automatically at
-  launch, a small floating card shows progress and stays minimized until
-  tapped, and downloads resume after a failure or an app restart. A finished
-  APK is cached and reused, and is staged into an install session right away,
-  so Install opens the system installer without a copy wait
+- A guitar tuner: the microphone hears the string, the dial shows how many
+  cents it is sharp or flat, and the six standard-tuning strings light up as
+  they are played
 - A persistent library (`library.json`, `audio/`, `analyses/`)
 - A dark navy / cream mobile UI modelled on Chordai: bottom tabs, a waveform
-  timeline with cream chord pills, and a searchable chord grid. Figtree is
+  timeline with cream chord pills, and a tuner dial. Figtree is
   bundled, so the typography does not depend on system fonts.
 
 ## Look and feel
@@ -43,17 +40,16 @@ The app is designed as a phone app first:
 - **Song** - a borderless page that fits one phone screen: key, tempo with a
   one-BPM trim and Reset, and length, with the progression in roman numerals
   underneath. The key badge follows transpose and capo, so it always agrees with
-  the chord names. Transpose, capo and the Basic/Precise switch each take an
-  equal third of one row; then a horizontally scrolling, beat-width timeline
+  the chord names. Transpose and capo each take half of one row; then a
+  horizontally scrolling, beat-width timeline
   with chord names at their entry point, an optional beat grid and a playhead,
   icon media controls and a draggable seek bar. Dragging the waveform jogs
   playback; tapping a beat opens the chord correction sheet. Three compact
   guitar diagrams below the timeline share one baseline and show the previous,
   current and next chord as playback moves.
-- **Chords** - search, a five-way instrument switch (guitar, bass, uke,
-  mandolin, banjo), root chips, one large fretboard card, and a chord grid.
-- **Settings** - library count and storage path, inbox rescan, Basic/Precise
-  chord detail, and an explanation of the on-device analysis.
+- **Tuner** - a needle across a cents scale, the note being heard, and the six
+  open strings. The microphone is opened only while the page is visible, and
+  Android's RECORD_AUDIO permission is requested the first time it is needed.
 
 Navigation is a bottom bar with an active pill. The bar is hidden on the song
 screen, which uses a back arrow and a Re-analyse action instead. The Android
@@ -62,7 +58,6 @@ handles Android 15 edge-to-edge insets from Rust.
 
 ## What was intentionally left out
 
-- Microphone / real-time recognition
 - Lyrics and Whisper transcription
 - Stem separation
 - MIDI export
@@ -87,12 +82,13 @@ crates/core/         Pure Rust engine (no Android dependencies)
 crates/app/         eframe UI and Android entry point
   src/app.rs        App state, navigation, jobs, auto-analysis, segments_to_rows()
   src/ui/theme.rs   Palette, Figtree fonts, cards, chips, fretboard painting
-  src/ui/           Songs, song, chord dictionary, settings screens
-  src/android.rs    JNI bridge for the picker and window insets
+  src/ui/           Songs, song and tuner screens
+  src/tuner.rs      Tuner state, smoothing and microphone lifecycle
+  src/android.rs    JNI bridge for the picker, microphone and window insets
   src/preview.rs    Test-only CPU renderer that writes phone-layout screenshots
   assets/           Figtree TTFs and the OFL licence
   res/              Android theme colours/styles and launcher icon
-  java/             ImportActivity.java
+  java/             File picker, audio player and microphone helpers
 docs/               Design, plan, and verification notes
 ```
 

@@ -1,6 +1,6 @@
 [package]
 name = "chordai-app"
-version = "0.4.23"
+version = "0.4.24"
 edition = "2024"
 publish = false
 
@@ -57,9 +57,9 @@ target_sdk_version = 35
 [[package.metadata.android.uses_permission]]
 name = "android.permission.INTERNET"
 
-# Self-updates use PackageInstaller; Android still asks the user to confirm.
+# The tuner listens to the guitar through the microphone.
 [[package.metadata.android.uses_permission]]
-name = "android.permission.REQUEST_INSTALL_PACKAGES"
+name = "android.permission.RECORD_AUDIO"
 
 [package.metadata.android.application]
 label = "Chording"

@@ -2,7 +2,6 @@
 //! beat-synced timeline with the chords overlaid exactly where they enter. This
 //! is the screen the original app opens a song into.
 
-use chordai_core::analysis::ChordComplexity;
 use chordai_core::dictionary;
 use chordai_core::library::LibraryEntry;
 use chordai_core::theory::{Analysis, ChordSegment, roman_numeral, transpose_chord, transpose_key};
@@ -374,16 +373,14 @@ fn shown_chord(analysis: &Analysis, chord: &str) -> String {
     transpose_chord(chord, display_shift(analysis))
 }
 
-/// The controls the song screen always shows - transpose, capo and chord
-/// detail - share one row because they act on the same view. Each takes an
-/// equal third of the width, so the row reads as three deliberate controls
-/// rather than a cluster at the left. Tapping a value pill resets that control.
-fn song_options(app: &mut ChordaiApp, ui: &mut egui::Ui, analysis: &mut Analysis) -> bool {
+/// The controls the song screen always shows - transpose and capo - share one
+/// row because they act on the same view. Each takes half the width, so the row
+/// reads as two deliberate controls rather than a cluster at the left. Tapping
+/// a value pill resets that control.
+fn song_options(_app: &mut ChordaiApp, ui: &mut egui::Ui, analysis: &mut Analysis) -> bool {
     let mut changed = false;
-    let mut detail = None;
-    let selected = usize::from(app.complexity == ChordComplexity::Precise);
     let gap = 8.0;
-    let column = ((ui.available_width() - gap * 2.0) / 3.0).max(64.0);
+    let column = ((ui.available_width() - gap) / 2.0).max(64.0);
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = gap;
         ui.allocate_ui_with_layout(
@@ -439,30 +436,7 @@ fn song_options(app: &mut ChordaiApp, ui: &mut egui::Ui, analysis: &mut Analysis
                 }
             },
         );
-
-        ui.allocate_ui_with_layout(
-            Vec2::new(column, 52.0),
-            Layout::top_down(Align::Center),
-            |ui| {
-                ui.set_width(column);
-                // Line the switch up with the value pills, whose centre sits
-                // just below the label row above them.
-                ui.add_space(12.0);
-                if let Some(index) =
-                    theme::switch(ui, "song_detail", ["Basic", "Precise"], selected, column)
-                {
-                    detail = Some(if index == 0 {
-                        ChordComplexity::Basic
-                    } else {
-                        ChordComplexity::Precise
-                    });
-                }
-            },
-        );
     });
-    if let Some(complexity) = detail {
-        app.set_complexity(complexity);
-    }
     changed
 }
 

@@ -176,6 +176,19 @@ fn landing(app: &mut ChordaiApp, ui: &mut egui::Ui, entries: &[LibraryEntry]) {
             });
         }
     });
+
+    // The build number lives quietly at the foot of the page now that the
+    // Settings tab is gone.
+    if home > 0.02 {
+        let page = ui.clip_rect();
+        ui.painter().text(
+            Pos2::new(page.center().x, page.bottom() - 6.0),
+            Align2::CENTER_BOTTOM,
+            concat!("Chording ", env!("CARGO_PKG_VERSION")),
+            theme::regular(10.5),
+            theme::MUTED.gamma_multiply(0.5 * home),
+        );
+    }
 }
 
 /// Normalised entrance progress, restarted each time the page is opened. With

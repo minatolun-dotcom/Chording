@@ -1096,6 +1096,10 @@ pub fn search_field(ui: &mut Ui, text: &mut String, width: f32) -> Response {
             StrokeKind::Inside,
         );
     }
+    // Laying the text out inside the field leaves the cursor a few points
+    // above the pill's bottom edge. Claim the rest, so the space that follows
+    // the field is the space the caller asked for.
+    ui.add_space((rect.bottom() - ui.cursor().top()).max(0.0));
     response
 }
 

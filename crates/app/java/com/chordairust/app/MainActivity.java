@@ -34,6 +34,13 @@ public class MainActivity extends NativeActivity {
         forwardBack();
     }
 
+    @Override
+    public void onRequestPermissionsResult(
+            int requestCode, String[] permissions, int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        AudioRecorder.onPermissionResult(requestCode, grantResults);
+    }
+
     private void forwardBack() {
         // nativeBack() records the press and wakes the UI thread itself. A
         // replayed key event would not work: NativeActivity reads input from
