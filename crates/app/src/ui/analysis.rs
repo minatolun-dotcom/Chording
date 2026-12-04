@@ -16,9 +16,9 @@ use crate::ui::theme::{self, Icon};
 /// Width of one beat on screen. This is the zoom level of the whole timeline:
 /// chords stay readable while the song scrolls at a steady musical pace.
 const BEAT_WIDTH: f32 = 32.0;
-const WAVE_HEIGHT: f32 = 72.0;
+const WAVE_HEIGHT: f32 = 84.0;
 /// The row of beat cells under the waveform.
-const BEAT_STRIP_HEIGHT: f32 = 22.0;
+const BEAT_STRIP_HEIGHT: f32 = 30.0;
 /// Bounds for the manual tempo trim. Anything outside this is not a song.
 const MIN_BPM: f32 = 20.0;
 const MAX_BPM: f32 = 300.0;
@@ -586,30 +586,30 @@ fn chord_editor(app: &mut ChordaiApp, ui: &mut egui::Ui) {
     }
 }
 
+/// The chords around `time`: the one sounding, the one before it and the one
+/// that comes next in the song. At the ends the current chord stands in for
+/// the missing neighbour, so the row never wraps back to an unrelated chord.
+fn carousel_chords(analysis: &Analysis, time: f32) -> Option<(String, String, String)> {
+    let index = segment_index_at(analysis, time)?;
+    let current = &analysis.segments[index];
+    let previous = &analysis.segments[index.saturating_sub(1)];
+    let next = analysis.segments.get(index + 1).unwrap_or(current);
+    Some((
+        previous.chord.clone(),
+        current.chord.clone(),
+        next.chord.clone(),
+    ))
+}
+
 /// The chord under the playhead with its neighbours in the song, as three
 /// compact guitar diagrams: previous, current, next. They follow playback, and
 /// sitting directly on the page keeps them part of the song rather than a
 /// separate card.
 fn chord_carousel(ui: &mut egui::Ui, analysis: &Analysis, cursor: Option<f32>) {
-    if analysis.segments.is_empty() {
+    let Some((previous, current, next)) = carousel_chords(analysis, cursor.unwrap_or(0.0))
+    else {
         return;
-    }
-    let mut order: Vec<String> = Vec::new();
-    for segment in &analysis.segments {
-        if !order.contains(&segment.chord) {
-            order.push(segment.chord.clone());
-        }
-    }
-    let current = current_segment(analysis, cursor.unwrap_or(0.0))
-        .map(|segment| segment.chord.clone())
-        .unwrap_or_else(|| order[0].clone());
-    let position = order
-        .iter()
-        .position(|chord| *chord == current)
-        .unwrap_or(0);
-    let count = order.len();
-    let previous = &order[(position + count - 1) % count];
-    let next = &order[(position + 1) % count];
+    };
     let open_notes = theme::tuning_notes("guitar");
     let width = ((ui.available_width() - 16.0) / 3.0).max(64.0);
     // One explicit row height keeps all three diagrams on the same baseline;
@@ -620,7 +620,7 @@ fn chord_carousel(ui: &mut egui::Ui, analysis: &Analysis, cursor: Option<f32>) {
     ui.add_space(10.0);
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 8.0;
-        for (chord, is_current) in [(previous, false), (&current, true), (next, false)] {
+        for (chord, is_current) in [(&previous, false), (&current, true), (&next, false)] {
             let shown = shown_chord(analysis, chord);
             let fingering = dictionary::fingering(&shown, "guitar");
             ui.allocate_ui_with_layout(
@@ -844,7 +844,7 @@ fn timeline(
                 [Pos2::new(x, wave.top()), Pos2::new(x, wave.bottom())],
                 Stroke::new(
                     1.0,
-                    theme::CREAM.gamma_multiply(if bar { 0.16 } else { 0.07 }),
+                    theme::CREAM.gamma_multiply(if bar { 0.22 } else { 0.10 }),
                 ),
             );
         }
@@ -936,13 +936,13 @@ fn timeline(
             }
             let bar = index.rem_euclid(4) == 0;
             let cell = Rect::from_min_max(
-                Pos2::new(left + 0.5, strip.top() + 2.0),
-                Pos2::new(right - 0.5, strip.bottom() - 2.0),
+                Pos2::new(left + 0.5, strip.top() + 1.5),
+                Pos2::new(right - 0.5, strip.bottom() - 1.5),
             );
             painter.rect_filled(
                 cell,
-                CornerRadius::same(4),
-                theme::CREAM.gamma_multiply(if bar { 0.12 } else { 0.05 }),
+                CornerRadius::same(5),
+                theme::CREAM.gamma_multiply(if bar { 0.17 } else { 0.08 }),
             );
             // The beat being heard is lit from the audio clock. Its weight
             // crosses over to the neighbouring cell at the boundary, so the
@@ -951,10 +951,17 @@ fn timeline(
                 beat_highlight(index, active, progress)
             });
             if weight > 0.0 {
+                let lit = theme::CREAM.gamma_multiply(weight);
                 painter.rect_filled(
                     cell,
-                    CornerRadius::same(4),
-                    theme::CREAM.gamma_multiply(0.28 * weight),
+                    CornerRadius::same(5),
+                    theme::CREAM.gamma_multiply(0.30 * weight),
+                );
+                painter.rect_stroke(
+                    cell,
+                    CornerRadius::same(5),
+                    Stroke::new(1.0, lit.gamma_multiply(0.55)),
+                    egui::StrokeKind::Inside,
                 );
             }
             let active_here =
@@ -981,11 +988,15 @@ fn timeline(
                 cell.center(),
                 Align2::CENTER_CENTER,
                 &label,
-                theme::medium(10.5),
+                if active_here {
+                    theme::semibold(12.0)
+                } else {
+                    theme::medium(11.5)
+                },
                 if active_here {
                     theme::INK
                 } else {
-                    theme::INK.gamma_multiply(if bar { 1.0 } else { 0.72 })
+                    theme::CREAM.gamma_multiply(if bar { 0.92 } else { 0.62 })
                 },
             );
         }
@@ -1272,15 +1283,17 @@ fn fill_quad(mesh: &mut egui::Mesh, points: [Pos2; 4], colors: [egui::Color32; 4
     mesh.add_triangle(base, base + 2, base + 3);
 }
 
-/// Highlight weight for one beat cell. The active cell eases in over the first
-/// and out over the last twelfth of the beat, handing over to its neighbour, so
-/// a beat boundary changes the lit cell without a frame-to-frame pop.
+/// Highlight weight for one beat cell.
+///
+/// The light arrives with the beat and stays until the last twelfth, then
+/// crosses to the next cell. At the boundary the cell it crossed to has become
+/// the active one at full weight, so the highlight only ever moves forwards.
+/// Fading the new cell in and then re-lighting the old one was what made the
+/// row jump back a cell and move forward again on every beat.
 fn beat_highlight(index: i64, active: i64, progress: f32) -> f32 {
     const HANDOVER: f32 = 0.12;
     if index == active {
-        smoothstep(0.0, HANDOVER, progress) * (1.0 - smoothstep(1.0 - HANDOVER, 1.0, progress))
-    } else if index == active - 1 {
-        1.0 - smoothstep(0.0, HANDOVER, progress)
+        1.0 - smoothstep(1.0 - HANDOVER, 1.0, progress)
     } else if index == active + 1 {
         smoothstep(1.0 - HANDOVER, 1.0, progress)
     } else {
@@ -1407,19 +1420,68 @@ mod tests {
 
     #[test]
     fn beat_highlight_hands_over_without_a_jump() {
-        // At the beat boundary the previous cell still carries the highlight
-        // and the new one starts from nothing.
-        assert_eq!(beat_highlight(7, 8, 0.0), 1.0);
-        assert_eq!(beat_highlight(8, 8, 0.0), 0.0);
-        // Mid-beat the active cell is at full weight and its neighbours are out.
+        // The active cell carries the light from the very start of its beat.
+        assert_eq!(beat_highlight(8, 8, 0.0), 1.0);
         assert_eq!(beat_highlight(8, 8, 0.5), 1.0);
         assert_eq!(beat_highlight(7, 8, 0.5), 0.0);
         assert_eq!(beat_highlight(9, 8, 0.5), 0.0);
-        // The handover is symmetric: half way through it both cells are lit
-        // equally, and just before the next boundary the next cell takes over.
-        assert!((beat_highlight(8, 8, 0.06) - 0.5).abs() < 1.0e-6);
-        assert!((beat_highlight(7, 8, 0.06) - 0.5).abs() < 1.0e-6);
+        // It hands over to the next cell over the last twelfth, so the two are
+        // equally lit half way through the handover.
+        assert!((beat_highlight(8, 8, 0.94) - 0.5).abs() < 1.0e-6);
+        assert!((beat_highlight(9, 8, 0.94) - 0.5).abs() < 1.0e-6);
         assert_eq!(beat_highlight(8, 8, 1.0), 0.0);
         assert_eq!(beat_highlight(9, 8, 1.0), 1.0);
+        // Once the next beat has begun the light is on it, not back on the
+        // cell it just left: the highlight never steps backwards.
+        assert_eq!(beat_highlight(9, 9, 0.0), 1.0);
+        assert_eq!(beat_highlight(8, 9, 0.0), 0.0);
+        assert_eq!(beat_highlight(8, 9, 0.5), 0.0);
+    }
+
+    #[test]
+    fn the_carousel_shows_the_next_chord_in_the_song() {
+        let analysis = Analysis {
+            segments: vec![
+                ChordSegment {
+                    start: 0.0,
+                    end: 2.0,
+                    chord: "C".into(),
+                    confidence: 0.9,
+                },
+                ChordSegment {
+                    start: 2.0,
+                    end: 4.0,
+                    chord: "G".into(),
+                    confidence: 0.9,
+                },
+                ChordSegment {
+                    start: 4.0,
+                    end: 6.0,
+                    chord: "Am".into(),
+                    confidence: 0.9,
+                },
+                ChordSegment {
+                    start: 6.0,
+                    end: 8.0,
+                    chord: "F".into(),
+                    confidence: 0.9,
+                },
+            ],
+            duration: 8.0,
+            ..Default::default()
+        };
+        assert_eq!(
+            carousel_chords(&analysis, 1.0),
+            Some(("C".into(), "C".into(), "G".into()))
+        );
+        // The song order decides the next chord, not a cycle of unique chords.
+        assert_eq!(
+            carousel_chords(&analysis, 5.0),
+            Some(("G".into(), "Am".into(), "F".into()))
+        );
+        assert_eq!(
+            carousel_chords(&analysis, 7.0),
+            Some(("Am".into(), "F".into(), "F".into()))
+        );
     }
 }

@@ -922,8 +922,17 @@ impl ChordaiApp {
                 .show(ui, |ui| ui::bottom_nav(self, ui));
         }
 
+        // The song screen's header carries the title and source, so it gets a
+        // little breathing room above it instead of sitting on the status bar.
+        let app_bar_height = theme::APP_BAR
+            + if self.screen == Screen::Analysis {
+                14.0
+            } else {
+                0.0
+            }
+            + self.insets.top;
         egui::Panel::top("app_bar")
-            .exact_size(theme::APP_BAR + self.insets.top)
+            .exact_size(app_bar_height)
             .show_separator_line(false)
             .frame(
                 egui::Frame::default()

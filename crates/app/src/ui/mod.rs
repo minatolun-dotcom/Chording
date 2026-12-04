@@ -53,17 +53,11 @@ fn song_bar(app: &mut ChordaiApp, ui: &mut egui::Ui) {
         }
         ui.add_space(2.0);
         let bar_width = ui.available_width();
+        let title_width = (bar_width - 130.0).max(80.0);
         ui.vertical(|ui| {
-            ui.set_max_width((bar_width - 130.0).max(80.0));
+            ui.set_max_width(title_width);
             ui.spacing_mut().item_spacing.y = 0.0;
-            ui.add(
-                egui::Label::new(
-                    RichText::new(title)
-                        .font(theme::medium(15.0))
-                        .color(theme::INK),
-                )
-                .truncate(),
-            );
+            song_title(ui, &title, title_width);
             if !origin.is_empty() {
                 ui.label(
                     RichText::new(origin)
@@ -82,6 +76,32 @@ fn song_bar(app: &mut ChordaiApp, ui: &mut egui::Ui) {
             }
         });
     });
+}
+
+/// The song title in the header. A title that fits is simply drawn; a longer
+/// one slides back and forth on a cosine ease, slowing to a stop at each end
+/// instead of snapping back, so the whole name is readable without truncating.
+fn song_title(ui: &mut egui::Ui, title: &str, width: f32) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 19.0), Sense::hover());
+    let painter = ui.painter().with_clip_rect(rect);
+    let galley = painter.layout_no_wrap(title.to_owned(), theme::medium(15.0), theme::INK);
+    let overflow = galley.size().x - rect.width();
+    let shift = if overflow > 0.5 {
+        // One full sweep (across and back) takes overflow/18 seconds, which is
+        // a readable pace for a long title at this size.
+        let period = (overflow / 18.0).max(1.5);
+        let phase = (ui.input(|input| input.time) as f32 / period).fract();
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(16));
+        overflow * 0.5 * (1.0 - (phase * std::f32::consts::TAU).cos())
+    } else {
+        0.0
+    };
+    painter.galley(
+        Pos2::new(rect.left() - shift, rect.center().y - galley.size().y * 0.5),
+        galley,
+        theme::INK,
+    );
 }
 
 pub fn bottom_nav(app: &mut ChordaiApp, ui: &mut egui::Ui) {
