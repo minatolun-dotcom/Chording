@@ -40,6 +40,37 @@ impl Preview {
         }
     }
 
+    /// Send a full press/release tap at `pos` and settle one frame after it.
+    pub(crate) fn tap(&mut self, app: &mut ChordaiApp, logical: Vec2, pos: Pos2) {
+        // Settle the anchored area first: an Area registers its hit rect one
+        // frame after it moves, so a press in that frame would be missed.
+        for _ in 0..3 {
+            self.run(app, logical);
+        }
+        let button = egui::PointerButton::Primary;
+        self.run_events(app, logical, vec![egui::Event::PointerMoved(pos)]);
+        self.run_events(
+            app,
+            logical,
+            vec![egui::Event::PointerButton {
+                pos,
+                button,
+                pressed: true,
+                modifiers: egui::Modifiers::default(),
+            }],
+        );
+        self.run_events(
+            app,
+            logical,
+            vec![egui::Event::PointerButton {
+                pos,
+                button,
+                pressed: false,
+                modifiers: egui::Modifiers::default(),
+            }],
+        );
+    }
+
     /// Run the UI several times so the font atlas and scroll areas settle, then
     /// write a PPM of the last frame.
     pub(crate) fn capture(&mut self, app: &mut ChordaiApp, logical: Vec2, path: &Path) {
@@ -61,8 +92,18 @@ impl Preview {
     }
 
     fn run(&mut self, app: &mut ChordaiApp, logical: Vec2) -> Vec<ClippedPrimitive> {
+        self.run_events(app, logical, Vec::new())
+    }
+
+    fn run_events(
+        &mut self,
+        app: &mut ChordaiApp,
+        logical: Vec2,
+        events: Vec<egui::Event>,
+    ) -> Vec<ClippedPrimitive> {
         let input = egui::RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, logical)),
+            events,
             ..Default::default()
         };
         let mut output = self.ctx.run_ui(input, |ui| app.draw(ui));
@@ -546,6 +587,44 @@ mod tests {
         app.analysis = None;
         preview.capture(&mut app, phone, &directory.join("song-empty.ppm"));
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn update_pill_taps_reach_its_actions() {
+        let root = std::env::temp_dir().join(format!(
+            "chordai-update-tap-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&root).expect("test root");
+        let mut app = ChordaiApp::with_root(root.clone(), Insets::default());
+        let mut preview = Preview::new(1.0, 1);
+        let screen = Vec2::new(390.0, 844.0);
+        let bottom = app.insets.bottom + theme::NAV_HEIGHT + 14.0;
+        let row_y = screen.y - bottom - 18.0;
+
+        // The Install chip is on the right of the collapsed row. On desktop it
+        // reports that installing is Android-only, which proves the tap ran.
+        app.updater = crate::update::Updater::preview(crate::update::Status::Ready {
+            version: "0.4.13".to_string(),
+        });
+        preview.tap(&mut app, screen, Pos2::new(screen.x * 0.5 + 62.0, row_y));
+        let notice = app.updater.notice().unwrap_or_default().to_string();
+        assert!(
+            notice.contains("Android build"),
+            "tapping Install should run its action, got {notice:?}"
+        );
+
+        // The label sits left of the chip and opens the notes.
+        app.updater = crate::update::Updater::preview(crate::update::Status::Ready {
+            version: "0.4.13".to_string(),
+        });
+        preview.tap(&mut app, screen, Pos2::new(screen.x * 0.5 - 40.0, row_y));
+        assert!(app.updater.is_expanded(), "the pill label must accept a tap");
         let _ = std::fs::remove_dir_all(&root);
     }
 }

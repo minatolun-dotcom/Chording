@@ -1,5 +1,6 @@
 package com.chordairust.app;
 
+import android.app.ActivityOptions;
 import android.app.PendingIntent;
 import android.content.Context;
 import android.content.Intent;
@@ -202,10 +203,24 @@ public final class UpdateInstaller {
             // intent is explicit, so mutable is safe here.
             int flags = PendingIntent.FLAG_UPDATE_CURRENT;
             flags |= Build.VERSION.SDK_INT >= 31 ? PendingIntent.FLAG_MUTABLE : 0;
-            PendingIntent pending =
-                    PendingIntent.getActivity(context, sessionId, result, flags);
+            PendingIntent pending;
+            if (Build.VERSION.SDK_INT >= 34) {
+                // Android 14+ requires an explicit opt-in before a PendingIntent
+                // can start an activity, and the system sends this one with its
+                // own background-launch privilege withheld. Without opting in
+                // as the creator here, the status never reaches this app: the
+                // session commits and no installer window ever appears.
+                ActivityOptions options = ActivityOptions.makeBasic();
+                options.setPendingIntentCreatorBackgroundActivityStartMode(
+                        ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOWED);
+                pending = PendingIntent.getActivity(
+                        context, sessionId, result, flags, options.toBundle());
+            } else {
+                pending = PendingIntent.getActivity(context, sessionId, result, flags);
+            }
             session.commit(pending.getIntentSender());
             session.close();
+            Log.i("ChordingUpdate", "committed install session " + sessionId);
             return true;
         } catch (Exception error) {
             Log.e("ChordingUpdate", "could not install the update", error);

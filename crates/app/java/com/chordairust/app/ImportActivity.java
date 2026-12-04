@@ -38,11 +38,18 @@ public class ImportActivity extends Activity {
         if (launch != null && INSTALL_RESULT.equals(launch.getAction())) {
             int status = launch.getIntExtra(
                     PackageInstaller.EXTRA_STATUS, PackageInstaller.STATUS_FAILURE);
+            Log.i("ChordingUpdate", "install status " + status);
             if (status == PackageInstaller.STATUS_PENDING_USER_ACTION) {
                 Intent confirm = launch.getParcelableExtra(Intent.EXTRA_INTENT);
                 if (confirm != null) {
                     confirm.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                    startActivity(confirm);
+                    try {
+                        startActivity(confirm);
+                    } catch (Exception error) {
+                        Log.e("ChordingUpdate", "could not show the installer", error);
+                    }
+                } else {
+                    Log.e("ChordingUpdate", "installer confirmation intent was missing");
                 }
             } else if (status == PackageInstaller.STATUS_FAILURE) {
                 Log.e("ChordingUpdate", "install failed: "
