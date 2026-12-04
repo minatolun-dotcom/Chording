@@ -24,9 +24,11 @@ behaviour. Nothing from it is loaded at runtime.
 - URL import: direct audio URLs, YouTube, and SoundCloud
 - Local and downloaded audio in MP3, M4A/AAC, WAV, FLAC, OGG and AIFF
 - Android file picker (SAF) and a desktop file picker
-- In-app Android updates: the latest GitHub release is checked at launch, the
-  APK downloads in the background and is staged into an install session right
-  away, so the banner's Install opens the system installer without a copy wait
+- In-app Android updates: the latest release is checked automatically at
+  launch, a small floating card shows progress and stays minimized until
+  tapped, and downloads resume after a failure or an app restart. A finished
+  APK is cached and reused, and is staged into an install session right away,
+  so Install opens the system installer without a copy wait
 - A persistent library (`library.json`, `audio/`, `analyses/`)
 - A dark navy / cream mobile UI modelled on Chordai: bottom tabs, a waveform
   timeline with cream chord pills, and a searchable chord grid. Figtree is

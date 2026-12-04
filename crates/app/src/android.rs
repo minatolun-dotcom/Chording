@@ -247,8 +247,8 @@ pub fn prepare_apk(app: &winit::platform::android::activity::AndroidApp, apk: &P
 
 /// Hand the downloaded APK to Android's PackageInstaller.
 ///
-/// The synchronous return lets the banner explain why nothing opened (usually
-/// the "install unknown apps" permission). PackageInstaller still asks the
+/// The synchronous return lets the update card explain why nothing opened
+/// (usually the "install unknown apps" permission). PackageInstaller still asks the
 /// user to confirm the install; this call never installs silently.
 #[cfg(target_os = "android")]
 pub fn install_apk(

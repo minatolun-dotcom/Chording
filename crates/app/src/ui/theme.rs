@@ -393,6 +393,10 @@ pub fn switch(
     );
     painter.rect_filled(knob, knob_radius, CREAM);
 
+    // At a third of a 320 pt phone the half-width is about 40 pt; 13.5 pt
+    // "Basic" and "Precise" touch there. Use the micro-label face only when
+    // the shared switch actually gets that narrow, so the two words separate.
+    let font_size = if width < 100.0 { 10.5 } else { 13.5 };
     let mut changed = None;
     for (index, label) in labels.iter().enumerate() {
         let segment = Rect::from_min_size(
@@ -414,7 +418,7 @@ pub fn switch(
             segment.center(),
             Align2::CENTER_CENTER,
             *label,
-            medium(13.5),
+            medium(font_size),
             colour,
         );
     }

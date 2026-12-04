@@ -29,6 +29,9 @@ impl Preview {
     pub(crate) fn new(pixels_per_point: f32, downsample: usize) -> Self {
         let ctx = egui::Context::default();
         theme::install(&ctx);
+        // Screenshots are taken frame by frame with no wall clock, so an
+        // animation-free context captures the settled layout instead of a fade.
+        ctx.all_styles_mut(|style| style.animation_time = 0.0);
         Self {
             ctx,
             textures: HashMap::new(),
@@ -487,11 +490,19 @@ mod tests {
         app.edit_text = "D".to_string();
         preview.capture(&mut app, phone, &directory.join("song-editing.ppm"));
         app.editing_segment = None;
-        app.updater = crate::update::Updater::preview_ready(
-            "0.4.6",
-            PathBuf::from("/tmp/Chording-0.4.6.apk"),
-        );
-        preview.capture(&mut app, phone, &directory.join("update-banner.ppm"));
+        app.updater = crate::update::Updater::preview(crate::update::Status::Downloading {
+            version: "0.4.9".to_string(),
+            received: 7_300_000,
+            total: Some(15_692_741),
+        });
+        preview.capture(&mut app, phone, &directory.join("update-minimized.ppm"));
+        app.updater.toggle_expanded();
+        preview.capture(&mut app, phone, &directory.join("update-expanded.ppm"));
+        app.updater.toggle_expanded();
+        app.updater = crate::update::Updater::preview(crate::update::Status::Ready {
+            version: "0.4.9".to_string(),
+        });
+        preview.capture(&mut app, phone, &directory.join("update-ready.ppm"));
 
         app.cursor_time = None;
         app.analysis = None;

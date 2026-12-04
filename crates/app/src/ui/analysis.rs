@@ -191,7 +191,7 @@ fn meta_card(app: &ChordaiApp, ui: &mut egui::Ui, analysis: &mut Analysis) -> (b
         // Reset sits immediately after the tempo it follows. Length is the
         // least important readout, so narrow phones drop it and keep the
         // action from being clipped.
-        let show_length = ui.available_width() >= 120.0;
+        let show_length = ui.available_width() >= 70.0;
         if is_dirty(analysis) && quiet_text(ui, "Reset", theme::CREAM_DIM).clicked() {
             analysis.transpose = 0;
             analysis.capo = 0;
@@ -207,7 +207,7 @@ fn meta_card(app: &ChordaiApp, ui: &mut egui::Ui, analysis: &mut Analysis) -> (b
                         ui.spacing_mut().item_spacing.y = 2.0;
                         ui.label(
                             RichText::new("LENGTH")
-                                .font(theme::medium(11.5))
+                                .font(theme::medium(10.5))
                                 .color(theme::MUTED),
                         );
                         ui.label(
@@ -228,7 +228,7 @@ fn meta_card(app: &ChordaiApp, ui: &mut egui::Ui, analysis: &mut Analysis) -> (b
             ui.label(
                 RichText::new(numerals.join("  ·  "))
                     .font(theme::medium(11.5))
-                    .color(theme::MUTED.gamma_multiply(0.72)),
+                    .color(theme::MUTED.gamma_multiply(0.85)),
             );
         }
         if !app.undo_chords.is_empty() {
@@ -250,7 +250,7 @@ fn tempo_stepper(ui: &mut egui::Ui, analysis: &mut Analysis) -> bool {
         ui.spacing_mut().item_spacing.y = 2.0;
         ui.label(
             RichText::new("TEMPO")
-                .font(theme::medium(11.5))
+                .font(theme::medium(10.5))
                 .color(theme::MUTED),
         );
         ui.horizontal(|ui| {
@@ -421,7 +421,7 @@ fn song_options(app: &mut ChordaiApp, ui: &mut egui::Ui, analysis: &mut Analysis
                 ui.set_width(column);
                 // Line the switch up with the value pills, whose centre sits
                 // just below the label row above them.
-                ui.add_space(14.0);
+                ui.add_space(12.0);
                 if let Some(index) =
                     theme::switch(ui, "song_detail", ["Basic", "Precise"], selected, column)
                 {
@@ -512,7 +512,10 @@ fn plain_step(ui: &mut egui::Ui, text: &str, enabled: bool) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(Vec2::new(22.0, 30.0), Sense::click());
     let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
     let color = if !enabled {
-        theme::MUTED.gamma_multiply(0.35)
+        // Disabled must recede, but a 1.5:1 glyph disappears on a phone. This
+        // keeps the 3:1 non-text floor while staying clearly below an enabled
+        // 6.9:1 step.
+        theme::MUTED.gamma_multiply(0.62)
     } else if response.hovered() {
         theme::INK
     } else {
@@ -661,38 +664,41 @@ fn chord_carousel(ui: &mut egui::Ui, analysis: &Analysis, cursor: Option<f32>) {
                 Layout::top_down(Align::Center),
                 |ui| {
                     ui.set_width(width);
-                    ui.label(
-                        RichText::new(&shown)
-                            .font(if is_current {
-                                theme::semibold(15.0)
-                            } else {
-                                theme::medium(12.5)
-                            })
-                            .color(if is_current {
-                                theme::CREAM
-                            } else {
-                                theme::MUTED
-                            }),
+                    // Paint the label into a fixed rect. A layout slot still
+                    // grows with the larger current-chord face, which put the
+                    // middle board below its neighbours; an exact rect keeps
+                    // all three boards on one baseline.
+                    let (label_rect, _) =
+                        ui.allocate_exact_size(Vec2::new(width, 20.0), Sense::hover());
+                    ui.painter().text(
+                        label_rect.center(),
+                        Align2::CENTER_CENTER,
+                        &shown,
+                        if is_current {
+                            theme::semibold(15.0)
+                        } else {
+                            theme::medium(12.5)
+                        },
+                        if is_current {
+                            theme::CREAM
+                        } else {
+                            theme::MUTED
+                        },
                     );
                     ui.add_space(3.0);
-                    if is_current {
+                    // Every board goes through the same scope. Wrapping only
+                    // the dimmed boards made those columns taller, so the
+                    // current board was centred a few points lower than its
+                    // neighbours.
+                    ui.scope(|ui| {
+                        ui.set_opacity(if is_current { 1.0 } else { 0.55 });
                         theme::fretboard(
                             ui,
                             Vec2::new(width, board_height),
                             fingering.as_ref(),
                             &open_notes,
                         );
-                    } else {
-                        ui.scope(|ui| {
-                            ui.set_opacity(0.45);
-                            theme::fretboard(
-                                ui,
-                                Vec2::new(width, board_height),
-                                fingering.as_ref(),
-                                &open_notes,
-                            );
-                        });
-                    }
+                    });
                 },
             );
         }
@@ -1085,24 +1091,29 @@ fn timeline(
         }
 
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let (rect, _) = ui.allocate_exact_size(Vec2::new(112.0, 40.0), Sense::hover());
             let Some(segment) = current_segment(analysis, cursor_time) else {
                 return;
             };
-            ui.painter().text(
-                Pos2::new(rect.right(), rect.top() + 2.0),
-                Align2::RIGHT_TOP,
-                "NOW PLAYING",
-                theme::medium(9.5),
-                theme::MUTED,
-            );
             let label = shown_chord(analysis, &segment.chord);
-            ui.painter().text(
-                Pos2::new(rect.right(), rect.bottom()),
-                Align2::RIGHT_BOTTOM,
-                &label,
-                theme::semibold(18.0),
-                theme::CREAM,
+            // Keep the pair tight and right-aligned against the play button's
+            // row. The old label sat at the top and the chord at the bottom of
+            // a 40 pt box, so they read as two unrelated items.
+            ui.allocate_ui_with_layout(
+                Vec2::new(112.0, 44.0),
+                Layout::top_down(Align::Max),
+                |ui| {
+                    ui.spacing_mut().item_spacing.y = 1.0;
+                    ui.label(
+                        RichText::new("NOW PLAYING")
+                            .font(theme::medium(10.5))
+                            .color(theme::MUTED),
+                    );
+                    ui.label(
+                        RichText::new(label)
+                            .font(theme::semibold(20.0))
+                            .color(theme::CREAM),
+                    );
+                },
             );
         });
     });

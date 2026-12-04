@@ -911,10 +911,6 @@ impl ChordaiApp {
                 .show(ui, |ui| ui::bottom_nav(self, ui));
         }
 
-        // Between the navigation and the content: an update prompt must never
-        // cover the transport controls.
-        ui::update_banner(self, ui);
-
         egui::Panel::top("app_bar")
             .exact_size(theme::APP_BAR + self.insets.top)
             .show_separator_line(false)
@@ -975,6 +971,10 @@ impl ChordaiApp {
                         });
                     });
             });
+
+        // Floating above everything, clear of the navigation and the transport
+        // controls: the update card must never shrink the page or cover a tap.
+        ui::update_popup(self, ui);
     }
 
     /// Open Android's installer for the downloaded APK.
