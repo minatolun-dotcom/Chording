@@ -170,7 +170,7 @@ fn bullet(ui: &mut egui::Ui, text: &str) {
     });
 }
 
-/// Key, tempo and length, with the song's progression in roman numerals just
+/// Key and tempo, with the song's progression in roman numerals just
 /// underneath. Everything sits directly on the page rather than in a card.
 ///
 /// Transpose and the capo both move the shape key, so the badge, the numerals
@@ -188,37 +188,13 @@ fn meta_card(app: &ChordaiApp, ui: &mut egui::Ui, analysis: &mut Analysis) -> (b
         if tempo_stepper(ui, analysis) {
             changed = true;
         }
-        // Reset sits immediately after the tempo it follows. Length is the
-        // least important readout, so narrow phones drop it and keep the
-        // action from being clipped.
-        let show_length = ui.available_width() >= 70.0;
+        // Reset sits immediately after the tempo it follows.
         if is_dirty(analysis) && quiet_text(ui, "Reset", theme::CREAM_DIM).clicked() {
             analysis.transpose = 0;
             analysis.capo = 0;
             analysis.bpm_offset = 0;
             changed = true;
         }
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if show_length {
-                ui.allocate_ui_with_layout(
-                    Vec2::new(62.0, 34.0),
-                    Layout::top_down(Align::Min),
-                    |ui| {
-                        ui.spacing_mut().item_spacing.y = 2.0;
-                        ui.label(
-                            RichText::new("LENGTH")
-                                .font(theme::medium(10.5))
-                                .color(theme::MUTED),
-                        );
-                        ui.label(
-                            RichText::new(theme::format_time(analysis.duration))
-                                .font(theme::medium(15.0))
-                                .color(theme::INK),
-                        );
-                    },
-                );
-            }
-        });
     });
 
     let mut undo = false;
@@ -246,44 +222,44 @@ fn meta_card(app: &ChordaiApp, ui: &mut egui::Ui, analysis: &mut Analysis) -> (b
 /// never rewritten; the trim is stored next to it so Reset can drop it.
 fn tempo_stepper(ui: &mut egui::Ui, analysis: &mut Analysis) -> bool {
     let mut changed = false;
-    ui.vertical(|ui| {
-        ui.spacing_mut().item_spacing.y = 2.0;
-        ui.label(
-            RichText::new("TEMPO")
-                .font(theme::medium(10.5))
-                .color(theme::MUTED),
-        );
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 0.0;
-            let Some(base) = analysis.bpm else {
-                ui.label(
-                    RichText::new("—")
-                        .font(theme::medium(15.0))
-                        .color(theme::INK),
-                );
-                return;
-            };
-            let current = effective_bpm(analysis).unwrap_or(base);
-            if plain_step(ui, "−", current > MIN_BPM).clicked() && current > MIN_BPM {
-                analysis.bpm_offset -= 1;
-                changed = true;
-            }
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        let Some(base) = analysis.bpm else {
+            // Match the step height so the key badge stays centred against
+            // the readout.
             ui.allocate_ui_with_layout(
-                Vec2::new(64.0, 22.0),
+                Vec2::new(34.0, 30.0),
                 Layout::centered_and_justified(egui::Direction::LeftToRight),
                 |ui| {
                     ui.label(
-                        RichText::new(format!("{current:.0} BPM"))
-                            .font(theme::medium(15.0))
-                            .color(theme::INK),
+                        RichText::new("—")
+                            .font(theme::semibold(15.0))
+                            .color(theme::CREAM),
                     );
                 },
             );
-            if plain_step(ui, "+", current < MAX_BPM).clicked() && current < MAX_BPM {
-                analysis.bpm_offset += 1;
-                changed = true;
-            }
-        });
+            return;
+        };
+        let current = effective_bpm(analysis).unwrap_or(base);
+        if plain_step(ui, "−", current > MIN_BPM).clicked() && current > MIN_BPM {
+            analysis.bpm_offset -= 1;
+            changed = true;
+        }
+        ui.allocate_ui_with_layout(
+            Vec2::new(64.0, 30.0),
+            Layout::centered_and_justified(egui::Direction::LeftToRight),
+            |ui| {
+                ui.label(
+                    RichText::new(format!("{current:.0} BPM"))
+                        .font(theme::semibold(15.0))
+                        .color(theme::CREAM),
+                );
+            },
+        );
+        if plain_step(ui, "+", current < MAX_BPM).clicked() && current < MAX_BPM {
+            analysis.bpm_offset += 1;
+            changed = true;
+        }
     });
     changed
 }
@@ -474,7 +450,7 @@ fn compact_stepper(
             if plain_step(ui, "−", can_decrease).clicked() && can_decrease {
                 step = Some(Step::By(-1));
             }
-            if value_pill(ui, value).clicked() {
+            if value_text(ui, value).clicked() {
                 step = Some(Step::Reset);
             }
             if plain_step(ui, "+", can_increase).clicked() && can_increase {
@@ -485,25 +461,22 @@ fn compact_stepper(
     step
 }
 
-/// The cream value pill. Tapping it resets the control it belongs to.
-fn value_pill(ui: &mut egui::Ui, text: &str) -> egui::Response {
-    let font = theme::medium(13.0);
+/// The bold accent value between the step glyphs. It keeps its tap target and
+/// still resets the control, but no longer draws a filled pill around itself.
+fn value_text(ui: &mut egui::Ui, text: &str) -> egui::Response {
     let galley = ui
         .painter()
-        .layout_no_wrap(text.to_owned(), font, theme::NAVY);
-    let width = (galley.size().x + 14.0).max(34.0);
+        .layout_no_wrap(text.to_owned(), theme::semibold(14.0), theme::CREAM);
+    let width = (galley.size().x + 12.0).max(34.0);
     let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 30.0), Sense::click());
     let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
-    let fill = if response.is_pointer_button_down_on() {
-        theme::CREAM.gamma_multiply(0.85)
-    } else if response.hovered() {
-        theme::CREAM.gamma_multiply(0.93)
+    let color = if response.is_pointer_button_down_on() {
+        theme::CREAM_DIM
     } else {
         theme::CREAM
     };
-    ui.painter().rect_filled(rect, CornerRadius::same(15), fill);
     ui.painter()
-        .galley(rect.center() - galley.size() * 0.5, galley, theme::NAVY);
+        .galley(rect.center() - galley.size() * 0.5, galley, color);
     response
 }
 
@@ -736,7 +709,7 @@ enum TimelineOutcome {
 /// The song timeline: chord pills, a drawn waveform and one box per beat
 /// labelled with its chord. Every layer shares the same camera offset, so the
 /// whole picture moves together with the playhead. The transport below carries
-/// a seek bar instead of a time readout.
+/// a seek bar with elapsed and remaining time.
 fn timeline(
     ui: &mut egui::Ui,
     analysis: &Analysis,
@@ -1125,8 +1098,8 @@ fn timeline(
     outcome
 }
 
-/// A seek bar for the whole song. Progress is the only place the transport
-/// shows position, so the row above keeps just the controls and the chord.
+/// A seek bar for the whole song, with elapsed time on the left and time left
+/// on the right so the transport reads like a music player.
 fn progress_bar(ui: &mut egui::Ui, time: f32, duration: f32) -> Option<f32> {
     let width = ui.available_width();
     let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 20.0), Sense::click_and_drag());
@@ -1147,6 +1120,26 @@ fn progress_bar(ui: &mut egui::Ui, time: f32, duration: f32) -> Option<f32> {
         Pos2::new(track.left() + track.width() * progress, track.center().y),
         5.0,
         theme::CREAM,
+    );
+    ui.add_space(2.0);
+    // Paint both ends into one fixed-height strip. A nested horizontal layout
+    // here reserved the rest of the page's height on short phones, pushing the
+    // chord diagrams below the screen.
+    let (time_rect, _) = ui.allocate_exact_size(Vec2::new(width, 15.0), Sense::hover());
+    let painter = ui.painter();
+    painter.text(
+        time_rect.left_center(),
+        Align2::LEFT_CENTER,
+        theme::format_time(time),
+        theme::regular(11.0),
+        theme::MUTED,
+    );
+    painter.text(
+        time_rect.right_center(),
+        Align2::RIGHT_CENTER,
+        format!("−{}", theme::format_time((duration - time).max(0.0))),
+        theme::regular(11.0),
+        theme::MUTED,
     );
     if !(response.dragged() || response.clicked()) {
         return None;
