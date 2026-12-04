@@ -482,6 +482,16 @@ mod tests {
         preview.capture(&mut app, phone, &directory.join("song-capo.ppm"));
 
         if let Some(analysis) = app.analysis.as_mut() {
+            analysis.key = Some("Bm".to_string());
+            analysis.capo = 0;
+            analysis.transpose = 0;
+        }
+        preview.capture(&mut app, phone, &directory.join("song-minor.ppm"));
+        if let Some(analysis) = app.analysis.as_mut() {
+            analysis.key = Some("D".to_string());
+        }
+
+        if let Some(analysis) = app.analysis.as_mut() {
             analysis.transpose = 2;
             analysis.capo = 2;
         }

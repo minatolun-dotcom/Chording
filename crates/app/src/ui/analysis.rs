@@ -170,21 +170,19 @@ fn bullet(ui: &mut egui::Ui, text: &str) {
     });
 }
 
-/// Key and tempo, with the song's progression in roman numerals just
-/// underneath. Everything sits directly on the page rather than in a card.
+/// Tempo, with the song's progression in roman numerals just underneath.
+/// Everything sits directly on the page rather than in a card; the key itself
+/// rides on the waveform so this row stays uncrowded.
 ///
-/// Transpose and the capo both move the shape key, so the badge, the numerals
-/// and the diagrams always agree. The tempo stepper trims the detected BPM and
-/// Reset puts transpose, capo and tempo back to their defaults. Returns
-/// `(undo, changed)` for the caller to apply after the analysis is restored.
+/// Transpose and the capo both move the shape key, so the timeline chip, the
+/// numerals and the diagrams always agree. The tempo stepper trims the
+/// detected BPM and Reset puts transpose, capo and tempo back to their
+/// defaults. Returns `(undo, changed)` for the caller to apply after the
+/// analysis is restored.
 fn meta_card(app: &ChordaiApp, ui: &mut egui::Ui, analysis: &mut Analysis) -> (bool, bool) {
     let mut changed = false;
-    let key = display_key(analysis)
-        .map(|key| key_label(&key))
-        .unwrap_or_else(|| "No key".to_string());
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 8.0;
-        theme::key_badge(ui, &key);
         if tempo_stepper(ui, analysis) {
             changed = true;
         }
@@ -304,13 +302,6 @@ fn progression(analysis: &Analysis) -> Option<Vec<String>> {
         }
     }
     (!numerals.is_empty()).then_some(numerals)
-}
-
-fn key_label(key: &str) -> String {
-    match key.strip_suffix('m') {
-        Some(root) => format!("{root} minor"),
-        None => format!("{key} major"),
-    }
 }
 
 /// Semitones applied to displayed chord labels. Transpose moves the song;
@@ -1011,6 +1002,31 @@ fn timeline(
         Stroke::new(1.6, theme::CREAM),
     );
     painter.circle_filled(Pos2::new(playhead_x, wave.top() - 2.0), 3.0, theme::CREAM);
+
+    // The key sits in the waveform's bottom-left corner as a compact chip:
+    // `D` for a major key, `Bm` for a minor one, so it needs no caption and
+    // no room in the controls above.
+    if let Some(key) = display_key(analysis) {
+        let font = theme::semibold(11.0);
+        let galley = painter.layout_no_wrap(key, font, theme::NAVY);
+        let height = 19.0;
+        let width = galley.size().x + 24.0;
+        let chip = Rect::from_min_size(
+            Pos2::new(wave.left() + 6.0, wave.bottom() - height - 6.0),
+            Vec2::new(width, height),
+        );
+        painter.rect_filled(chip, CornerRadius::same(9), theme::CREAM);
+        let note = Rect::from_center_size(
+            Pos2::new(chip.left() + 9.0, chip.center().y),
+            Vec2::splat(10.0),
+        );
+        theme::draw_icon(&painter, Icon::Note, note, theme::NAVY);
+        painter.galley(
+            Pos2::new(chip.left() + 16.0, chip.center().y - galley.size().y * 0.5),
+            galley,
+            theme::NAVY,
+        );
+    }
 
     // A tap on a beat opens that chord for correction. Taps elsewhere do
     // nothing, so scrolling never jumps the song by accident; seeking has
