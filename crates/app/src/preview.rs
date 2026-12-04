@@ -475,7 +475,42 @@ mod tests {
         preview.capture(&mut app, phone, &directory.join("songs-link.ppm"));
         app.link_open = false;
         app.song_query = "slow".to_string();
+        app.search.freeze(
+            "slow",
+            [
+                (
+                    "Slow Dancing In A Burning Room (Live in L.A.)",
+                    "codyates2181",
+                    "6:13",
+                ),
+                ("Slow Sunday Morning — guitar cover", "Nina Plays", "3:42"),
+                (
+                    "Slow Dancing In A Burning Room (Lyrics)",
+                    "Ethereal Music",
+                    "4:01",
+                ),
+                ("How to play slow blues on guitar", "Blues Lab", "12:08"),
+            ]
+            .into_iter()
+            .enumerate()
+            .map(
+                |(index, (title, author, duration))| chordai_core::source::YoutubeResult {
+                    video_id: format!("preview{index}"),
+                    title: title.to_string(),
+                    author: author.to_string(),
+                    duration: Some(duration.to_string()),
+                    thumbnail_url: None,
+                },
+            )
+            .collect(),
+        );
         preview.capture(&mut app, phone, &directory.join("songs-search.ppm"));
+        preview.capture(
+            &mut app,
+            Vec2::new(320.0, 640.0),
+            &directory.join("songs-search-small.ppm"),
+        );
+        app.search.unfreeze();
         app.song_query.clear();
 
         app.screen = Screen::Dictionary;
@@ -579,11 +614,14 @@ mod tests {
             &directory.join("update-ready-small.ppm"),
         );
         app.updater.toggle_expanded();
-        preview.capture(&mut app, phone, &directory.join("update-ready-expanded.ppm"));
+        preview.capture(
+            &mut app,
+            phone,
+            &directory.join("update-ready-expanded.ppm"),
+        );
         app.updater.toggle_expanded();
         app.updater = crate::update::Updater::preview(crate::update::Status::Failed {
-            message: "The download stopped early at 7.3 MB. Tap Resume to continue."
-                .to_string(),
+            message: "The download stopped early at 7.3 MB. Tap Resume to continue.".to_string(),
         });
         preview.capture(&mut app, phone, &directory.join("update-failed.ppm"));
         preview.capture(
@@ -633,7 +671,10 @@ mod tests {
             version: "0.4.13".to_string(),
         });
         preview.tap(&mut app, screen, Pos2::new(screen.x * 0.5 - 40.0, row_y));
-        assert!(app.updater.is_expanded(), "the pill label must accept a tap");
+        assert!(
+            app.updater.is_expanded(),
+            "the pill label must accept a tap"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 }

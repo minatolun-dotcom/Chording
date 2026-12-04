@@ -131,6 +131,145 @@ fn resolve_youtube(raw: &str) -> Result<String, SourceError> {
     })
 }
 
+/// One YouTube video from a search, trimmed to what the home page shows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct YoutubeResult {
+    pub video_id: String,
+    pub title: String,
+    pub author: String,
+    /// `m:ss` or `h:mm:ss` as YouTube reported it, when available.
+    pub duration: Option<String>,
+    /// A small still for the row; `None` falls back to a drawn tile.
+    pub thumbnail_url: Option<String>,
+}
+
+impl YoutubeResult {
+    pub fn url(&self) -> String {
+        format!("https://www.youtube.com/watch?v={}", self.video_id)
+    }
+}
+
+/// The smallest still that will still look sharp in a row, so a search does
+/// not pull a 720p frame per result.
+fn pick_thumbnail(thumbnails: &[innertube::Thumbnail]) -> Option<String> {
+    thumbnails
+        .iter()
+        .filter(|thumbnail| thumbnail.width >= 160)
+        .min_by_key(|thumbnail| thumbnail.width)
+        .or_else(|| thumbnails.iter().max_by_key(|thumbnail| thumbnail.width))
+        .map(|thumbnail| thumbnail.url.clone())
+}
+
+/// Thumbnails are tens of kilobytes; anything much larger is not one.
+const MAX_THUMBNAIL_BYTES: u64 = 4 * 1024 * 1024;
+
+fn thumbnail_client() -> &'static reqwest::blocking::Client {
+    static CLIENT: std::sync::OnceLock<reqwest::blocking::Client> = std::sync::OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::blocking::Client::builder()
+            .user_agent("chordai-rs/0.1")
+            .connect_timeout(Duration::from_secs(8))
+            .timeout(Duration::from_secs(12))
+            .build()
+            .unwrap_or_else(|_| reqwest::blocking::Client::new())
+    })
+}
+
+/// Fetch one search-result still. One shared client keeps the image host's
+/// connections warm across a whole result page.
+pub fn fetch_thumbnail(url: &str) -> Result<Vec<u8>, SourceError> {
+    let response = thumbnail_client().get(url).send()?.error_for_status()?;
+    if response
+        .content_length()
+        .is_some_and(|length| length > MAX_THUMBNAIL_BYTES)
+    {
+        return Err(SourceError::new("thumbnail is too large"));
+    }
+    let mut bytes = Vec::new();
+    response.take(MAX_THUMBNAIL_BYTES).read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+/// A reusable YouTube search client.
+///
+/// Building `Innertube` fetches player and visitor data, which costs more than
+/// the search itself. Keep one client alive and reuse it for every query so
+/// search-as-you-type stays fast.
+pub struct YoutubeSearch {
+    runtime: tokio::runtime::Runtime,
+    client: Option<innertube::Innertube>,
+}
+
+impl YoutubeSearch {
+    pub fn new() -> Result<Self, SourceError> {
+        let runtime = tokio::runtime::Runtime::new()
+            .map_err(|err| SourceError::new(format!("tokio runtime: {err}")))?;
+        Ok(Self {
+            runtime,
+            client: None,
+        })
+    }
+
+    /// Build the client ahead of the first query. Startup does not wait for
+    /// this; it runs on the search worker so the first keystroke is quick.
+    pub fn warm(&mut self) -> Result<(), SourceError> {
+        let client = &mut self.client;
+        self.runtime.block_on(async move {
+            use innertube::Innertube;
+
+            if client.is_none() {
+                *client = Some(
+                    Innertube::new()
+                        .await
+                        .map_err(|err| SourceError::new(format!("YouTube init failed: {err}")))?,
+                );
+            }
+            Ok(())
+        })
+    }
+
+    /// Videos matching `query`, relevance-ordered and capped at `limit`.
+    pub fn search(&mut self, query: &str, limit: usize) -> Result<Vec<YoutubeResult>, SourceError> {
+        let query = query.trim().to_string();
+        if query.is_empty() {
+            return Ok(Vec::new());
+        }
+        let limit = limit.max(1);
+        self.warm()?;
+        let client = &mut self.client;
+        self.runtime.block_on(async move {
+            use innertube::{SearchFilters, SearchResultItem, SearchTypeFilter};
+
+            let Some(yt) = client.as_ref() else {
+                return Ok(Vec::new());
+            };
+            let filters = SearchFilters {
+                search_type: Some(SearchTypeFilter::Video),
+                ..Default::default()
+            };
+            let results = yt
+                .search_with_filters(&query, Some(&filters), None)
+                .await
+                .map_err(|err| SourceError::new(format!("YouTube search failed: {err}")))?;
+            Ok(results
+                .items
+                .into_iter()
+                .filter_map(|item| match item {
+                    SearchResultItem::Video(video) => Some(YoutubeResult {
+                        video_id: video.video_id,
+                        title: video.title,
+                        author: video.author,
+                        duration: video.duration,
+                        thumbnail_url: pick_thumbnail(&video.thumbnails),
+                    }),
+                    _ => None,
+                })
+                .take(limit)
+                .collect())
+        })
+    }
+}
+
 fn resolve_soundcloud(raw: &str) -> Result<String, SourceError> {
     let runtime = tokio::runtime::Runtime::new()
         .map_err(|err| SourceError::new(format!("tokio runtime: {err}")))?;

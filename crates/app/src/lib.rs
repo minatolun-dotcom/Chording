@@ -1,6 +1,7 @@
 pub mod android;
 pub mod app;
 pub mod player;
+pub mod search;
 pub mod ui;
 pub mod update;
 

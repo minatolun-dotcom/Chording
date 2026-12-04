@@ -2,6 +2,7 @@
 use std::path::PathBuf;
 
 use chordai_core::library::LibraryEntry;
+use chordai_core::source::YoutubeResult;
 use eframe::egui::{
     self, Align2, CornerRadius, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Vec2,
 };
@@ -11,6 +12,11 @@ use crate::ui::theme;
 
 pub fn show(app: &mut ChordaiApp, ui: &mut egui::Ui) {
     app.scan_inbox_if_due();
+    app.search.poll(&app.song_query, ui.ctx());
+    if app.search.is_active() {
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(80));
+    }
 
     let entries: Vec<LibraryEntry> = app
         .library
@@ -45,40 +51,9 @@ pub fn show(app: &mut ChordaiApp, ui: &mut egui::Ui) {
         empty_state(ui);
     }
 
-    let query = app.song_query.trim().to_lowercase();
-    if !query.is_empty() {
+    if !app.song_query.trim().is_empty() {
         ui.add_space(18.0);
-        let matches: Vec<&LibraryEntry> = entries
-            .iter()
-            .rev()
-            .filter(|entry| {
-                entry.title.to_lowercase().contains(&query)
-                    || source_label(&entry.origin).to_lowercase().contains(&query)
-            })
-            .collect();
-        if matches.is_empty() {
-            theme::caption(ui, "No songs match that search.");
-        } else {
-            let height = (ui.clip_rect().bottom() - ui.cursor().top() - 8.0).max(96.0);
-            let width = ui.available_width();
-            ui.allocate_ui_with_layout(
-                Vec2::new(width, height),
-                egui::Layout::top_down(egui::Align::Min),
-                |ui| {
-                    egui::ScrollArea::vertical()
-                        .id_salt("song_search")
-                        .auto_shrink([false, false])
-                        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
-                        .show(ui, |ui| {
-                            ui.set_width(width);
-                            for entry in matches {
-                                song_row(app, ui, entry);
-                                ui.add_space(6.0);
-                            }
-                        });
-                },
-            );
-        }
+        search_results(app, ui, &entries);
     }
 
     if app.history_open {
@@ -86,6 +61,228 @@ pub fn show(app: &mut ChordaiApp, ui: &mut egui::Ui) {
     }
     if app.link_open {
         link_modal(app, ui);
+    }
+}
+
+/// Results for the home search box: songs already on this device first, then
+/// live YouTube matches. The whole list is bounded by the page, so the search
+/// field and actions never scroll away.
+fn search_results(app: &mut ChordaiApp, ui: &mut egui::Ui, entries: &[LibraryEntry]) {
+    let query = app.song_query.trim().to_lowercase();
+    let local: Vec<LibraryEntry> = entries
+        .iter()
+        .rev()
+        .filter(|entry| {
+            entry.title.to_lowercase().contains(&query)
+                || source_label(&entry.origin).to_lowercase().contains(&query)
+        })
+        .cloned()
+        .collect();
+    // Cloned once per frame: twelve small rows, and it lets the list be drawn
+    // while the app mutates itself underneath.
+    let videos = app.search.results.clone();
+    let error = app.search.error.clone();
+    let answered = !app.search.answered().is_empty();
+    let active = app.search.is_active();
+
+    let height = (ui.clip_rect().bottom() - ui.cursor().top() - 8.0).max(96.0);
+    let width = ui.available_width();
+    ui.allocate_ui_with_layout(
+        Vec2::new(width, height),
+        egui::Layout::top_down(egui::Align::Min),
+        |ui| {
+            egui::ScrollArea::vertical()
+                .id_salt("song_search")
+                .auto_shrink([false, false])
+                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                .show(ui, |ui| {
+                    ui.set_width(width);
+                    if !local.is_empty() {
+                        section_label(ui, "On this device");
+                        for entry in &local {
+                            song_row(app, ui, entry);
+                            ui.add_space(6.0);
+                        }
+                        ui.add_space(6.0);
+                    }
+                    if let Some(err) = &error {
+                        theme::caption(ui, err);
+                        return;
+                    }
+                    if videos.is_empty() {
+                        let text = if active {
+                            "Searching YouTube…"
+                        } else if answered {
+                            "No videos found."
+                        } else {
+                            "Type to search YouTube."
+                        };
+                        theme::caption(ui, text);
+                        return;
+                    }
+                    section_label(
+                        ui,
+                        if app.search.is_searching() {
+                            "YouTube · searching"
+                        } else {
+                            "YouTube"
+                        },
+                    );
+                    for video in &videos {
+                        let thumbnail = app.search.thumbnail(&video.video_id);
+                        video_row(app, ui, video, thumbnail);
+                        ui.add_space(6.0);
+                    }
+                });
+        },
+    );
+}
+
+/// Centre-crop a still to the square tile, whatever its aspect ratio.
+fn square_uv(size: Vec2) -> Rect {
+    if size.x > size.y {
+        let half = 0.5 * size.y / size.x;
+        Rect::from_min_max(Pos2::new(0.5 - half, 0.0), Pos2::new(0.5 + half, 1.0))
+    } else if size.y > size.x {
+        let half = 0.5 * size.x / size.y;
+        Rect::from_min_max(Pos2::new(0.0, 0.5 - half), Pos2::new(1.0, 0.5 + half))
+    } else {
+        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0))
+    }
+}
+
+fn section_label(ui: &mut egui::Ui, text: &str) {
+    ui.add_space(2.0);
+    ui.label(
+        RichText::new(text.to_uppercase())
+            .font(theme::medium(10.5))
+            .color(theme::MUTED.gamma_multiply(0.85)),
+    );
+    ui.add_space(6.0);
+}
+
+/// A YouTube match: tap to download it into the library, where it is analysed
+/// like a local file. The row stays honest while its download runs.
+fn video_row(
+    app: &mut ChordaiApp,
+    ui: &mut egui::Ui,
+    video: &YoutubeResult,
+    thumbnail: Option<egui::TextureHandle>,
+) {
+    let width = ui.available_width();
+    let height = 68.0;
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click());
+    let importing = app.importing.as_deref() == Some(video.video_id.as_str());
+    let busy = app.importing.is_some();
+    let clickable = !busy;
+
+    ui.painter().rect_filled(
+        rect,
+        CornerRadius::same(16),
+        if clickable && response.hovered() {
+            theme::SURFACE_2
+        } else {
+            theme::SURFACE
+        },
+    );
+
+    let art = Rect::from_min_size(
+        Pos2::new(rect.left() + 10.0, rect.center().y - 22.0),
+        Vec2::splat(44.0),
+    );
+    match &thumbnail {
+        Some(texture) => {
+            let uv = square_uv(texture.size_vec2());
+            ui.put(
+                art,
+                egui::Image::new((texture.id(), art.size()))
+                    .uv(uv)
+                    .corner_radius(CornerRadius::same(12)),
+            );
+            if importing {
+                ui.painter().rect_filled(
+                    art,
+                    CornerRadius::same(12),
+                    theme::BG_DEEP.gamma_multiply(0.6),
+                );
+            }
+        }
+        None => {
+            let painter = ui.painter();
+            painter.rect_filled(art, CornerRadius::same(12), theme::SURFACE_3);
+            theme::draw_icon(
+                painter,
+                theme::Icon::Play,
+                Rect::from_center_size(art.center(), Vec2::splat(18.0)),
+                if importing {
+                    theme::MUTED
+                } else {
+                    theme::CREAM
+                },
+            );
+        }
+    }
+    let painter = ui.painter();
+
+    let text_left = art.right() + 12.0;
+    let icon_center = Pos2::new(rect.right() - 22.0, rect.center().y);
+    let text_right = icon_center.x - 18.0;
+    let title = elide(
+        ui,
+        &video.title,
+        theme::medium(14.5),
+        (text_right - text_left).max(40.0),
+    );
+    painter.text(
+        Pos2::new(text_left, rect.top() + 24.0),
+        Align2::LEFT_CENTER,
+        title,
+        theme::medium(14.5),
+        theme::INK,
+    );
+    let detail = if importing {
+        "Downloading…".to_string()
+    } else {
+        match &video.duration {
+            Some(duration) => format!("{} · {duration}", video.author),
+            None => video.author.clone(),
+        }
+    };
+    let detail = elide(
+        ui,
+        &detail,
+        theme::regular(11.5),
+        (text_right - text_left).max(40.0),
+    );
+    painter.text(
+        Pos2::new(text_left, rect.top() + 44.0),
+        Align2::LEFT_CENTER,
+        detail,
+        theme::regular(11.5),
+        if importing {
+            theme::CREAM_DIM
+        } else {
+            theme::MUTED
+        },
+    );
+
+    theme::draw_icon(
+        ui.painter(),
+        if importing {
+            theme::Icon::Waveform
+        } else {
+            theme::Icon::Download
+        },
+        Rect::from_center_size(icon_center, Vec2::splat(19.0)),
+        if clickable && response.hovered() {
+            theme::CREAM
+        } else {
+            theme::MUTED.gamma_multiply(0.9)
+        },
+    );
+
+    if clickable && response.clicked() {
+        import_video(app, video);
     }
 }
 
@@ -529,6 +726,58 @@ fn add_url(app: &mut ChordaiApp) {
     let destination = inbox.join(file_name_for_url(&url));
     app.set_status("Downloading…");
     app.start_download(url, destination, inbox);
+}
+
+/// Download a YouTube match into the inbox under its own title. The inbox
+/// scanner turns it into a library entry and opens it for analysis.
+fn import_video(app: &mut ChordaiApp, video: &YoutubeResult) {
+    if app.importing.is_some() {
+        return;
+    }
+    if app.library.is_none() {
+        app.set_status("Library is not available.");
+        return;
+    }
+    let inbox = app.inbox();
+    if let Err(err) = std::fs::create_dir_all(&inbox) {
+        app.set_status(format!("Could not create inbox: {err}"));
+        return;
+    }
+    app.importing = Some(video.video_id.clone());
+    app.set_status(format!("Downloading “{}”…", video.title));
+    app.start_download(
+        video.url(),
+        inbox.join(file_name_for_title(&video.title)),
+        inbox,
+    );
+}
+
+/// The inbox keeps the title in the stem and a uuid for uniqueness; the library
+/// scanner strips the suffix again.
+fn file_name_for_title(title: &str) -> String {
+    let cleaned: String = title
+        .chars()
+        .map(|character| {
+            if character.is_ascii_alphanumeric() || matches!(character, ' ' | '-' | '_' | '.') {
+                character
+            } else {
+                ' '
+            }
+        })
+        .collect();
+    let stem: String = cleaned
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(60)
+        .collect();
+    let stem = if stem.is_empty() {
+        "YouTube".to_string()
+    } else {
+        stem.trim().to_string()
+    };
+    format!("{stem}__{}.mp3", uuid::Uuid::new_v4())
 }
 
 fn file_name_for_url(url: &str) -> String {

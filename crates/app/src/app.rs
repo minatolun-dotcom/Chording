@@ -68,6 +68,10 @@ pub struct ChordaiApp {
     pub(crate) url_input: String,
     /// Home-page song search, separate from the chord dictionary query.
     pub(crate) song_query: String,
+    /// Debounced YouTube results for `song_query`.
+    pub(crate) search: crate::search::Search,
+    /// YouTube video currently being downloaded, so its row can say so.
+    pub(crate) importing: Option<String>,
     /// The song list overlay, closed by default so the home page stays calm.
     pub(crate) history_open: bool,
     /// The add-from-a-link overlay; the file picker is opened directly.
@@ -246,6 +250,8 @@ impl ChordaiApp {
             screen: Screen::Library,
             url_input: String::new(),
             song_query: String::new(),
+            search: crate::search::Search::new(),
+            importing: None,
             history_open: false,
             link_open: false,
             instrument: "guitar".to_string(),
@@ -671,10 +677,15 @@ impl ChordaiApp {
                             Some(Err(err)) => self.set_status(format!("Import failed: {err}")),
                             None => self.set_status("Library is not available."),
                         }
+                        self.importing = None;
                     }
-                    Ok(Err(err)) => self.set_status(format!("Download failed: {err}")),
+                    Ok(Err(err)) => {
+                        self.importing = None;
+                        self.set_status(format!("Download failed: {err}"))
+                    }
                     Err(TryRecvError::Empty) => pending.push(Job::Download { inbox, rx }),
                     Err(TryRecvError::Disconnected) => {
+                        self.importing = None;
                         self.set_status("Download stopped unexpectedly.")
                     }
                 },
