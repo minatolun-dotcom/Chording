@@ -247,14 +247,15 @@ pub fn prepare_apk(app: &winit::platform::android::activity::AndroidApp, apk: &P
 
 /// Hand the downloaded APK to Android's PackageInstaller.
 ///
-/// The synchronous return lets the update card explain why nothing opened
-/// (usually the "install unknown apps" permission). PackageInstaller still asks the
-/// user to confirm the install; this call never installs silently.
+/// The call is posted to the Java main thread and returns at once: waiting for
+/// that thread from the UI loop froze the frame (and the Install tap) for up to
+/// four seconds, which is what made the installer feel stuck. The result is
+/// delivered on the returned channel and polled by the update card.
 #[cfg(target_os = "android")]
 pub fn install_apk(
     app: &winit::platform::android::activity::AndroidApp,
     apk: &Path,
-) -> Result<(), String> {
+) -> Result<std::sync::mpsc::Receiver<Result<(), String>>, String> {
     use jni::objects::{JObject, JString};
     use jni::refs::Global;
     use jni::{JValue, jni_sig, jni_str};
@@ -266,9 +267,9 @@ pub fn install_apk(
         return Err("Android is not ready to install the update.".to_string());
     }
 
+    let (sender, receiver) = std::sync::mpsc::channel();
     // Run on the Java main thread so `FindClass` uses the app's class loader;
     // a thread attached only for the call cannot see `UpdateInstaller`.
-    let (sender, receiver) = std::sync::mpsc::channel();
     app.run_on_java_main_thread(Box::new(move || {
         let outcome =
             std::panic::catch_unwind(|| -> Result<Result<(), String>, jni::errors::Error> {
@@ -305,11 +306,7 @@ pub fn install_apk(
         let _ = sender.send(result);
     }));
 
-    match receiver.recv_timeout(std::time::Duration::from_secs(4)) {
-        Ok(Ok(())) => Ok(()),
-        Ok(Err(reason)) => Err(reason),
-        Err(_) => Err("The installer did not respond.".to_string()),
-    }
+    Ok(receiver)
 }
 
 #[cfg(test)]

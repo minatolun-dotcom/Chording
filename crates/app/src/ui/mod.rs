@@ -145,10 +145,9 @@ fn source_label(origin: &str) -> String {
     }
 }
 
-/// A compact floating update card above the navigation, or above the bottom
-/// of the song screen. It starts minimized on every launch: the row shows just
-/// the version, progress and the one action that matters, and tapping it opens
-/// the release notes and details without leaving the page.
+/// A small floating update pill centred above the navigation, or above the
+/// bottom of the song screen. It starts minimized and shows only the version
+/// and the one action that matters; tapping the label opens the release notes.
 pub(crate) fn update_popup(app: &mut ChordaiApp, ui: &mut egui::Ui) {
     if !app.updater.should_show() {
         return;
@@ -162,20 +161,22 @@ pub(crate) fn update_popup(app: &mut ChordaiApp, ui: &mut egui::Ui) {
         app.screen,
         Screen::Library | Screen::Dictionary | Screen::About
     );
-    let bottom = app.insets.bottom + if nav { theme::NAV_HEIGHT } else { 0.0 } + 12.0;
-    let right = app.insets.right + 14.0;
-    let width = (ui.ctx().content_rect().width() - right - 16.0).clamp(230.0, 280.0);
+    let bottom = app.insets.bottom + if nav { theme::NAV_HEIGHT } else { 0.0 } + 14.0;
+    let available = ui.ctx().content_rect().width() - app.insets.left - app.insets.right;
+    let max_width = (available - 32.0).clamp(180.0, 320.0);
+    let expanded = app.updater.is_expanded();
+    let content_width = max_width.min(300.0);
 
     egui::Area::new(egui::Id::unique("update_popup"))
         .order(egui::Order::Foreground)
         .movable(false)
         .fade_in(false)
-        .anchor(Align2::RIGHT_BOTTOM, Vec2::new(-right, -bottom))
+        .anchor(Align2::CENTER_BOTTOM, Vec2::new(0.0, -bottom))
         .show(ui.ctx(), |ui| {
-            ui.set_width(width);
+            ui.set_max_width(max_width);
             egui::Frame::default()
                 .fill(theme::SURFACE_2)
-                .corner_radius(CornerRadius::same(16))
+                .corner_radius(CornerRadius::same(if expanded { 16 } else { 22 }))
                 .stroke(Stroke::new(1.0, theme::LINE))
                 .shadow(egui::epaint::Shadow {
                     offset: [0, 6],
@@ -183,96 +184,73 @@ pub(crate) fn update_popup(app: &mut ChordaiApp, ui: &mut egui::Ui) {
                     spread: 0,
                     color: Color32::from_black_alpha(110),
                 })
-                .inner_margin(egui::Margin::symmetric(13, 8))
+                .inner_margin(if expanded {
+                    egui::Margin::symmetric(14, 9)
+                } else {
+                    egui::Margin::symmetric(12, 5)
+                })
                 .show(ui, |ui| {
-                    ui.set_width(width - 26.0);
-                    // The compact row is a status line, not a form: do not let
-                    // the 44 pt touch minimum inflate the whole card.
-                    ui.spacing_mut().interact_size.y = 32.0;
-                    let (title, subtitle) = match &status {
-                        Status::Downloading {
-                            version,
-                            received,
-                            total,
-                        } => (
-                            format!("Update {version}"),
-                            download_detail(*received, *total),
-                        ),
-                        Status::Ready { version } => (
-                            format!("Update {version} ready"),
-                            app.updater
-                                .notice()
-                                .unwrap_or("Tap Install to update.")
-                                .to_string(),
-                        ),
-                        Status::Failed { .. } => (
-                            "Update paused".to_string(),
-                            "Tap Resume to continue.".to_string(),
-                        ),
-                        _ => ("Update".to_string(), String::new()),
-                    };
-
+                    if expanded {
+                        ui.set_width(content_width - 28.0);
+                    }
+                    // The pill row stays in both states, so tapping the label
+                    // always opens or closes the notes and the action is never
+                    // lost.
+                    ui.spacing_mut().interact_size.y = 26.0;
                     ui.horizontal(|ui| {
-                        status_glyph(ui, &status);
-                        let text = ui
-                            .vertical(|ui| {
-                                ui.spacing_mut().item_spacing.y = 1.0;
-                                ui.set_max_width((width - 138.0).max(90.0));
-                                ui.label(
-                                    RichText::new(title)
-                                        .font(theme::semibold(13.0))
-                                        .color(theme::INK),
-                                )
-                                .on_hover_cursor(egui::CursorIcon::PointingHand);
-                                ui.label(
-                                    RichText::new(subtitle)
-                                        .font(theme::regular(11.0))
-                                        .color(theme::MUTED),
-                                )
-                                .on_hover_cursor(egui::CursorIcon::PointingHand);
-                            })
-                            .response
-                            .interact(Sense::click());
-                        if text.clicked() {
+                        ui.spacing_mut().item_spacing.x = 7.0;
+                        let mut tapped = status_glyph(ui, &status).clicked();
+                        let label = match &status {
+                            Status::Downloading { version, .. } | Status::Ready { version } => {
+                                format!("Update {version}")
+                            }
+                            Status::Failed { .. } => "Update paused".to_string(),
+                            _ => "Update".to_string(),
+                        };
+                        tapped |= ui
+                            .label(
+                                RichText::new(label)
+                                    .font(theme::semibold(12.5))
+                                    .color(theme::INK),
+                            )
+                            .interact(Sense::click())
+                            .clicked();
+                        if tapped {
                             toggle = true;
                         }
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if chevron_button(ui, app.updater.is_expanded()).clicked() {
-                                toggle = true;
-                            }
-                            match &status {
-                                Status::Ready { .. } if !app.updater.is_expanded() => {
-                                    if theme::chip(ui, "Install", true).clicked() {
-                                        install = true;
-                                    }
+                        match &status {
+                            Status::Downloading {
+                                received, total, ..
+                            } => {
+                                if let Some(total) = total.filter(|total| *total > 0) {
+                                    let percent = (*received as f64 / total as f64 * 100.0)
+                                        .clamp(0.0, 100.0)
+                                        as u32;
+                                    ui.label(
+                                        RichText::new(format!("{percent}%"))
+                                            .font(theme::medium(11.0))
+                                            .color(theme::MUTED),
+                                    );
                                 }
-                                Status::Failed { .. } => {
-                                    if theme::chip(ui, "Resume", false).clicked() {
-                                        resume = true;
-                                    }
-                                }
-                                _ => {}
                             }
-                        });
+                            Status::Ready { .. } => {
+                                if pill_action(ui, "Install").clicked() {
+                                    install = true;
+                                }
+                            }
+                            Status::Failed { .. } => {
+                                if pill_action(ui, "Resume").clicked() {
+                                    resume = true;
+                                }
+                            }
+                            _ => {}
+                        }
                     });
 
-                    if app.updater.is_expanded() {
-                        let (detail_install, detail_resume) = details(app, ui, &status, width);
-                        install |= detail_install;
-                        resume |= detail_resume;
-                    } else {
-                        progress_bar(
-                            ui,
-                            app.updater.received(),
-                            app.updater.total(),
-                            matches!(&status, Status::Ready { .. }),
-                        );
+                    if expanded {
+                        details(app, ui, &status);
                     }
                 });
-            // The card paints a few points past the area's measured content
-            // (its frame/shadow); reserve that strip so the whole visible card
-            // is inside the layer that receives taps.
-            ui.add_space(12.0);
         });
 
     if toggle {
@@ -286,60 +264,46 @@ pub(crate) fn update_popup(app: &mut ChordaiApp, ui: &mut egui::Ui) {
     }
 }
 
-/// Expanded update details. Returns the actions the user asked for, so the
-/// caller can keep the popup's own borrow short and apply them after the area.
-fn details(app: &ChordaiApp, ui: &mut egui::Ui, status: &Status, width: f32) -> (bool, bool) {
-    let mut install = false;
-    let mut resume = false;
-    // Information rows are text, not controls: keep them short so the card
-    // stays compact instead of inheriting the 44 pt touch minimum.
+/// The one action inside the pill: a cream lozenge small enough to sit on the
+/// same line as the version.
+fn pill_action(ui: &mut egui::Ui, text: &str) -> egui::Response {
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text.to_owned(), theme::semibold(12.0), theme::NAVY);
+    let width = galley.size().x + 22.0;
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 26.0), Sense::click());
+    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+    let fill = if response.is_pointer_button_down_on() {
+        theme::CREAM.gamma_multiply(0.85)
+    } else if response.hovered() {
+        theme::CREAM.gamma_multiply(0.93)
+    } else {
+        theme::CREAM
+    };
+    ui.painter().rect_filled(rect, CornerRadius::same(13), fill);
+    ui.painter()
+        .galley(rect.center() - galley.size() * 0.5, galley, theme::NAVY);
+    response
+}
+
+/// Notes under the pill, shown only when the card is expanded. Short by
+/// design: a couple of lines and no repeated version or size readouts.
+fn details(app: &ChordaiApp, ui: &mut egui::Ui, status: &Status) {
     ui.spacing_mut().interact_size.y = 18.0;
-    ui.spacing_mut().item_spacing.y = 4.0;
-    ui.add_space(8.0);
-    let top = ui.cursor().top();
-    ui.painter().hline(
-        ui.available_rect_before_wrap().x_range(),
-        top,
-        Stroke::new(1.0, theme::LINE),
-    );
-    ui.add_space(10.0);
+    ui.spacing_mut().item_spacing.y = 5.0;
+    ui.add_space(6.0);
 
     let notes = app.updater.notes();
     if !notes.is_empty() {
-        ui.label(
-            RichText::new("What's new")
-                .font(theme::medium(11.5))
-                .color(theme::MUTED),
-        );
-        ui.add_space(3.0);
         ui.label(
             RichText::new(notes)
                 .font(theme::regular(12.0))
                 .color(theme::CREAM_DIM)
                 .line_height(Some(17.0)),
         );
-        ui.add_space(10.0);
     }
 
-    let size = match app.updater.total() {
-        Some(total) => megabytes(total),
-        None if app.updater.received() > 0 => {
-            format!("{} so far", megabytes(app.updater.received()))
-        }
-        None => "—".to_string(),
-    };
-    let state = match status {
-        Status::Downloading { .. } => "Downloading",
-        Status::Ready { .. } => "Ready to install",
-        Status::Failed { .. } => "Paused",
-        _ => "—",
-    };
-    detail_row(ui, "Version", app.updater.version().unwrap_or("—"));
-    detail_row(ui, "Download", &size);
-    detail_row(ui, "Status", state);
-
     if let Status::Failed { message } = status {
-        ui.add_space(6.0);
         ui.label(
             RichText::new(message)
                 .font(theme::regular(12.0))
@@ -348,66 +312,29 @@ fn details(app: &ChordaiApp, ui: &mut egui::Ui, status: &Status, width: f32) -> 
         );
     }
     if matches!(status, Status::Downloading { .. }) {
-        ui.add_space(8.0);
+        ui.add_space(4.0);
         progress_bar(ui, app.updater.received(), app.updater.total(), false);
     }
-
-    ui.add_space(10.0);
-    let button_width = (width - 24.0).max(120.0);
-    match status {
-        Status::Ready { .. } => {
-            install = theme::primary_button(ui, "Install update", button_width).clicked();
-        }
-        Status::Failed { .. } => {
-            resume = theme::primary_button(ui, "Resume download", button_width).clicked();
-        }
-        _ => {}
-    }
-    (install, resume)
 }
 
-fn status_glyph(ui: &mut egui::Ui, status: &Status) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::hover());
+fn status_glyph(ui: &mut egui::Ui, status: &Status) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::click());
+    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
     let painter = ui.painter();
     match status {
         Status::Ready { .. } => {
-            painter.circle_filled(rect.center(), 13.0, theme::CREAM);
-            theme::draw_icon(painter, Icon::Check, rect.shrink(8.0), theme::NAVY);
+            painter.circle_filled(rect.center(), 10.0, theme::CREAM);
+            theme::draw_icon(painter, Icon::Check, rect.shrink(6.0), theme::NAVY);
         }
         Status::Failed { .. } => {
-            painter.circle_filled(rect.center(), 13.0, theme::SURFACE_3);
-            theme::draw_icon(painter, Icon::Download, rect.shrink(8.0), theme::DANGER);
+            painter.circle_filled(rect.center(), 10.0, theme::SURFACE_3);
+            theme::draw_icon(painter, Icon::Download, rect.shrink(6.0), theme::DANGER);
         }
         _ => {
-            painter.circle_filled(rect.center(), 13.0, theme::SURFACE_3);
-            theme::draw_icon(painter, Icon::Download, rect.shrink(8.0), theme::CREAM);
+            painter.circle_filled(rect.center(), 10.0, theme::SURFACE_3);
+            theme::draw_icon(painter, Icon::Download, rect.shrink(6.0), theme::CREAM);
         }
     }
-}
-
-fn chevron_button(ui: &mut egui::Ui, expanded: bool) -> egui::Response {
-    let (rect, response) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::click());
-    if response.hovered() {
-        ui.painter()
-            .rect_filled(rect, CornerRadius::same(9), theme::SURFACE_3);
-    }
-    let center = rect.center();
-    let stroke = Stroke::new(1.6, theme::MUTED);
-    let lift = if expanded { -2.0 } else { 2.0 };
-    ui.painter().line_segment(
-        [
-            Pos2::new(center.x - 4.5, center.y - lift),
-            Pos2::new(center.x, center.y + lift),
-        ],
-        stroke,
-    );
-    ui.painter().line_segment(
-        [
-            Pos2::new(center.x, center.y + lift),
-            Pos2::new(center.x + 4.5, center.y - lift),
-        ],
-        stroke,
-    );
     response
 }
 
@@ -431,38 +358,6 @@ fn progress_bar(ui: &mut egui::Ui, received: u64, total: Option<u64>, complete: 
             theme::CREAM,
         );
     }
-}
-
-fn detail_row(ui: &mut egui::Ui, label: &str, value: &str) {
-    ui.horizontal(|ui| {
-        ui.label(
-            RichText::new(label)
-                .font(theme::regular(12.0))
-                .color(theme::MUTED),
-        );
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.label(
-                RichText::new(value)
-                    .font(theme::medium(12.0))
-                    .color(theme::INK),
-            );
-        });
-    });
-}
-
-fn download_detail(received: u64, total: Option<u64>) -> String {
-    match total.filter(|total| *total > 0) {
-        Some(total) => format!(
-            "{}% of {}",
-            (received as f64 / total as f64 * 100.0).clamp(0.0, 100.0) as u32,
-            megabytes(total)
-        ),
-        None => format!("{} downloaded", megabytes(received)),
-    }
-}
-
-fn megabytes(bytes: u64) -> String {
-    format!("{:.1} MB", bytes as f64 / 1_048_576.0)
 }
 
 pub fn about(app: &mut ChordaiApp, ui: &mut egui::Ui) {

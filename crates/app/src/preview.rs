@@ -491,18 +491,46 @@ mod tests {
         preview.capture(&mut app, phone, &directory.join("song-editing.ppm"));
         app.editing_segment = None;
         app.updater = crate::update::Updater::preview(crate::update::Status::Downloading {
-            version: "0.4.9".to_string(),
+            version: "0.4.10".to_string(),
             received: 7_300_000,
             total: Some(15_692_741),
         });
         preview.capture(&mut app, phone, &directory.join("update-minimized.ppm"));
+        preview.capture(
+            &mut app,
+            Vec2::new(320.0, 640.0),
+            &directory.join("update-minimized-small.ppm"),
+        );
         app.updater.toggle_expanded();
         preview.capture(&mut app, phone, &directory.join("update-expanded.ppm"));
+        preview.capture(
+            &mut app,
+            Vec2::new(320.0, 640.0),
+            &directory.join("update-expanded-small.ppm"),
+        );
         app.updater.toggle_expanded();
         app.updater = crate::update::Updater::preview(crate::update::Status::Ready {
-            version: "0.4.9".to_string(),
+            version: "0.4.10".to_string(),
         });
         preview.capture(&mut app, phone, &directory.join("update-ready.ppm"));
+        preview.capture(
+            &mut app,
+            Vec2::new(320.0, 640.0),
+            &directory.join("update-ready-small.ppm"),
+        );
+        app.updater.toggle_expanded();
+        preview.capture(&mut app, phone, &directory.join("update-ready-expanded.ppm"));
+        app.updater.toggle_expanded();
+        app.updater = crate::update::Updater::preview(crate::update::Status::Failed {
+            message: "The download stopped early at 7.3 MB. Tap Resume to continue."
+                .to_string(),
+        });
+        preview.capture(&mut app, phone, &directory.join("update-failed.ppm"));
+        preview.capture(
+            &mut app,
+            Vec2::new(320.0, 640.0),
+            &directory.join("update-failed-small.ppm"),
+        );
 
         app.cursor_time = None;
         app.analysis = None;

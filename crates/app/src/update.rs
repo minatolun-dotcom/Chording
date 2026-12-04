@@ -300,6 +300,8 @@ impl Updater {
                 total,
             } => (Some(version.clone()), *received, *total),
             Status::Ready { version } => (Some(version.clone()), 15_692_741, Some(15_692_741)),
+            // Keep the card visible so its paused state can be previewed.
+            Status::Failed { .. } => (Some("0.4.10".to_string()), 0, None),
             _ => (None, 0, None),
         };
         let apk = Some(PathBuf::from("/tmp/Chording-preview.apk"));

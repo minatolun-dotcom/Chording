@@ -101,8 +101,16 @@ public final class UpdateInstaller {
                     Log.e("ChordingUpdate", "could not prepare the update", error);
                 }
             }
-            if (sessionId != -1) {
-                commit(context, sessionId);
+            if (sessionId != -1 && commit(context, sessionId)) {
+                return;
+            }
+            // A staged session can go stale, for example when Android reclaims
+            // it while the app is in the background. Copy once more and commit
+            // that session instead of leaving the tap with nothing to show.
+            try {
+                commit(context, copyIntoSession(context, apk));
+            } catch (Exception error) {
+                Log.e("ChordingUpdate", "could not install the update", error);
             }
         }, "chording-update").start();
         return null;
@@ -182,7 +190,8 @@ public final class UpdateInstaller {
         }
     }
 
-    private static void commit(Context context, int sessionId) {
+    /** Returns true when Android accepted the commit (its UI opens next). */
+    private static boolean commit(Context context, int sessionId) {
         try {
             PackageInstaller installer = context.getPackageManager().getPackageInstaller();
             PackageInstaller.Session session = installer.openSession(sessionId);
@@ -197,9 +206,11 @@ public final class UpdateInstaller {
                     PendingIntent.getActivity(context, sessionId, result, flags);
             session.commit(pending.getIntentSender());
             session.close();
+            return true;
         } catch (Exception error) {
             Log.e("ChordingUpdate", "could not install the update", error);
             abandon(context, sessionId);
+            return false;
         }
     }
 

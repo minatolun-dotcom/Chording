@@ -110,6 +110,9 @@ pub struct ChordaiApp {
     pub(crate) timeline_momentum: f32,
     /// Launch-time update check and downloaded APK.
     pub(crate) updater: crate::update::Updater,
+    /// Result of the asynchronous installer launch, polled from `draw`.
+    #[cfg(target_os = "android")]
+    pub(crate) install_rx: Option<Receiver<Result<(), String>>>,
     /// Audio playback for the selected song.
     pub(crate) player: Player,
     #[cfg(target_os = "android")]
@@ -260,6 +263,8 @@ impl ChordaiApp {
             follow_cursor: false,
             timeline_momentum: 0.0,
             updater: crate::update::Updater::default(),
+            #[cfg(target_os = "android")]
+            install_rx: None,
             player,
             #[cfg(target_os = "android")]
             android_app,
@@ -854,8 +859,14 @@ impl ChordaiApp {
     pub(crate) fn draw(&mut self, ui: &mut egui::Ui) {
         self.refresh_insets();
         self.poll_jobs();
+        #[cfg(target_os = "android")]
+        self.poll_install();
         if self.updater.poll() {
             ui.ctx().request_repaint();
+        }
+        #[cfg(target_os = "android")]
+        if self.install_rx.is_some() {
+            ui.ctx().request_repaint_after(Duration::from_millis(120));
         }
         // A freshly downloaded APK is staged right away: the session copy is
         // what used to make tapping Install feel slow.
@@ -986,15 +997,20 @@ impl ChordaiApp {
         };
         #[cfg(target_os = "android")]
         {
+            // The Java call only starts the installer; it is answered on the
+            // update card's next frame, so a tap never blocks the UI.
+            if self.install_rx.is_some() {
+                return;
+            }
             let Some(app) = self.android_app.as_ref() else {
                 self.updater.set_notice("Android is not available.");
                 return;
             };
             match crate::android::install_apk(app, &path) {
-                Ok(()) => self.updater.set_notice("Opening the Android installer…"),
-                Err(reason) if reason == "permission" => self
-                    .updater
-                    .set_notice("Allow installs from Chording, then tap Install again."),
+                Ok(receiver) => {
+                    self.install_rx = Some(receiver);
+                    self.updater.set_notice("Opening the Android installer…");
+                }
                 Err(reason) => self.updater.set_notice(reason),
             }
         }
@@ -1003,6 +1019,33 @@ impl ChordaiApp {
             let _ = path;
             self.updater
                 .set_notice("Installing is only available in the Android build.");
+        }
+    }
+
+    /// Collect the installer's answer without waiting for it. `permission`
+    /// means Android needs the "install unknown apps" toggle first.
+    #[cfg(target_os = "android")]
+    fn poll_install(&mut self) {
+        let Some(receiver) = &self.install_rx else {
+            return;
+        };
+        match receiver.try_recv() {
+            Ok(Ok(())) => self.install_rx = None,
+            Ok(Err(reason)) => {
+                self.install_rx = None;
+                if reason == "permission" {
+                    self.updater
+                        .set_notice("Allow installs from Chording, then tap Install again.");
+                } else {
+                    self.updater.set_notice(reason);
+                }
+            }
+            Err(TryRecvError::Empty) => {}
+            Err(TryRecvError::Disconnected) => {
+                self.install_rx = None;
+                self.updater
+                    .set_notice("The installer did not respond. Tap Install again.");
+            }
         }
     }
 }
