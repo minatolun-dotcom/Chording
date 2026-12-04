@@ -124,6 +124,13 @@ fn missing(ui: &mut egui::Ui, title: &str, detail: &str) {
 }
 
 fn analyse_state(app: &mut ChordaiApp, ui: &mut egui::Ui, entry: &LibraryEntry) {
+    // A first pass used to take the whole page. While it runs, show one small
+    // card so the song still feels open and the progress is all there is.
+    if app.is_busy() {
+        analysing(ui, entry);
+        return;
+    }
+
     ui.add_space(4.0);
     theme::title(ui, "Not analysed yet");
     ui.add_space(18.0);
@@ -139,16 +146,7 @@ fn analyse_state(app: &mut ChordaiApp, ui: &mut egui::Ui, entry: &LibraryEntry) 
             );
         });
         ui.add_space(16.0);
-        if app.is_busy() {
-            ui.horizontal(|ui| {
-                ui.spinner();
-                ui.label(
-                    RichText::new("Analysing…")
-                        .font(theme::regular(13.5))
-                        .color(theme::MUTED),
-                );
-            });
-        } else if theme::primary_button(ui, "Analyse this song", ui.available_width()).clicked() {
+        if theme::primary_button(ui, "Analyse this song", ui.available_width()).clicked() {
             app.reanalyse();
         }
     });
@@ -161,6 +159,48 @@ fn analyse_state(app: &mut ChordaiApp, ui: &mut egui::Ui, entry: &LibraryEntry) 
         bullet(ui, "The key and the tempo");
         bullet(ui, "Playable diagrams for every chord in the song");
     });
+}
+
+/// The compact first-analysis card: the song name and one moving progress bar.
+fn analysing(ui: &mut egui::Ui, entry: &LibraryEntry) {
+    ui.add_space(6.0);
+    theme::card(ui, |ui| {
+        ui.add(
+            egui::Label::new(
+                RichText::new(&entry.title)
+                    .font(theme::semibold(14.5))
+                    .color(theme::INK),
+            )
+            .truncate(),
+        );
+        ui.add_space(12.0);
+        analysis_progress(ui, ui.available_width());
+        ui.add_space(10.0);
+        ui.label(
+            RichText::new("Analysing on this device…")
+                .font(theme::regular(12.5))
+                .color(theme::MUTED),
+        );
+    });
+}
+
+/// An indeterminate bar: a lit segment sweeps left to right until the analysis
+/// lands. There is no honest percentage to show, so nothing pretends to be one.
+fn analysis_progress(ui: &mut egui::Ui, width: f32) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 6.0), Sense::hover());
+    let radius = CornerRadius::same(3);
+    let now = ui.input(|input| input.time) as f32;
+    let painter = ui.painter();
+    painter.rect_filled(rect, radius, theme::SURFACE_3);
+    let sweep = (rect.width() * 0.28).max(56.0);
+    let phase = (now * 0.8).fract();
+    let left = rect.left() - sweep + phase * (rect.width() + sweep);
+    painter.with_clip_rect(rect).rect_filled(
+        Rect::from_min_size(Pos2::new(left, rect.top()), Vec2::new(sweep, rect.height())),
+        radius,
+        theme::CREAM,
+    );
+    ui.ctx().request_repaint();
 }
 
 fn bullet(ui: &mut egui::Ui, text: &str) {

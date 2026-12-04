@@ -5,23 +5,54 @@ use std::path::{Path, PathBuf};
 #[cfg(target_os = "android")]
 static BACK_NAVIGABLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Set by the JNI back bridge and consumed by the next frame.
+#[cfg(target_os = "android")]
+static BACK_PRESSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Kept so the back bridge can wake the UI thread. A repaint request is the
+/// only wake-up winit acts on, and `egui::Context` is safe to use off-thread.
+#[cfg(target_os = "android")]
+static CONTEXT: std::sync::OnceLock<eframe::egui::Context> = std::sync::OnceLock::new();
+
+/// Remember the UI context so back presses can wake the event loop.
+#[cfg(target_os = "android")]
+pub fn listen_for_back(ctx: &eframe::egui::Context) {
+    let _ = CONTEXT.set(ctx.clone());
+}
+
 /// Tell the activity whether a back press can be handled inside the app.
 #[cfg(target_os = "android")]
 pub fn set_back_navigable(navigable: bool) {
     BACK_NAVIGABLE.store(navigable, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Take a back press forwarded by the activity, if one is waiting.
+#[cfg(target_os = "android")]
+pub fn take_back_press() -> bool {
+    BACK_PRESSED.swap(false, std::sync::atomic::Ordering::Relaxed)
+}
+
 /// JNI entry point for `MainActivity.nativeBack()`.
 ///
 /// Returning `true` keeps the activity alive so the UI can leave the current
 /// screen; `false` lets Android finish it when the app is already at the root.
+///
+/// `super.dispatchKeyEvent` does not reach the native input queue, so the press
+/// is recorded here and a repaint wakes the loop instead.
 #[cfg(target_os = "android")]
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_chordairust_app_MainActivity_nativeBack(
     _env: jni::sys::JNIEnv,
     _class: jni::sys::jclass,
 ) -> jni::sys::jboolean {
-    BACK_NAVIGABLE.load(std::sync::atomic::Ordering::Relaxed)
+    if !BACK_NAVIGABLE.load(std::sync::atomic::Ordering::Relaxed) {
+        return jni::sys::JNI_FALSE;
+    }
+    BACK_PRESSED.store(true, std::sync::atomic::Ordering::Relaxed);
+    if let Some(ctx) = CONTEXT.get() {
+        ctx.request_repaint();
+    }
+    jni::sys::JNI_TRUE
 }
 
 /// System-bar insets, already converted to egui points.

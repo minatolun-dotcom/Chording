@@ -880,18 +880,14 @@ impl ChordaiApp {
 
     pub(crate) fn draw(&mut self, ui: &mut egui::Ui) {
         // Android hands back to the activity rather than the window. The
-        // activity checks whether there is a screen to leave and replays the
-        // press as Escape, which reaches the UI as a normal key. Close the
-        // chord sheet first, then leave the song/settings screen; only a press
-        // on the library root lets the activity finish.
+        // activity asks whether there is a screen to leave, records the press
+        // and wakes this loop. Close the chord sheet first, then leave the
+        // song/settings screen; only a press on the library root lets the
+        // activity finish.
         #[cfg(target_os = "android")]
         {
-            let navigable = self.history_open
-                || self.link_open
-                || self.editing_segment.is_some()
-                || self.screen != Screen::Library;
-            crate::android::set_back_navigable(navigable);
-            if navigable && ui.input(|input| input.key_pressed(egui::Key::Escape)) {
+            let navigable = self.back_navigable();
+            if navigable && crate::android::take_back_press() {
                 if self.history_open || self.link_open {
                     self.history_open = false;
                     self.link_open = false;
@@ -1043,6 +1039,21 @@ impl ChordaiApp {
         // Floating above everything, clear of the navigation and the transport
         // controls: the update card must never shrink the page or cover a tap.
         ui::update_popup(self, ui);
+
+        // Declare the new state only after the frame has drawn it: a screen
+        // opened inside this frame (a selected song) must answer back before
+        // the activity would finish on the next press.
+        #[cfg(target_os = "android")]
+        crate::android::set_back_navigable(self.back_navigable());
+    }
+
+    /// Whether a back press can leave something inside the app.
+    #[cfg(target_os = "android")]
+    fn back_navigable(&self) -> bool {
+        self.history_open
+            || self.link_open
+            || self.editing_segment.is_some()
+            || self.screen != Screen::Library
     }
 
     /// Open Android's installer for the downloaded APK.

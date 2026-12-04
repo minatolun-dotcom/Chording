@@ -3,8 +3,6 @@ package com.chordairust.app;
 import android.app.NativeActivity;
 import android.os.Build;
 import android.os.Bundle;
-import android.os.SystemClock;
-import android.view.KeyEvent;
 import android.window.OnBackInvokedDispatcher;
 
 /**
@@ -37,16 +35,11 @@ public class MainActivity extends NativeActivity {
     }
 
     private void forwardBack() {
+        // nativeBack() records the press and wakes the UI thread itself. A
+        // replayed key event would not work: NativeActivity reads input from
+        // the native queue, not from the Java view hierarchy.
         if (!nativeBack()) {
             finish();
-            return;
         }
-        // An Escape key event wakes the native event loop and reaches the
-        // Rust UI as a normal key, unlike the consumed back gesture.
-        long now = SystemClock.uptimeMillis();
-        super.dispatchKeyEvent(new KeyEvent(
-                now, now, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_ESCAPE, 0));
-        super.dispatchKeyEvent(new KeyEvent(
-                now, now, KeyEvent.ACTION_UP, KeyEvent.KEYCODE_ESCAPE, 0));
     }
 }

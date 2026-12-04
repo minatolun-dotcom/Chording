@@ -28,6 +28,7 @@ fn android_main(app: AndroidApp) {
         options,
         Box::new(move |cc| {
             ui::theme::install(&cc.egui_ctx);
+            android::listen_for_back(&cc.egui_ctx);
             Ok(Box::new(ChordaiApp::new(Some(app.clone()))))
         }),
     )
