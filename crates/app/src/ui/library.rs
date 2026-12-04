@@ -18,39 +18,31 @@ pub fn show(app: &mut ChordaiApp, ui: &mut egui::Ui) {
         .map(|library| library.entries().to_vec())
         .unwrap_or_default();
 
-    // The home page is only the search and two actions. Songs live in the
+    // The home page is one search field and two actions. Songs live in the
     // history overlay, so nothing competes with the search box.
-    ui.add_space(14.0);
-    theme::search_field(
-        ui,
-        &mut app.song_query,
-        "Search songs",
-        ui.available_width(),
-    );
     ui.add_space(12.0);
-    let gap = 10.0;
-    let button_width = (ui.available_width() - gap) / 2.0;
+    theme::search_field(ui, &mut app.song_query, ui.available_width());
+    ui.add_space(10.0);
+
+    // Upload is the one bright control and opens the file manager straight
+    // away; History is a square companion that stays quiet until it has songs.
+    const HISTORY_SIZE: f32 = 62.0;
     ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = gap;
-        if action_button(ui, theme::Icon::Upload, "Upload", true, true, button_width).clicked() {
-            app.upload_open = true;
+        ui.spacing_mut().item_spacing.x = 10.0;
+        let upload_width = ui.available_width() - HISTORY_SIZE - 10.0;
+        if upload_button(ui, upload_width).clicked() {
+            pick_file(app);
         }
-        if action_button(
-            ui,
-            theme::Icon::History,
-            "History",
-            false,
-            !entries.is_empty(),
-            button_width,
-        )
-        .clicked()
-        {
+        if history_button(ui, HISTORY_SIZE, !entries.is_empty()).clicked() {
             app.history_open = true;
         }
     });
-    if entries.is_empty() {
-        ui.add_space(16.0);
-        theme::caption(ui, "No songs yet. Upload one to get started.");
+    ui.add_space(2.0);
+    if link_action(ui).clicked() {
+        app.link_open = true;
+    }
+    if entries.is_empty() && app.song_query.trim().is_empty() {
+        empty_state(ui);
     }
 
     let query = app.song_query.trim().to_lowercase();
@@ -92,70 +84,135 @@ pub fn show(app: &mut ChordaiApp, ui: &mut egui::Ui) {
     if app.history_open {
         history_modal(app, ui, &entries);
     }
-    if app.upload_open {
-        upload_modal(app, ui);
+    if app.link_open {
+        link_modal(app, ui);
     }
 }
 
-/// One of the two home actions. Upload is the only filled control on the page;
-/// History is quieter and dims when there is nothing to list.
-fn action_button(
-    ui: &mut egui::Ui,
-    icon: theme::Icon,
-    label: &str,
-    primary: bool,
-    enabled: bool,
-    width: f32,
-) -> egui::Response {
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 58.0), Sense::click());
-    let (fill, ink) = if !enabled {
-        (theme::SURFACE, theme::MUTED.gamma_multiply(0.55))
-    } else if primary {
-        let fill = if response.is_pointer_button_down_on() {
-            theme::CREAM.gamma_multiply(0.84)
-        } else if response.hovered() {
-            theme::CREAM.gamma_multiply(0.93)
-        } else {
-            theme::CREAM
-        };
-        (fill, theme::NAVY)
+/// The bright control on the page. The icon and label are centred together so
+/// the button reads as one object instead of a card with a label stuck to it.
+fn upload_button(ui: &mut egui::Ui, width: f32) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 56.0), Sense::click());
+    let fill = if response.is_pointer_button_down_on() {
+        theme::CREAM.gamma_multiply(0.84)
+    } else if response.hovered() {
+        theme::CREAM.gamma_multiply(0.93)
     } else {
-        let fill = if response.is_pointer_button_down_on() {
-            theme::SURFACE_3.gamma_multiply(0.8)
-        } else if response.hovered() {
-            theme::SURFACE_3
-        } else {
-            theme::SURFACE_2
-        };
-        (fill, theme::INK)
+        theme::CREAM
     };
     let painter = ui.painter();
     painter.rect_filled(rect, CornerRadius::same(16), fill);
-    if !primary {
-        painter.rect_stroke(
-            rect,
-            CornerRadius::same(16),
-            Stroke::new(1.0, theme::LINE),
-            StrokeKind::Inside,
-        );
-    }
+    let icon = Rect::from_center_size(
+        Pos2::new(rect.center().x - 34.0, rect.center().y),
+        Vec2::splat(20.0),
+    );
+    theme::draw_icon(painter, theme::Icon::Upload, icon, theme::NAVY);
+    painter.text(
+        Pos2::new(icon.right() + 9.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        "Upload",
+        theme::semibold(15.5),
+        theme::NAVY,
+    );
+    response
+}
+
+/// History is a square companion to Upload: same height, outlined rather than
+/// filled, and dimmed to a whisper when there is nothing to list.
+fn history_button(ui: &mut egui::Ui, size: f32, enabled: bool) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
+    let hovered = enabled && response.hovered();
+    let fill = if !enabled {
+        theme::BG_DEEP
+    } else if response.is_pointer_button_down_on() {
+        theme::SURFACE_3.gamma_multiply(0.8)
+    } else if hovered {
+        theme::SURFACE_2
+    } else {
+        theme::BG_DEEP
+    };
+    let ink = if enabled {
+        theme::INK
+    } else {
+        theme::MUTED.gamma_multiply(0.45)
+    };
+    let painter = ui.painter();
+    painter.rect_filled(rect, CornerRadius::same(16), fill);
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(16),
+        Stroke::new(
+            1.0,
+            if hovered {
+                theme::LINE
+            } else {
+                theme::LINE.gamma_multiply(0.8)
+            },
+        ),
+        StrokeKind::Inside,
+    );
     theme::draw_icon(
         painter,
-        icon,
+        theme::Icon::History,
         Rect::from_center_size(
-            Pos2::new(rect.left() + 26.0, rect.center().y),
-            Vec2::splat(22.0),
+            Pos2::new(rect.center().x, rect.center().y - 7.0),
+            Vec2::splat(20.0),
         ),
         ink,
     );
     painter.text(
-        Pos2::new(rect.left() + 46.0, rect.center().y),
-        Align2::LEFT_CENTER,
-        label,
-        theme::semibold(14.5),
-        ink,
+        Pos2::new(rect.center().x, rect.center().y + 15.0),
+        Align2::CENTER_CENTER,
+        "History",
+        theme::medium(10.0),
+        ink.gamma_multiply(0.9),
     );
     response
+}
+
+/// A quiet secondary affordance that still sits on the page gutter, so it
+/// lines up with the search field above instead of floating in its own inset.
+fn link_action(ui: &mut egui::Ui) -> egui::Response {
+    let (rect, response) =
+        ui.allocate_exact_size(Vec2::new(ui.available_width(), 30.0), Sense::click());
+    let color = if response.hovered() {
+        theme::CREAM_DIM
+    } else {
+        theme::MUTED
+    };
+    ui.painter().text(
+        Pos2::new(rect.left(), rect.center().y),
+        Align2::LEFT_CENTER,
+        "Add from a link",
+        theme::medium(13.0),
+        color,
+    );
+    response
+}
+
+/// An empty library gets a composed state rather than a line of text under the
+/// buttons: the brand mark, large and faint, then one short invitation.
+fn empty_state(ui: &mut egui::Ui) {
+    let remaining = (ui.clip_rect().bottom() - ui.cursor().top() - 12.0).max(0.0);
+    if remaining < 120.0 {
+        return;
+    }
+    ui.add_space((remaining - 120.0) * 0.34);
+    ui.vertical_centered(|ui| {
+        theme::mark_tinted(ui, 72.0, theme::CREAM.gamma_multiply(0.16));
+        ui.add_space(18.0);
+        ui.label(
+            RichText::new("No songs yet")
+                .font(theme::medium(16.0))
+                .color(theme::CREAM_DIM),
+        );
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new("Upload a track to see its chords")
+                .font(theme::regular(12.5))
+                .color(theme::MUTED),
+        );
+    });
 }
 
 fn overlay_frame() -> egui::Frame {
@@ -210,20 +267,20 @@ fn history_modal(app: &mut ChordaiApp, ui: &mut egui::Ui, entries: &[LibraryEntr
     }
 }
 
-/// Adding a song lives behind the Upload button: choose a file, or paste a
-/// link. The home page carries neither field until the user asks for it.
-fn upload_modal(app: &mut ChordaiApp, ui: &mut egui::Ui) {
+/// Adding a track by URL lives behind the small link action, so the file
+/// picker stays a single tap on Upload.
+fn link_modal(app: &mut ChordaiApp, ui: &mut egui::Ui) {
     let screen = ui.ctx().content_rect();
     let width = (screen.width() - 56.0).min(380.0);
     let busy = app.is_busy();
     let mut close = false;
-    let modal = egui::Modal::new(egui::Id::unique("upload_song"))
+    let modal = egui::Modal::new(egui::Id::unique("add_link"))
         .frame(overlay_frame())
         .show(ui.ctx(), |ui| {
             ui.set_width(width);
             ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new("Add a song")
+                    RichText::new("Add from a link")
                         .font(theme::semibold(19.0))
                         .color(theme::CREAM),
                 );
@@ -233,40 +290,43 @@ fn upload_modal(app: &mut ChordaiApp, ui: &mut egui::Ui) {
                     }
                 });
             });
-            ui.add_space(14.0);
-            if theme::primary_button(ui, "Choose audio file", width).clicked() {
-                pick_file(app);
-                close = true;
-            }
-            ui.add_space(16.0);
-            theme::caption(ui, "or paste a link");
-            ui.add_space(6.0);
+            ui.add_space(8.0);
+            theme::caption(
+                ui,
+                "Paste a direct audio link and it downloads to your library.",
+            );
+            ui.add_space(12.0);
             let gap = 8.0;
             let input_width = (width - 64.0 - gap).max(120.0);
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = gap;
-                theme::text_field(ui, &mut app.url_input, "https://…", input_width);
-                let fill = if busy { theme::SURFACE_2 } else { theme::CREAM };
-                let color = if busy { theme::MUTED } else { theme::NAVY };
-                let response = ui.add_sized(
-                    Vec2::new(64.0, 48.0),
-                    egui::Button::new(
-                        RichText::new("Add")
-                            .font(theme::semibold(14.0))
-                            .color(color),
-                    )
-                    .fill(fill)
-                    .stroke(Stroke::NONE)
-                    .corner_radius(CornerRadius::same(12)),
-                );
-                if response.clicked() && !busy {
-                    add_url(app);
-                    close = true;
-                }
-            });
+            let submitted = ui
+                .horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = gap;
+                    let field = theme::text_field(ui, &mut app.url_input, "https://…", input_width);
+                    let enter =
+                        field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+                    let fill = if busy { theme::SURFACE_2 } else { theme::CREAM };
+                    let color = if busy { theme::MUTED } else { theme::NAVY };
+                    let response = ui.add_sized(
+                        Vec2::new(64.0, 48.0),
+                        egui::Button::new(
+                            RichText::new("Add")
+                                .font(theme::semibold(14.0))
+                                .color(color),
+                        )
+                        .fill(fill)
+                        .stroke(Stroke::NONE)
+                        .corner_radius(CornerRadius::same(14)),
+                    );
+                    (response.clicked() || enter) && !busy
+                })
+                .inner;
+            if submitted {
+                add_url(app);
+                close = true;
+            }
         });
     if close || modal.should_close() {
-        app.upload_open = false;
+        app.link_open = false;
     }
 }
 
@@ -362,7 +422,7 @@ fn song_row(app: &mut ChordaiApp, ui: &mut egui::Ui, entry: &LibraryEntry) {
         app.select_entry(&entry.id);
         app.screen = Screen::Analysis;
         app.history_open = false;
-        app.upload_open = false;
+        app.link_open = false;
     }
     if trash.clicked() {
         app.confirm_delete = if app.confirm_delete.as_deref() == Some(entry.id.as_str()) {

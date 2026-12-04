@@ -70,8 +70,8 @@ pub struct ChordaiApp {
     pub(crate) song_query: String,
     /// The song list overlay, closed by default so the home page stays calm.
     pub(crate) history_open: bool,
-    /// The add-a-song overlay with the file picker and link import.
-    pub(crate) upload_open: bool,
+    /// The add-from-a-link overlay; the file picker is opened directly.
+    pub(crate) link_open: bool,
     pub(crate) instrument: String,
     pub(crate) chord_query: String,
     /// `None` shows every root; otherwise a label from `C` to `B`.
@@ -247,7 +247,7 @@ impl ChordaiApp {
             url_input: String::new(),
             song_query: String::new(),
             history_open: false,
-            upload_open: false,
+            link_open: false,
             instrument: "guitar".to_string(),
             chord_query: String::new(),
             chord_root: None,
@@ -874,14 +874,14 @@ impl ChordaiApp {
         #[cfg(target_os = "android")]
         {
             let navigable = self.history_open
-                || self.upload_open
+                || self.link_open
                 || self.editing_segment.is_some()
                 || self.screen != Screen::Library;
             crate::android::set_back_navigable(navigable);
             if navigable && ui.input(|input| input.key_pressed(egui::Key::Escape)) {
-                if self.history_open || self.upload_open {
+                if self.history_open || self.link_open {
                     self.history_open = false;
-                    self.upload_open = false;
+                    self.link_open = false;
                 } else if self.editing_segment.is_some() {
                     self.editing_segment = None;
                     self.edit_text.clear();

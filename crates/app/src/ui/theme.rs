@@ -79,6 +79,11 @@ pub fn centered_row(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
 
 /// The app mark: three strings and a fret with two cream dots.
 pub fn mark(ui: &mut Ui, size: f32) {
+    mark_tinted(ui, size, CREAM);
+}
+
+/// The same mark in a caller-chosen ink, for large quiet watermarks.
+pub fn mark_tinted(ui: &mut Ui, size: f32, color: Color32) {
     let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
     let painter = ui.painter();
     let inset = rect.shrink(size * 0.16);
@@ -86,14 +91,14 @@ pub fn mark(ui: &mut Ui, size: f32) {
         let x = inset.left() + inset.width() * index as f32 / 2.0;
         painter.line_segment(
             [Pos2::new(x, inset.top()), Pos2::new(x, inset.bottom())],
-            Stroke::new(1.2, CREAM),
+            Stroke::new(1.2, color),
         );
     }
     for index in 0..2 {
         let y = inset.top() + inset.height() * (index as f32 + 0.5) / 2.0;
         painter.line_segment(
             [Pos2::new(inset.left(), y), Pos2::new(inset.right(), y)],
-            Stroke::new(1.0, CREAM.gamma_multiply(0.55)),
+            Stroke::new(1.0, color.gamma_multiply(0.55)),
         );
     }
     painter.circle_filled(
@@ -102,12 +107,12 @@ pub fn mark(ui: &mut Ui, size: f32) {
             inset.top() + inset.height() * 0.25,
         ),
         size * 0.11,
-        CREAM,
+        color,
     );
     painter.circle_filled(
         Pos2::new(inset.right(), inset.top() + inset.height() * 0.75),
         size * 0.09,
-        CREAM,
+        color,
     );
 }
 
@@ -982,13 +987,14 @@ pub fn text_field(ui: &mut Ui, text: &mut String, hint: &str, width: f32) -> Res
         StrokeKind::Inside,
     );
     let response = ui.put(
-        rect.shrink2(Vec2::new(14.0, 6.0)),
+        rect.shrink2(Vec2::new(14.0, 4.0)),
         TextEdit::singleline(text)
             .hint_text(RichText::new(hint).color(MUTED).font(regular(14.0)))
             .font(regular(14.5))
             .text_color(INK)
             .frame(egui::Frame::NONE)
-            .margin(Vec2::new(0.0, 8.0)),
+            .align(Align2::LEFT_CENTER)
+            .margin(Vec2::ZERO),
     );
     if response.has_focus() {
         ui.painter().rect_stroke(
@@ -1001,15 +1007,15 @@ pub fn text_field(ui: &mut Ui, text: &mut String, hint: &str, width: f32) -> Res
     response
 }
 
-/// The full-width song search field. The magnifier is drawn inside the field
-/// so the control reads as one surface rather than a field with a stray icon.
-pub fn search_field(ui: &mut Ui, text: &mut String, hint: &str, width: f32) -> Response {
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 52.0), Sense::hover());
+/// The full-width song search field. It sits recessed into the page — the
+/// magnifier is the only label — and lights up with a cream edge on focus.
+pub fn search_field(ui: &mut Ui, text: &mut String, width: f32) -> Response {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 54.0), Sense::hover());
     let painter = ui.painter();
-    painter.rect_filled(rect, CornerRadius::same(16), SURFACE_2);
+    painter.rect_filled(rect, CornerRadius::same(18), BG_DEEP);
     painter.rect_stroke(
         rect,
-        CornerRadius::same(16),
+        CornerRadius::same(18),
         Stroke::new(1.0, LINE),
         StrokeKind::Inside,
     );
@@ -1017,27 +1023,33 @@ pub fn search_field(ui: &mut Ui, text: &mut String, hint: &str, width: f32) -> R
         painter,
         Icon::Search,
         Rect::from_center_size(
-            Pos2::new(rect.left() + 23.0, rect.center().y),
+            Pos2::new(rect.left() + 24.0, rect.center().y),
             Vec2::splat(20.0),
         ),
         MUTED,
     );
-    let response = ui.put(
-        Rect::from_min_max(
-            Pos2::new(rect.left() + 42.0, rect.top() + 6.0),
-            Pos2::new(rect.right() - 14.0, rect.bottom() - 6.0),
+    // A fixed-height inner rect with centre alignment keeps the typed text and
+    // the magnifier on the same optical line, with or without a hint.
+    let inner = Rect::from_center_size(
+        Pos2::new(
+            (rect.left() + 44.0 + rect.right() - 16.0) * 0.5,
+            rect.center().y,
         ),
+        Vec2::new(rect.width() - 60.0, 40.0),
+    );
+    let response = ui.put(
+        inner,
         TextEdit::singleline(text)
-            .hint_text(RichText::new(hint).color(MUTED).font(regular(14.5)))
             .font(regular(15.0))
             .text_color(INK)
             .frame(egui::Frame::NONE)
-            .margin(Vec2::new(0.0, 8.0)),
+            .align(Align2::LEFT_CENTER)
+            .margin(Vec2::ZERO),
     );
     if response.has_focus() {
         ui.painter().rect_stroke(
             rect,
-            CornerRadius::same(16),
+            CornerRadius::same(18),
             Stroke::new(1.2, CREAM.gamma_multiply(0.7)),
             StrokeKind::Inside,
         );

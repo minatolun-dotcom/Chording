@@ -471,9 +471,9 @@ mod tests {
         app.history_open = true;
         preview.capture(&mut app, phone, &directory.join("songs-history.ppm"));
         app.history_open = false;
-        app.upload_open = true;
-        preview.capture(&mut app, phone, &directory.join("songs-upload.ppm"));
-        app.upload_open = false;
+        app.link_open = true;
+        preview.capture(&mut app, phone, &directory.join("songs-link.ppm"));
+        app.link_open = false;
         app.song_query = "slow".to_string();
         preview.capture(&mut app, phone, &directory.join("songs-search.ppm"));
         app.song_query.clear();
