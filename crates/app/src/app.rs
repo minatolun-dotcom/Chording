@@ -691,7 +691,9 @@ impl ChordaiApp {
                 },
             }
         }
-        self.jobs = pending;
+        // Append rather than replace: opening a finished download starts its
+        // analysis here, and that job must survive this poll.
+        self.jobs.append(&mut pending);
     }
 
     pub(crate) fn reanalyse(&mut self) {

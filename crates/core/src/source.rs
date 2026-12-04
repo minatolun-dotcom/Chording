@@ -109,26 +109,86 @@ fn http_client() -> Result<reqwest::blocking::Client, SourceError> {
         .map_err(SourceError::from)
 }
 
+/// A resolved, deciphered googlevideo URL for the best AAC audio track.
 fn resolve_youtube(raw: &str) -> Result<String, SourceError> {
     let video_id = youtube_video_id(raw)
         .ok_or_else(|| SourceError::new("could not parse YouTube video id"))?;
     let runtime = tokio::runtime::Runtime::new()
         .map_err(|err| SourceError::new(format!("tokio runtime: {err}")))?;
     runtime.block_on(async move {
-        use innertube::{FormatFilter, FormatType, Innertube, QualityPreference};
+        use innertube::endpoints::player::{resolve_stream_url_full, select_format};
+        use innertube::models::video::GetVideoInfoOptions;
+        use innertube::{FormatFilter, FormatType, Innertube, QualityPreference, SessionOptions};
 
-        let yt = Innertube::new()
+        let yt = Innertube::with_options(SessionOptions::default())
             .await
             .map_err(|err| SourceError::new(format!("YouTube init failed: {err}")))?;
         let filter = FormatFilter {
             format_type: FormatType::AudioOnly,
             quality: QualityPreference::Highest,
-            container: None,
+            // AAC in MP4 is what the analyser can decode; WebM/Opus is not.
+            container: Some("mp4".to_string()),
         };
-        yt.get_stream_url(&video_id, &filter)
+        // Only some player clients hand out a URL that serves the whole track;
+        // the default one answers 403 to every range after the first.
+        let options = GetVideoInfoOptions {
+            client: Some("VISIONOS".to_string()),
+            po_token: None,
+            playback_context: None,
+        };
+        let info = yt
+            .get_basic_info(&video_id, Some(&options))
             .await
+            .map_err(|err| SourceError::new(format!("YouTube stream resolution failed: {err}")))?;
+        let format = select_format(&info.player_response, &filter)
+            .map_err(|err| SourceError::new(format!("no audio track: {err}")))?;
+        resolve_stream_url_full(format, &yt.player.decipherer, None, None)
             .map_err(|err| SourceError::new(format!("YouTube stream resolution failed: {err}")))
     })
+}
+
+/// Pull a googlevideo stream in bounded pieces.
+///
+/// These URLs reject a plain request outright (403) and also reject an
+/// open-ended `bytes=0-`, but a bounded range is served. Chunking keeps every
+/// request acceptable and lets the transfer stop at the byte cap.
+fn download_ranged(url: &str, partial: &Path) -> Result<(), SourceError> {
+    const CHUNK: u64 = 1024 * 1024;
+
+    let client = http_client()?;
+    let mut file = File::create(partial)?;
+    let mut buffer = [0u8; 64 * 1024];
+    let mut copied: u64 = 0;
+    loop {
+        let end = copied + CHUNK - 1;
+        let response = client
+            .get(url)
+            .header(reqwest::header::RANGE, format!("bytes={copied}-{end}"))
+            .send()?;
+        if response.status() == reqwest::StatusCode::RANGE_NOT_SATISFIABLE {
+            break;
+        }
+        let mut response = response.error_for_status()?;
+        let mut wrote: u64 = 0;
+        loop {
+            let read = response.read(&mut buffer)?;
+            if read == 0 {
+                break;
+            }
+            wrote += read as u64;
+            copied += read as u64;
+            if copied > MAX_DOWNLOAD_BYTES {
+                return Err(SourceError::new("file is too large to download"));
+            }
+            file.write_all(&buffer[..read])?;
+        }
+        // A short answer means the stream ended.
+        if wrote < CHUNK {
+            break;
+        }
+    }
+    file.sync_all()?;
+    Ok(())
 }
 
 /// One YouTube video from a search, trimmed to what the home page shows.
@@ -308,14 +368,10 @@ fn resolve_soundcloud(raw: &str) -> Result<String, SourceError> {
 
 /// Download a URL (direct, YouTube or SoundCloud) to `dest`, creating parent dirs.
 pub fn download(raw: &str, dest: &Path) -> Result<(), SourceError> {
-    let resolved = match classify_url(raw) {
-        UrlKind::Direct => raw.trim().to_string(),
-        UrlKind::YouTube => resolve_youtube(raw)?,
-        UrlKind::SoundCloud => resolve_soundcloud(raw)?,
-        UrlKind::Unsupported => {
-            return Err(SourceError::new(format!("unsupported URL: {raw}")));
-        }
-    };
+    let kind = classify_url(raw);
+    if kind == UrlKind::Unsupported {
+        return Err(SourceError::new(format!("unsupported URL: {raw}")));
+    }
 
     if let Some(parent) = dest.parent() {
         std::fs::create_dir_all(parent)?;
@@ -326,33 +382,11 @@ pub fn download(raw: &str, dest: &Path) -> Result<(), SourceError> {
         .unwrap_or_else(|| "download".to_string());
     let partial = dest.with_file_name(format!("{file_name}.part"));
 
-    let result = (|| -> Result<(), SourceError> {
-        let client = http_client()?;
-        let mut response = client.get(&resolved).send()?.error_for_status()?;
-        if response
-            .content_length()
-            .is_some_and(|length| length > MAX_DOWNLOAD_BYTES)
-        {
-            return Err(SourceError::new("file is too large to download"));
-        }
-
-        let mut file = File::create(&partial)?;
-        let mut buffer = [0u8; 64 * 1024];
-        let mut copied: u64 = 0;
-        loop {
-            let read = response.read(&mut buffer)?;
-            if read == 0 {
-                break;
-            }
-            copied += read as u64;
-            if copied > MAX_DOWNLOAD_BYTES {
-                return Err(SourceError::new("file is too large to download"));
-            }
-            file.write_all(&buffer[..read])?;
-        }
-        file.sync_all()?;
-        Ok(())
-    })();
+    let result = match kind {
+        UrlKind::YouTube => resolve_youtube(raw).and_then(|url| download_ranged(&url, &partial)),
+        UrlKind::SoundCloud => resolve_soundcloud(raw).and_then(|url| download_url(&url, &partial)),
+        _ => download_url(raw.trim(), &partial),
+    };
 
     match result {
         Ok(()) => {
@@ -364,6 +398,34 @@ pub fn download(raw: &str, dest: &Path) -> Result<(), SourceError> {
             Err(err)
         }
     }
+}
+
+fn download_url(url: &str, partial: &Path) -> Result<(), SourceError> {
+    let client = http_client()?;
+    let mut response = client.get(url).send()?.error_for_status()?;
+    if response
+        .content_length()
+        .is_some_and(|length| length > MAX_DOWNLOAD_BYTES)
+    {
+        return Err(SourceError::new("file is too large to download"));
+    }
+
+    let mut file = File::create(partial)?;
+    let mut buffer = [0u8; 64 * 1024];
+    let mut copied: u64 = 0;
+    loop {
+        let read = response.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        copied += read as u64;
+        if copied > MAX_DOWNLOAD_BYTES {
+            return Err(SourceError::new("file is too large to download"));
+        }
+        file.write_all(&buffer[..read])?;
+    }
+    file.sync_all()?;
+    Ok(())
 }
 
 /// Copy a local file into the library, creating parent dirs.
