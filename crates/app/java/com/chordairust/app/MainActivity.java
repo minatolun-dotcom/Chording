@@ -14,6 +14,13 @@ import android.window.OnBackInvokedDispatcher;
  * when Rust says it is at the root.
  */
 public class MainActivity extends NativeActivity {
+    static {
+        // NativeActivity loads the Rust library from the framework, which does
+        // not register its JNI symbols with this class loader. Loading it here
+        // too makes `nativeBack` and the AudioRecorder callbacks resolve.
+        System.loadLibrary("chordai_app");
+    }
+
     /** Returns true when Rust handled the back press inside the app. */
     private static native boolean nativeBack();
 
