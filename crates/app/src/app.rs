@@ -37,13 +37,47 @@ struct Settings {
 
 const SETTINGS_SCHEMA: u32 = 1;
 
-/// The track currently being fetched, shown on its own song page while the
-/// download runs.
-pub(crate) struct DownloadProgress {
+/// Where an imported song has got to. The fetch and the analysis that follows
+/// it are one job to the user, so the overlay reports them as one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ImportPhase {
+    Downloading,
+    Analysing,
+    Failed,
+}
+
+pub(crate) struct ImportFlow {
+    pub(crate) video_id: String,
     pub(crate) title: String,
     pub(crate) received: u64,
     /// Total bytes, once the server has said how large the track is.
     pub(crate) total: Option<u64>,
+    pub(crate) phase: ImportPhase,
+    /// When the current phase began. The download carries a real measure of its
+    /// own, but the analysis has none, so it eases off this clock instead.
+    pub(crate) phase_at: Instant,
+    pub(crate) error: Option<String>,
+}
+
+impl ImportFlow {
+    /// Share of the whole job done, from 0 to 1, as a single bar. The fetch is
+    /// the only part with a real size, so it fills the first four fifths; the
+    /// analysis then eases toward the end, and the result lands the last step.
+    pub(crate) fn progress(&self) -> f32 {
+        match self.phase {
+            ImportPhase::Downloading => match self.total.filter(|total| *total > 0) {
+                Some(total) => 0.8 * (self.received as f32 / total as f32).clamp(0.0, 1.0),
+                // The stream URL is still resolving, so nothing honest can be
+                // shown yet: creep a little rather than sit dead on zero.
+                None => (self.phase_at.elapsed().as_secs_f32() * 0.02).min(0.15),
+            },
+            ImportPhase::Analysing => {
+                let elapsed = self.phase_at.elapsed().as_secs_f32();
+                0.8 + 0.18 * (1.0 - (-elapsed / 4.0).exp())
+            }
+            ImportPhase::Failed => 0.0,
+        }
+    }
 }
 
 /// What the download thread reports back to the UI.
@@ -85,10 +119,9 @@ pub struct ChordaiApp {
     pub(crate) song_query: String,
     /// Debounced YouTube results for `song_query`.
     pub(crate) search: crate::search::Search,
-    /// YouTube video currently being downloaded, so its row can say so.
-    pub(crate) importing: Option<String>,
-    /// Live download shown on the song page until the track lands.
-    pub(crate) download: Option<DownloadProgress>,
+    /// The song being brought in right now, drawn as one overlay above the
+    /// search results across both its download and its analysis.
+    pub(crate) import: Option<ImportFlow>,
     /// The song list overlay, closed by default so the home page stays calm.
     pub(crate) history_open: bool,
     /// The add-from-a-link overlay; the file picker is opened directly.
@@ -268,8 +301,7 @@ impl ChordaiApp {
             url_input: String::new(),
             song_query: String::new(),
             search: crate::search::Search::new(),
-            importing: None,
-            download: None,
+            import: None,
             history_open: false,
             link_open: false,
             instrument: "guitar".to_string(),
@@ -359,6 +391,30 @@ impl ChordaiApp {
             self.select_entry(&id);
             self.screen = Screen::Analysis;
         }
+    }
+
+    /// Start the analysis for a freshly imported song without leaving the
+    /// page, so the import overlay can stay above the search results. The
+    /// query is kept so the results remain behind the overlay.
+    fn prepare_import(&mut self, before: &[String]) {
+        let Some(id) = newest_import(self.library.as_ref(), before) else {
+            return;
+        };
+        let query = std::mem::take(&mut self.song_query);
+        self.select_entry(&id);
+        self.song_query = query;
+    }
+
+    /// Report an import that cannot finish. The overlay keeps the reason on
+    /// screen until it is dismissed.
+    fn fail_import(&mut self, message: String) {
+        self.set_status(message.clone());
+        if let Some(flow) = self.import.as_mut() {
+            flow.phase = ImportPhase::Failed;
+            flow.phase_at = Instant::now();
+            flow.error = Some(message);
+        }
+        self.screen = Screen::Library;
     }
 
     pub(crate) fn selected_audio_path(&self) -> Option<PathBuf> {
@@ -497,9 +553,6 @@ impl ChordaiApp {
     pub(crate) fn select_entry(&mut self, id: &str) {
         self.stop_playback();
         self.selected_id = Some(id.to_string());
-        // Choosing a song replaces whatever the page was showing, including a
-        // fetch that was still running.
-        self.download = None;
         // Coming back to the home screen should show a clean search field, not
         // the query that found this song.
         self.song_query.clear();
@@ -640,6 +693,13 @@ impl ChordaiApp {
                 Job::Analyse { id, rx } => match rx.try_recv() {
                     Ok(Ok((analysis, waveform))) => {
                         let selected = self.selected_id.as_deref() == Some(id.as_str());
+                        // An imported song finishes its journey here: the
+                        // overlay closes and the finished song opens itself.
+                        let finishes_import = self
+                            .import
+                            .as_ref()
+                            .is_some_and(|flow| flow.phase == ImportPhase::Analysing)
+                            && selected;
                         let stored = self
                             .library
                             .as_mut()
@@ -682,8 +742,22 @@ impl ChordaiApp {
                         self.analysis = Some(analysis);
                         self.waveform = waveform;
                         self.cursor_time = None;
+                        if finishes_import {
+                            self.import = None;
+                            self.song_query.clear();
+                            self.screen = Screen::Analysis;
+                        }
                     }
-                    Ok(Err(err)) => self.set_status(err),
+                    Ok(Err(err)) => {
+                        if let Some(flow) = self.import.as_mut()
+                            && flow.phase == ImportPhase::Analysing
+                        {
+                            flow.phase = ImportPhase::Failed;
+                            flow.phase_at = Instant::now();
+                            flow.error = Some(err.clone());
+                        }
+                        self.set_status(err);
+                    }
                     Err(TryRecvError::Empty) => pending.push(Job::Analyse { id, rx }),
                     Err(TryRecvError::Disconnected) => {
                         self.set_status("Analysis stopped unexpectedly.")
@@ -696,50 +770,50 @@ impl ChordaiApp {
                 },
                 Job::Download { inbox, rx } => match rx.try_recv() {
                     Ok(DownloadEvent::Progress { received, total }) => {
-                        if let Some(download) = self.download.as_mut() {
-                            download.received = received;
-                            download.total = total;
+                        if let Some(flow) = self.import.as_mut() {
+                            flow.received = received;
+                            flow.total = total;
                         }
                         pending.push(Job::Download { inbox, rx });
                     }
                     Ok(DownloadEvent::Done(Ok(()))) => {
-                        self.download = None;
                         let before = self.entry_ids();
                         let result = self
                             .library
                             .as_mut()
                             .map(|library| library.scan_inbox(&inbox));
                         match result {
-                            Some(Ok(imported)) => {
+                            Some(Ok(imported)) if imported > 0 => {
                                 self.url_input.clear();
                                 self.set_status(format!(
                                     "Downloaded and imported {imported} file(s)."
                                 ));
-                                if imported > 0 {
-                                    self.open_newest_import(&before);
+                                if self.import.is_some() {
+                                    // The overlay stays up and the bar carries
+                                    // straight on into the analysis.
+                                    if let Some(flow) = self.import.as_mut() {
+                                        flow.phase = ImportPhase::Analysing;
+                                        flow.phase_at = Instant::now();
+                                        flow.received = flow.total.unwrap_or(flow.received);
+                                    }
+                                    self.prepare_import(&before);
                                 } else {
-                                    self.screen = Screen::Library;
+                                    self.open_newest_import(&before);
                                 }
                             }
-                            Some(Err(err)) => {
-                                self.screen = Screen::Library;
-                                self.set_status(format!("Import failed: {err}"))
-                            }
-                            None => self.set_status("Library is not available."),
+                            Some(Ok(_)) => self.fail_import(
+                                "The file was downloaded but could not be imported.".to_string(),
+                            ),
+                            Some(Err(err)) => self.fail_import(format!("Import failed: {err}")),
+                            None => self.fail_import("Library is not available.".to_string()),
                         }
-                        self.importing = None;
                     }
                     Ok(DownloadEvent::Done(Err(err))) => {
-                        self.importing = None;
-                        self.download = None;
-                        self.screen = Screen::Library;
-                        self.set_status(format!("Download failed: {err}"))
+                        self.fail_import(format!("Download failed: {err}"));
                     }
                     Err(TryRecvError::Empty) => pending.push(Job::Download { inbox, rx }),
                     Err(TryRecvError::Disconnected) => {
-                        self.importing = None;
-                        self.download = None;
-                        self.set_status("Download stopped unexpectedly.")
+                        self.fail_import("Download stopped unexpectedly.".to_string());
                     }
                 },
             }
@@ -1245,6 +1319,30 @@ impl eframe::App for ChordaiApp {
 mod tests {
     use super::*;
     use chordai_core::theory::ChordSegment;
+
+    #[test]
+    fn import_progress_spans_the_download_and_the_analysis() {
+        let now = Instant::now();
+        let mut flow = ImportFlow {
+            video_id: "v".to_string(),
+            title: "Song".to_string(),
+            received: 5_000_000,
+            total: Some(10_000_000),
+            phase: ImportPhase::Downloading,
+            phase_at: now,
+            error: None,
+        };
+        // Half the bytes is 40% of the whole job: the fetch is four fifths.
+        assert!((flow.progress() - 0.4).abs() < 1.0e-4);
+        flow.received = 10_000_000;
+        assert!((flow.progress() - 0.8).abs() < 1.0e-4);
+        // The analysis carries the same bar on from there rather than
+        // resetting it, and settles just short of the end until it lands.
+        flow.phase = ImportPhase::Analysing;
+        flow.phase_at = now - Duration::from_secs(60);
+        let analysing = flow.progress();
+        assert!(analysing > 0.8 && analysing < 0.98, "got {analysing}");
+    }
 
     #[test]
     fn settings_survive_a_reopen() {

@@ -1068,6 +1068,9 @@ pub fn search_field(ui: &mut Ui, text: &mut String, width: f32) -> Response {
     let response = ui.put(
         inner,
         TextEdit::singleline(text)
+            // A fixed id keeps focus, and so the soft keyboard, when the page
+            // morphs from the landing lockup into search results.
+            .id(ui.make_persistent_id("song_search_text"))
             .hint_text(
                 RichText::new("Search a song or an artist")
                     .color(MUTED.gamma_multiply(0.9))

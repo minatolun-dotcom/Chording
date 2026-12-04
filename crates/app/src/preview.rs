@@ -321,6 +321,7 @@ fn edge(a: Pos2, b: Pos2, point: Pos2) -> f32 {
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
+    use std::time::{Duration, Instant};
 
     use chordai_core::theory::{Analysis, ChordSegment};
 
@@ -510,6 +511,39 @@ mod tests {
             Vec2::new(320.0, 640.0),
             &directory.join("songs-search-small.ppm"),
         );
+
+        // The import overlay, which spans the download and the analysis.
+        app.import = Some(crate::app::ImportFlow {
+            video_id: "preview0".to_string(),
+            title: "Slow Dancing In A Burning Room (Live in L.A.)".to_string(),
+            received: 9_400_000,
+            total: Some(15_692_741),
+            phase: crate::app::ImportPhase::Downloading,
+            phase_at: Instant::now(),
+            error: None,
+        });
+        preview.capture(&mut app, phone, &directory.join("songs-import.ppm"));
+        preview.capture(
+            &mut app,
+            Vec2::new(320.0, 640.0),
+            &directory.join("songs-import-small.ppm"),
+        );
+        if let Some(flow) = app.import.as_mut() {
+            flow.phase = crate::app::ImportPhase::Analysing;
+            flow.phase_at = Instant::now() - Duration::from_secs(6);
+        }
+        preview.capture(
+            &mut app,
+            phone,
+            &directory.join("songs-import-analysing.ppm"),
+        );
+        if let Some(flow) = app.import.as_mut() {
+            flow.phase = crate::app::ImportPhase::Failed;
+            flow.error = Some("The download stopped early at 9.4 MB.".to_string());
+        }
+        preview.capture(&mut app, phone, &directory.join("songs-import-failed.ppm"));
+        app.import = None;
+
         app.search.unfreeze();
         app.song_query.clear();
 

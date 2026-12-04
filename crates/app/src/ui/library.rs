@@ -24,11 +24,7 @@ pub fn show(app: &mut ChordaiApp, ui: &mut egui::Ui) {
         .map(|library| library.entries().to_vec())
         .unwrap_or_default();
 
-    if app.song_query.trim().is_empty() {
-        home(app, ui, &entries);
-    } else {
-        search_home(app, ui, &entries);
-    }
+    landing(app, ui, &entries);
 
     if app.history_open {
         history_modal(app, ui, &entries);
@@ -36,109 +32,149 @@ pub fn show(app: &mut ChordaiApp, ui: &mut egui::Ui) {
     if app.link_open {
         link_modal(app, ui);
     }
+    import_modal(app, ui);
 }
 
 /// Seconds the landing page takes to bring its pieces in.
 const HOME_INTRO: f32 = 0.72;
 
-/// Landing page: one quiet stage for the brand, a search pill and the ways to
-/// bring a song in. The pieces ease in, staggered, each time the page opens.
-fn home(app: &mut ChordaiApp, ui: &mut egui::Ui, entries: &[LibraryEntry]) {
+/// The landing page. One layout serves both the idle page and the search
+/// results: typing eases the lockup and the actions away, slides the search
+/// pill up to the top and lets the results rise into the space. The pill is
+/// never rebuilt elsewhere, so focus (and the soft keyboard) stay put while
+/// the first letter is typed.
+fn landing(app: &mut ChordaiApp, ui: &mut egui::Ui, entries: &[LibraryEntry]) {
     const MARK: f32 = 78.0;
     // Mark, wordmark and tagline, measured so the block centres exactly.
     const BRAND: f32 = MARK + 16.0 + 40.0 + 6.0 + 18.0;
-    const BLOCK: f32 = BRAND + 26.0 + 56.0 + 10.0 + 58.0 + 10.0 + 46.0 + 16.0 + 16.0;
-    let empty = entries.is_empty();
+    const FIELD: f32 = 56.0;
+    // Gap under the pill, upload, gap, chips, gap, footnote.
+    const BELOW: f32 = 10.0 + 58.0 + 10.0 + 46.0 + 16.0 + 16.0;
+
+    let t = crate::ui::search_morph(ui, !app.song_query.trim().is_empty());
+    // `home` is what is left of the landing page. Everything except the search
+    // field rides on this one number, so the page moves as a single object.
+    let home = 1.0 - t;
     let intro = home_intro(ui);
     // The whole block rises the last few points as it fades in.
-    let rise = (1.0 - ease_out(intro)) * 14.0;
+    let rise = (1.0 - ease_out(intro)) * 14.0 * home;
+
+    let block = (BRAND + 26.0 + BELOW) * home + FIELD;
     // `available_height` here reflects the shrink-wrapped wrapper row, not the
     // page, so measure the space left inside the central panel instead.
     let available = (ui.clip_rect().bottom() - ui.cursor().top()).max(0.0);
-    ui.add_space(
-        if available > BLOCK + 16.0 {
-            (available - BLOCK) * 0.5
-        } else {
-            8.0
-        } + rise,
-    );
+    let centre = if available > block + 16.0 {
+        (available - block) * 0.5
+    } else {
+        8.0
+    };
+    // Centred on the page until search begins, then a short, fixed inset.
+    let top = centre * home + 12.0 * t + rise;
 
     ui.vertical_centered(|ui| {
         // All vertical gaps are explicit below, so the height estimate used to
         // centre the block matches the layout.
         ui.spacing_mut().item_spacing.y = 0.0;
+        ui.add_space(top);
 
+        // The lockup shrinks into the top of the page and fades as the results
+        // come forward, instead of vanishing between two layouts.
         ui.scope(|ui| {
-            let p = stage(intro, 0.0);
-            ui.multiply_opacity(p);
-            let (rect, _) =
-                ui.allocate_exact_size(Vec2::new(ui.available_width(), BRAND), Sense::hover());
-            let center = Pos2::new(rect.center().x, rect.top() + MARK * 0.5);
-            // A warm halo behind the lockup gives the page depth without a
-            // single hard edge.
-            paint_glow(ui, center, MARK * 2.6, 0.9);
-            // The mark settles the last few per cent as it lands.
-            let mark = MARK * (0.92 + 0.08 * p);
-            theme::draw_mark(
-                ui.painter(),
-                Rect::from_center_size(center, Vec2::splat(mark)),
-                theme::CREAM,
+            ui.multiply_opacity(home * stage(intro, 0.0));
+            let (rect, _) = ui.allocate_exact_size(
+                Vec2::new(ui.available_width(), BRAND * home),
+                Sense::hover(),
             );
-            ui.painter().text(
-                Pos2::new(rect.center().x, rect.top() + MARK + 16.0 + 20.0),
-                Align2::CENTER_CENTER,
-                "Chording",
-                theme::semibold(32.0),
-                theme::CREAM,
-            );
-            ui.painter().text(
-                Pos2::new(rect.center().x, rect.top() + MARK + 16.0 + 40.0 + 6.0 + 9.0),
-                Align2::CENTER_CENTER,
-                "Upload a song. See its chords.",
-                theme::regular(13.5),
-                theme::MUTED,
-            );
+            if home > 0.02 {
+                // The mark settles the last few per cent as it lands.
+                let mark = MARK * home * (0.92 + 0.08 * stage(intro, 0.0));
+                let center = Pos2::new(rect.center().x, rect.top() + mark * 0.5);
+                // A warm halo behind the lockup gives the page depth without a
+                // single hard edge.
+                paint_glow(ui, center, mark * 2.6, home * 0.9);
+                theme::draw_mark(
+                    ui.painter(),
+                    Rect::from_center_size(center, Vec2::splat(mark)),
+                    theme::CREAM,
+                );
+                ui.painter().text(
+                    Pos2::new(rect.center().x, rect.top() + (MARK + 16.0 + 20.0) * home),
+                    Align2::CENTER_CENTER,
+                    "Chording",
+                    theme::semibold(32.0 * home),
+                    theme::CREAM,
+                );
+                ui.painter().text(
+                    Pos2::new(
+                        rect.center().x,
+                        rect.top() + (MARK + 16.0 + 40.0 + 6.0 + 9.0) * home,
+                    ),
+                    Align2::CENTER_CENTER,
+                    "Upload a song. See its chords.",
+                    theme::regular(13.5 * home),
+                    theme::MUTED,
+                );
+            }
         });
 
-        ui.add_space(26.0);
-        ui.scope(|ui| {
-            ui.multiply_opacity(stage(intro, 0.1));
-            theme::search_field(ui, &mut app.song_query, ui.available_width());
-        });
+        ui.add_space(26.0 * home);
+        // The pill is drawn in every state and keeps its own id, which is what
+        // keeps focus and the soft keyboard alive through the morph.
+        theme::search_field(ui, &mut app.song_query, ui.available_width());
 
-        ui.add_space(10.0);
+        ui.add_space(10.0 * home);
         ui.scope(|ui| {
-            ui.multiply_opacity(stage(intro, 0.18));
-            if upload_button(ui, ui.available_width()).clicked() {
+            ui.multiply_opacity(home * stage(intro, 0.18));
+            if upload_button(ui, ui.available_width(), home).clicked() {
                 pick_file(app);
             }
         });
 
-        ui.add_space(10.0);
+        ui.add_space(10.0 * home);
         ui.scope(|ui| {
-            ui.multiply_opacity(stage(intro, 0.26));
-            let gap = 10.0;
+            ui.multiply_opacity(home * stage(intro, 0.26));
+            let gap = 10.0 * home;
             let width = (ui.available_width() - gap) * 0.5;
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = gap;
-                if home_chip(ui, theme::Icon::History, "History", width, !empty).clicked() {
+                if home_chip(
+                    ui,
+                    theme::Icon::History,
+                    "History",
+                    width,
+                    home,
+                    !entries.is_empty(),
+                )
+                .clicked()
+                {
                     app.history_open = true;
                 }
-                if home_chip(ui, theme::Icon::Plus, "Add a link", width, true).clicked() {
+                if home_chip(ui, theme::Icon::Plus, "Add a link", width, home, true).clicked() {
                     app.link_open = true;
                 }
             });
         });
 
-        ui.add_space(16.0);
+        ui.add_space(16.0 * home);
         ui.scope(|ui| {
-            ui.multiply_opacity(stage(intro, 0.34));
-            ui.label(
-                RichText::new("MP3, WAV, M4A or a link")
-                    .font(theme::regular(11.5))
-                    .color(theme::MUTED.gamma_multiply(0.8)),
-            );
+            ui.multiply_opacity(home * stage(intro, 0.34));
+            if home > 0.03 {
+                ui.label(
+                    RichText::new("MP3, WAV, M4A or a link")
+                        .font(theme::regular(11.5 * home))
+                        .color(theme::MUTED.gamma_multiply(0.8)),
+                );
+            }
         });
+
+        // Once the page has made room, the results rise into it.
+        if t > 0.001 {
+            ui.add_space(18.0 * t);
+            ui.scope(|ui| {
+                ui.multiply_opacity(t);
+                search_results(app, ui, entries);
+            });
+        }
     });
 }
 
@@ -189,39 +225,6 @@ fn paint_glow(ui: &egui::Ui, center: Pos2, radius: f32, strength: f32) {
             Color32::from_rgba_unmultiplied(0xF5, 0xEC, 0xCB, alpha),
         );
     }
-}
-
-/// Once a query is typed the block moves to the top of the page, leaving the
-/// rest of the screen for results.
-fn search_home(app: &mut ChordaiApp, ui: &mut egui::Ui, entries: &[LibraryEntry]) {
-    ui.add_space(12.0);
-    theme::search_field(ui, &mut app.song_query, ui.available_width());
-    ui.add_space(10.0);
-    if upload_button(ui, ui.available_width()).clicked() {
-        pick_file(app);
-    }
-    ui.add_space(10.0);
-    let gap = 10.0;
-    let width = (ui.available_width() - gap) * 0.5;
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = gap;
-        if home_chip(
-            ui,
-            theme::Icon::History,
-            "History",
-            width,
-            !entries.is_empty(),
-        )
-        .clicked()
-        {
-            app.history_open = true;
-        }
-        if home_chip(ui, theme::Icon::Plus, "Add a link", width, true).clicked() {
-            app.link_open = true;
-        }
-    });
-    ui.add_space(18.0);
-    search_results(app, ui, entries);
 }
 
 /// Results for the home search box: songs already on this device first, then
@@ -332,8 +335,11 @@ fn video_row(
     let width = ui.available_width();
     let height = 68.0;
     let (rect, response) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click());
-    let importing = app.importing.as_deref() == Some(video.video_id.as_str());
-    let busy = app.importing.is_some();
+    let importing = app
+        .import
+        .as_ref()
+        .is_some_and(|flow| flow.video_id == video.video_id);
+    let busy = app.import.is_some();
     let clickable = !busy;
 
     ui.painter().rect_filled(
@@ -443,14 +449,20 @@ fn video_row(
 
     if clickable && response.clicked() {
         import_video(app, video);
+        // The overlay takes the centre of the screen, so the keyboard gives
+        // way now that typing is done.
+        ui.ctx().memory_mut(|memory| memory.stop_text_input());
     }
 }
 
 /// The bright control on the page. The icon and label are centred together so
 /// the button reads as one object instead of a card with a label stuck to it,
 /// and the fill eases down as the pointer arrives.
-fn upload_button(ui: &mut egui::Ui, width: f32) -> egui::Response {
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 58.0), Sense::click());
+fn upload_button(ui: &mut egui::Ui, width: f32, scale: f32) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 58.0 * scale), Sense::click());
+    if scale < 0.03 {
+        return response;
+    }
     let hover = ui.ctx().animate_bool_with_time(
         ui.scope_id().with("upload_hover"),
         response.hovered(),
@@ -462,14 +474,14 @@ fn upload_button(ui: &mut egui::Ui, width: f32) -> egui::Response {
         theme::blend(theme::CREAM, theme::CREAM.gamma_multiply(0.93), hover)
     };
     let painter = ui.painter();
-    painter.rect_filled(rect, CornerRadius::same(18), fill);
+    painter.rect_filled(rect, CornerRadius::same((18.0 * scale) as u8), fill);
     let galley = painter.layout_no_wrap(
         "Upload a song".to_owned(),
-        theme::semibold(15.5),
+        theme::semibold(15.5 * scale),
         theme::NAVY,
     );
-    let glyph = 20.0;
-    let gap = 9.0;
+    let glyph = 20.0 * scale;
+    let gap = 9.0 * scale;
     let total = glyph + gap + galley.size().x;
     let left = rect.center().x - total * 0.5;
     theme::draw_icon(
@@ -496,9 +508,13 @@ fn home_chip(
     icon: theme::Icon,
     label: &str,
     width: f32,
+    scale: f32,
     enabled: bool,
 ) -> egui::Response {
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 46.0), Sense::click());
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 46.0 * scale), Sense::click());
+    if scale < 0.03 {
+        return response;
+    }
     let hover = ui.ctx().animate_bool_with_time(
         ui.scope_id().with(("home_chip", label)),
         enabled && response.hovered(),
@@ -515,19 +531,19 @@ fn home_chip(
         theme::blend(theme::BG_DEEP, theme::SURFACE_2, hover)
     };
     let painter = ui.painter();
-    painter.rect_filled(rect, CornerRadius::same(15), fill);
+    painter.rect_filled(rect, CornerRadius::same((15.0 * scale) as u8), fill);
     painter.rect_stroke(
         rect,
-        CornerRadius::same(15),
+        CornerRadius::same((15.0 * scale) as u8),
         Stroke::new(
             1.0,
             theme::blend(theme::LINE.gamma_multiply(0.7), theme::LINE, hover),
         ),
         StrokeKind::Inside,
     );
-    let galley = painter.layout_no_wrap(label.to_owned(), theme::medium(13.5), ink);
-    let glyph = 17.0;
-    let gap = 8.0;
+    let galley = painter.layout_no_wrap(label.to_owned(), theme::medium(13.5 * scale), ink);
+    let glyph = 17.0 * scale;
+    let gap = 8.0 * scale;
     let total = glyph + gap + galley.size().x;
     let left = rect.center().x - total * 0.5;
     theme::draw_icon(
@@ -664,6 +680,159 @@ fn link_modal(app: &mut ChordaiApp, ui: &mut egui::Ui) {
     if close || modal.should_close() {
         app.link_open = false;
     }
+}
+
+/// The import overlay: the fetch and the analysis it triggers are one job to
+/// the user, so one card and one continuous bar cover both, floating above
+/// the search results instead of taking the page over.
+fn import_modal(app: &mut ChordaiApp, ui: &mut egui::Ui) {
+    let Some(flow) = app.import.as_ref() else {
+        return;
+    };
+    let screen = ui.ctx().content_rect();
+    let width = (screen.width() - 56.0).min(400.0);
+    let phase = flow.phase;
+    let failed = phase == crate::app::ImportPhase::Failed;
+    let progress = flow.progress();
+    let title = flow.title.clone();
+    let video_id = flow.video_id.clone();
+    let received = flow.received;
+    let total = flow.total.filter(|total| *total > 0);
+    let error = flow.error.clone().unwrap_or_default();
+    let thumbnail = app.search.thumbnail(&video_id);
+    let mut close = false;
+
+    let modal = egui::Modal::new(egui::Id::unique("import_progress"))
+        .frame(overlay_frame())
+        .backdrop_color(Color32::from_black_alpha(140))
+        .show(ui.ctx(), |ui| {
+            ui.set_width(width);
+            ui.horizontal(|ui| {
+                let (art, _) = ui.allocate_exact_size(Vec2::splat(56.0), Sense::hover());
+                match &thumbnail {
+                    Some(texture) => {
+                        let uv = square_uv(texture.size_vec2());
+                        ui.put(
+                            art,
+                            egui::Image::new((texture.id(), art.size()))
+                                .uv(uv)
+                                .corner_radius(CornerRadius::same(14)),
+                        );
+                    }
+                    None => theme::paint_cover(ui.painter(), art, &title),
+                }
+                ui.add_space(12.0);
+                ui.vertical(|ui| {
+                    ui.set_max_width((width - 56.0 - 12.0).max(80.0));
+                    ui.spacing_mut().item_spacing.y = 3.0;
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(&title)
+                                .font(theme::semibold(15.0))
+                                .color(theme::INK),
+                        )
+                        .truncate(),
+                    );
+                    let (status, tint) = match phase {
+                        crate::app::ImportPhase::Downloading => {
+                            ("Downloading from YouTube", theme::MUTED)
+                        }
+                        crate::app::ImportPhase::Analysing => {
+                            ("Analysing on this device", theme::MUTED)
+                        }
+                        crate::app::ImportPhase::Failed => ("Import failed", theme::DANGER),
+                    };
+                    ui.label(RichText::new(status).font(theme::regular(12.0)).color(tint));
+                });
+            });
+            ui.add_space(18.0);
+
+            if failed {
+                ui.label(
+                    RichText::new(&error)
+                        .font(theme::regular(12.5))
+                        .color(theme::MUTED),
+                );
+                ui.add_space(14.0);
+                if theme::primary_button(ui, "Close", ui.available_width()).clicked() {
+                    close = true;
+                }
+                return;
+            }
+
+            // The bar is one measure across both phases, so it never resets
+            // when the fetch hands over to the analysis.
+            let duration = if ui.style().animation_time > 0.0 {
+                0.26
+            } else {
+                0.0
+            };
+            let value = ui.ctx().animate_value_with_time(
+                egui::Id::unique("import_progress_bar"),
+                progress,
+                duration,
+            );
+            import_bar(ui, ui.available_width(), value);
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                let detail = match (phase, total) {
+                    (crate::app::ImportPhase::Downloading, Some(total)) => {
+                        format!("{} of {} downloaded", megabytes(received), megabytes(total))
+                    }
+                    (crate::app::ImportPhase::Downloading, None) => {
+                        "Preparing the download…".to_string()
+                    }
+                    _ => "Finding the chords…".to_string(),
+                };
+                ui.label(
+                    RichText::new(detail)
+                        .font(theme::regular(12.0))
+                        .color(theme::MUTED),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let step = if phase == crate::app::ImportPhase::Downloading {
+                        "1 of 2"
+                    } else {
+                        "2 of 2"
+                    };
+                    ui.label(
+                        RichText::new(step)
+                            .font(theme::medium(11.5))
+                            .color(theme::MUTED.gamma_multiply(0.9)),
+                    );
+                });
+            });
+            // The bar creeps through the analysis and eases between download
+            // updates, so this card owns its own frames.
+            ui.ctx().request_repaint();
+        });
+
+    // A running import holds the overlay; a failure lets it be dismissed.
+    if close || (failed && modal.should_close()) {
+        app.import = None;
+    }
+}
+
+/// One bar for the whole import, with a soft cap at the leading edge so the
+/// fill reads as motion rather than a number.
+fn import_bar(ui: &mut egui::Ui, width: f32, value: f32) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 8.0), Sense::hover());
+    let radius = CornerRadius::same(4);
+    let painter = ui.painter();
+    painter.rect_filled(rect, radius, theme::SURFACE_3);
+    let filled = rect.width() * value.clamp(0.0, 1.0);
+    if filled <= 0.5 {
+        return;
+    }
+    let fill = Rect::from_min_size(rect.min, Vec2::new(filled, rect.height()));
+    painter.rect_filled(fill, radius, theme::CREAM);
+    let head = Pos2::new(fill.right() - 1.0, rect.center().y);
+    painter.circle_filled(head, 8.0, theme::CREAM.gamma_multiply(0.14));
+    painter.circle_filled(head, 4.0, theme::CREAM);
+}
+
+fn megabytes(bytes: u64) -> String {
+    format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
 }
 
 fn song_row(app: &mut ChordaiApp, ui: &mut egui::Ui, entry: &LibraryEntry) {
@@ -870,7 +1039,7 @@ fn add_url(app: &mut ChordaiApp) {
 /// Download a YouTube match into the inbox under its own title. The inbox
 /// scanner turns it into a library entry and opens it for analysis.
 fn import_video(app: &mut ChordaiApp, video: &YoutubeResult) {
-    if app.importing.is_some() {
+    if app.import.is_some() {
         return;
     }
     if app.library.is_none() {
@@ -882,19 +1051,18 @@ fn import_video(app: &mut ChordaiApp, video: &YoutubeResult) {
         app.set_status(format!("Could not create inbox: {err}"));
         return;
     }
-    app.importing = Some(video.video_id.clone());
-    app.set_status(format!("Downloading “{}”…", video.title));
-    // The song page opens straight away and shows the fetch, then the same
-    // page starts analysing as soon as the file lands.
-    app.download = Some(crate::app::DownloadProgress {
+    app.import = Some(crate::app::ImportFlow {
+        video_id: video.video_id.clone(),
         title: video.title.clone(),
         received: 0,
         total: None,
+        phase: crate::app::ImportPhase::Downloading,
+        phase_at: std::time::Instant::now(),
+        error: None,
     });
-    app.song_query.clear();
-    app.history_open = false;
-    app.link_open = false;
-    app.screen = Screen::Analysis;
+    app.set_status(format!("Downloading “{}”…", video.title));
+    // The results stay on screen behind the overlay, so the query and the page
+    // are left exactly as they are and the work runs above them.
     app.start_download(
         video.url(),
         inbox.join(file_name_for_title(&video.title)),

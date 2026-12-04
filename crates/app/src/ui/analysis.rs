@@ -28,12 +28,6 @@ const MAX_BPM: f32 = 300.0;
 const CANVAS_HEIGHT: f32 = WAVE_HEIGHT + 6.0 + BEAT_STRIP_HEIGHT + 12.0;
 
 pub fn show(app: &mut ChordaiApp, ui: &mut egui::Ui) {
-    // A tapped search result opens here while its audio is still arriving, so
-    // the fetch has a page of its own instead of leaving the user on search.
-    if let Some(download) = app.download.as_ref() {
-        downloading(ui, download);
-        return;
-    }
     let Some(selected_id) = app.selected_id.clone() else {
         missing(ui, "No song is selected.", "Go back and choose a song.");
         return;
@@ -165,63 +159,6 @@ fn analyse_state(app: &mut ChordaiApp, ui: &mut egui::Ui, entry: &LibraryEntry) 
         bullet(ui, "The key and the tempo");
         bullet(ui, "Playable diagrams for every chord in the song");
     });
-}
-
-/// The song page while the track is fetched: title, the real share downloaded
-/// so far, and the same compact card the first analysis uses.
-fn downloading(ui: &mut egui::Ui, download: &crate::app::DownloadProgress) {
-    ui.add_space(6.0);
-    theme::card(ui, |ui| {
-        ui.add(
-            egui::Label::new(
-                RichText::new(&download.title)
-                    .font(theme::semibold(14.5))
-                    .color(theme::INK),
-            )
-            .truncate(),
-        );
-        ui.add_space(12.0);
-        match download.total.filter(|total| *total > 0) {
-            Some(total) => download_progress(ui, ui.available_width(), download.received, total),
-            // The stream URL is still being resolved, so there is no honest
-            // percentage yet; keep the bar moving instead of frozen at zero.
-            None => analysis_progress(ui, ui.available_width()),
-        }
-        ui.add_space(10.0);
-        let caption = match download.total.filter(|total| *total > 0) {
-            Some(total) => format!(
-                "Downloading from YouTube… {} of {}",
-                megabytes(download.received),
-                megabytes(total)
-            ),
-            None => "Downloading from YouTube…".to_string(),
-        };
-        ui.label(
-            RichText::new(caption)
-                .font(theme::regular(12.5))
-                .color(theme::MUTED),
-        );
-    });
-}
-
-/// A determinate bar; unlike the analysis pass, download size is real.
-fn download_progress(ui: &mut egui::Ui, width: f32, received: u64, total: u64) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 6.0), Sense::hover());
-    let radius = CornerRadius::same(3);
-    let fraction = (received as f32 / total as f32).clamp(0.0, 1.0);
-    let painter = ui.painter();
-    painter.rect_filled(rect, radius, theme::SURFACE_3);
-    if fraction > 0.0 {
-        painter.rect_filled(
-            Rect::from_min_size(rect.min, Vec2::new(rect.width() * fraction, rect.height())),
-            radius,
-            theme::CREAM,
-        );
-    }
-}
-
-fn megabytes(bytes: u64) -> String {
-    format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
 }
 
 /// The compact first-analysis card: the song name and one moving progress bar.

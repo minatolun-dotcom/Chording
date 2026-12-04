@@ -435,7 +435,7 @@ dependencies = [
 
 [[package]]
 name = "chordai-app"
-version = "0.4.22"
+version = "0.4.23"
 dependencies = [
  "android_logger",
  "chordai-core",

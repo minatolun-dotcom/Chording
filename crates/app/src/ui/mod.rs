@@ -13,10 +13,49 @@ use crate::app::{ChordaiApp, Screen};
 use crate::update::Status;
 use theme::Icon;
 
+/// Seconds the home page takes to trade its lockup for the search results.
+const SEARCH_MORPH: f32 = 0.34;
+
+/// Progress of the home page's shift from the big lockup to the search
+/// results, from 0 to 1. The page and the app bar both read it, so the brand
+/// change is one movement instead of two unrelated swaps.
+pub(crate) fn search_morph(ui: &egui::Ui, searching: bool) -> f32 {
+    let duration = if ui.style().animation_time > 0.0 {
+        SEARCH_MORPH
+    } else {
+        0.0
+    };
+    ui.ctx().animate_bool_with_time_and_easing(
+        egui::Id::unique("song_search_morph"),
+        searching,
+        duration,
+        ease_in_out,
+    )
+}
+
+fn ease_in_out(t: f32) -> f32 {
+    if t < 0.5 {
+        4.0 * t * t * t
+    } else {
+        1.0 - (-2.0 * t + 2.0).powi(3) * 0.5
+    }
+}
+
 pub fn app_bar(app: &mut ChordaiApp, ui: &mut egui::Ui) {
-    // The idle home page carries its own, larger lockup in the middle of the
-    // page; the bar's compact brand returns once search results are showing.
-    if app.screen == Screen::Library && app.song_query.trim().is_empty() {
+    if app.screen == Screen::Library {
+        // The idle page carries its own, larger lockup in the middle of the
+        // page; the bar's compact brand only eases in as the results take
+        // over, so nothing appears on a single frame.
+        let t = search_morph(ui, !app.song_query.trim().is_empty());
+        if t <= 0.001 {
+            return;
+        }
+        theme::centered_row(ui, |ui| {
+            ui.scope(|ui| {
+                ui.multiply_opacity(t);
+                theme::brand(ui, 28.0, 16.0);
+            });
+        });
         return;
     }
     theme::centered_row(ui, |ui| match app.screen {
@@ -32,20 +71,12 @@ fn tab_bar(_app: &mut ChordaiApp, ui: &mut egui::Ui) {
 }
 
 fn song_bar(app: &mut ChordaiApp, ui: &mut egui::Ui) {
-    // A song still being fetched is what the page is showing, so its title
-    // leads until the library entry exists.
-    let downloading = app
-        .download
-        .as_ref()
-        .map(|download| (download.title.clone(), "Downloading".to_string()));
     let entry = app
         .selected_id
         .as_ref()
         .and_then(|id| app.library.as_ref().and_then(|library| library.entry(id)))
         .map(|entry| (entry.title.clone(), source_label(&entry.origin)));
-    let (title, origin) = downloading
-        .or(entry)
-        .unwrap_or_else(|| ("Song".to_string(), String::new()));
+    let (title, origin) = entry.unwrap_or_else(|| ("Song".to_string(), String::new()));
 
     ui.horizontal(|ui| {
         if theme::icon_button(ui, Icon::Back, theme::INK).clicked() {
