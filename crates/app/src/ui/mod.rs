@@ -169,6 +169,8 @@ fn source_label(origin: &str) -> String {
 /// A small floating update pill centred above the navigation, or above the
 /// bottom of the song screen. It starts minimized and shows only the version
 /// and the one action that matters; tapping the label opens the release notes.
+/// The minimized pill keeps one width for every status, so it does not jump
+/// about as the text and the progress change.
 pub(crate) fn update_popup(app: &mut ChordaiApp, ui: &mut egui::Ui) {
     if !app.updater.should_show() {
         return;
@@ -194,7 +196,32 @@ pub(crate) fn update_popup(app: &mut ChordaiApp, ui: &mut egui::Ui) {
         .fade_in(false)
         .anchor(Align2::CENTER_BOTTOM, Vec2::new(0.0, -bottom))
         .show(ui.ctx(), |ui| {
-            ui.set_max_width(max_width);
+            // Measure the widest label and action the pill can ever show, so
+            // one fixed width holds both the longest version text and the
+            // Install chip without clipping either.
+            let widest_label = ["Update 0.0.0", "Update paused"]
+                .into_iter()
+                .map(|text| {
+                    ui.painter()
+                        .layout_no_wrap(text.to_owned(), theme::semibold(12.5), theme::INK)
+                        .size()
+                        .x
+                })
+                .fold(0.0, f32::max);
+            let widest_action = ui
+                .painter()
+                .layout_no_wrap("Install".to_owned(), theme::semibold(12.0), theme::NAVY)
+                .size()
+                .x
+                + 22.0;
+            let glyph = 20.0;
+            let gap = 7.0;
+            let margins = 24.0;
+            // A couple of pixels of slack cover the difference between a
+            // measured galley and the one the row actually lays out.
+            let slack = 6.0;
+            let pill_width = glyph + gap + widest_label + gap + widest_action + margins + slack;
+            ui.set_max_width(max_width.max(pill_width));
             egui::Frame::default()
                 .fill(theme::SURFACE_2)
                 .corner_radius(CornerRadius::same(if expanded { 16 } else { 22 }))
@@ -213,6 +240,8 @@ pub(crate) fn update_popup(app: &mut ChordaiApp, ui: &mut egui::Ui) {
                 .show(ui, |ui| {
                     if expanded {
                         ui.set_width(content_width - 28.0);
+                    } else {
+                        ui.set_width(pill_width - margins);
                     }
                     // The pill row stays in both states, so tapping the label
                     // always opens or closes the notes and the action is never
@@ -239,33 +268,37 @@ pub(crate) fn update_popup(app: &mut ChordaiApp, ui: &mut egui::Ui) {
                         if tapped {
                             toggle = true;
                         }
-                        match &status {
-                            Status::Downloading {
-                                received, total, ..
-                            } => {
-                                if let Some(total) = total.filter(|total| *total > 0) {
-                                    let percent = (*received as f64 / total as f64 * 100.0)
-                                        .clamp(0.0, 100.0)
-                                        as u32;
-                                    ui.label(
-                                        RichText::new(format!("{percent}%"))
-                                            .font(theme::medium(11.0))
-                                            .color(theme::MUTED),
-                                    );
+                        // The readout ends the fixed row instead of widening
+                        // it, so the pill stays put as the status changes.
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            match &status {
+                                Status::Downloading {
+                                    received, total, ..
+                                } => {
+                                    if let Some(total) = total.filter(|total| *total > 0) {
+                                        let percent = (*received as f64 / total as f64 * 100.0)
+                                            .clamp(0.0, 100.0)
+                                            as u32;
+                                        ui.label(
+                                            RichText::new(format!("{percent}%"))
+                                                .font(theme::medium(11.0))
+                                                .color(theme::MUTED),
+                                        );
+                                    }
                                 }
-                            }
-                            Status::Ready { .. } => {
-                                if pill_action(ui, "Install").clicked() {
-                                    install = true;
+                                Status::Ready { .. } => {
+                                    if pill_action(ui, "Install").clicked() {
+                                        install = true;
+                                    }
                                 }
-                            }
-                            Status::Failed { .. } => {
-                                if pill_action(ui, "Resume").clicked() {
-                                    resume = true;
+                                Status::Failed { .. } => {
+                                    if pill_action(ui, "Resume").clicked() {
+                                        resume = true;
+                                    }
                                 }
+                                _ => {}
                             }
-                            _ => {}
-                        }
+                        });
                     });
 
                     if expanded {

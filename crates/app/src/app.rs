@@ -1068,6 +1068,8 @@ impl ChordaiApp {
                     theme::centered(ui, |ui| ui::library::show(self, ui));
                     return;
                 }
+                // The landing page replays its entrance on the next visit.
+                ui::library::reset_intro(ui.ctx());
                 egui::ScrollArea::vertical()
                     .id_salt(id)
                     .auto_shrink([false, false])

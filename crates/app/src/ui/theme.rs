@@ -40,6 +40,13 @@ pub const APP_BAR: f32 = 52.0;
 /// Bottom navigation height, above the system navigation bar.
 pub const NAV_HEIGHT: f32 = 62.0;
 
+/// Linear mix of two opaque colours, `t` from 0 (`a`) to 1 (`b`).
+pub fn blend(a: Color32, b: Color32, t: f32) -> Color32 {
+    let t = t.clamp(0.0, 1.0);
+    let mix = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
+    Color32::from_rgb(mix(a.r(), b.r()), mix(a.g(), b.g()), mix(a.b(), b.b()))
+}
+
 /// Panel side margin, clamped to what egui's `Margin` (i8) can hold.
 pub fn edge_margin(inset: f32) -> i8 {
     (GUTTER + inset).round().clamp(0.0, 120.0) as i8
@@ -80,7 +87,7 @@ pub fn centered_row(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
 /// Draw the app mark: the same five strings, three frets and three dots as
 /// `res/icon.svg`, cropped to the launcher icon's inner card so it fills the
 /// rect the way the installed icon does.
-fn draw_mark(painter: &Painter, rect: Rect, color: Color32) {
+pub fn draw_mark(painter: &Painter, rect: Rect, color: Color32) {
     // The launcher icon's rounded card, so the mark reads the same at app-bar
     // size as it does on the home screen of the phone.
     painter.rect_filled(
@@ -1027,50 +1034,62 @@ pub fn text_field(ui: &mut Ui, text: &mut String, hint: &str, width: f32) -> Res
     response
 }
 
-/// The full-width song search field. It sits recessed into the page — the
-/// magnifier is the only label — and lights up with a cream edge on focus.
+/// The full-width song search field: a soft pill recessed into the page with
+/// the magnifier on the left. The fill lifts under the pointer and the cream
+/// edge eases in on focus, so the field answers before a key is pressed.
 pub fn search_field(ui: &mut Ui, text: &mut String, width: f32) -> Response {
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 54.0), Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 56.0), Sense::hover());
+    let radius = CornerRadius::same(26);
+    let id = ui.scope_id().with("search_field");
+    let hover =
+        ui.ctx()
+            .animate_bool_with_time(id.with("hover"), ui.rect_contains_pointer(rect), 0.16);
     let painter = ui.painter();
-    painter.rect_filled(rect, CornerRadius::same(18), BG_DEEP);
-    painter.rect_stroke(
-        rect,
-        CornerRadius::same(18),
-        Stroke::new(1.0, LINE),
-        StrokeKind::Inside,
-    );
+    painter.rect_filled(rect, radius, blend(SURFACE, SURFACE_2, hover * 0.6));
+    painter.rect_stroke(rect, radius, Stroke::new(1.0, LINE), StrokeKind::Inside);
     draw_icon(
         painter,
         Icon::Search,
         Rect::from_center_size(
-            Pos2::new(rect.left() + 24.0, rect.center().y),
+            Pos2::new(rect.left() + 25.0, rect.center().y),
             Vec2::splat(20.0),
         ),
-        MUTED,
+        blend(MUTED, CREAM_DIM, hover),
     );
     // A fixed-height inner rect with centre alignment keeps the typed text and
     // the magnifier on the same optical line, with or without a hint.
     let inner = Rect::from_center_size(
         Pos2::new(
-            (rect.left() + 44.0 + rect.right() - 16.0) * 0.5,
+            (rect.left() + 46.0 + rect.right() - 18.0) * 0.5,
             rect.center().y,
         ),
-        Vec2::new(rect.width() - 60.0, 40.0),
+        Vec2::new(rect.width() - 64.0, 40.0),
     );
     let response = ui.put(
         inner,
         TextEdit::singleline(text)
+            .hint_text(
+                RichText::new("Search a song or an artist")
+                    .color(MUTED.gamma_multiply(0.9))
+                    .font(regular(15.0)),
+            )
             .font(regular(15.0))
             .text_color(INK)
             .frame(egui::Frame::NONE)
             .align(Align2::LEFT_CENTER)
             .margin(Vec2::ZERO),
     );
-    if response.has_focus() {
+    let focus = ui
+        .ctx()
+        .animate_bool_with_time(id.with("focus"), response.has_focus(), 0.18);
+    if focus > 0.0 {
         ui.painter().rect_stroke(
             rect,
-            CornerRadius::same(18),
-            Stroke::new(1.2, CREAM.gamma_multiply(0.7)),
+            radius,
+            Stroke::new(
+                1.0 + 0.3 * focus,
+                blend(LINE, CREAM.gamma_multiply(0.75), focus),
+            ),
             StrokeKind::Inside,
         );
     }

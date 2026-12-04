@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use chordai_core::library::LibraryEntry;
 use chordai_core::source::YoutubeResult;
 use eframe::egui::{
-    self, Align2, CornerRadius, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Vec2,
+    self, Align2, Color32, CornerRadius, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Vec2,
 };
 
 use crate::app::{ChordaiApp, Screen};
@@ -38,66 +38,157 @@ pub fn show(app: &mut ChordaiApp, ui: &mut egui::Ui) {
     }
 }
 
-/// The landing page as one centred block: brand, search field and the two
-/// actions, sitting in the middle of the screen while there is nothing to
-/// show below them.
+/// Seconds the landing page takes to bring its pieces in.
+const HOME_INTRO: f32 = 0.72;
+
+/// Landing page: one quiet stage for the brand, a search pill and the ways to
+/// bring a song in. The pieces ease in, staggered, each time the page opens.
 fn home(app: &mut ChordaiApp, ui: &mut egui::Ui, entries: &[LibraryEntry]) {
-    const MARK: f32 = 60.0;
-    const BLOCK: f32 = MARK + 24.0 + 54.0 + 10.0 + 62.0 + 2.0 + 30.0;
-    const EMPTY_CAPTION: f32 = 22.0 + 20.0 + 4.0 + 17.0;
+    const MARK: f32 = 78.0;
+    // Mark, wordmark and tagline, measured so the block centres exactly.
+    const BRAND: f32 = MARK + 16.0 + 40.0 + 6.0 + 18.0;
+    const BLOCK: f32 = BRAND + 26.0 + 56.0 + 10.0 + 58.0 + 10.0 + 46.0 + 16.0 + 16.0;
     let empty = entries.is_empty();
-    let block = BLOCK + if empty { EMPTY_CAPTION } else { 0.0 };
+    let intro = home_intro(ui);
+    // The whole block rises the last few points as it fades in.
+    let rise = (1.0 - ease_out(intro)) * 14.0;
     // `available_height` here reflects the shrink-wrapped wrapper row, not the
     // page, so measure the space left inside the central panel instead.
     let available = (ui.clip_rect().bottom() - ui.cursor().top()).max(0.0);
-    ui.add_space(if available > block + 16.0 {
-        (available - block) * 0.5
-    } else {
-        8.0
-    });
+    ui.add_space(
+        if available > BLOCK + 16.0 {
+            (available - BLOCK) * 0.5
+        } else {
+            8.0
+        } + rise,
+    );
 
     ui.vertical_centered(|ui| {
         // All vertical gaps are explicit below, so the height estimate used to
         // centre the block matches the layout.
         ui.spacing_mut().item_spacing.y = 0.0;
-        theme::brand(ui, MARK, 26.0);
-        ui.add_space(24.0);
-        theme::search_field(ui, &mut app.song_query, ui.available_width());
-        ui.add_space(10.0);
 
-        // Upload is the one bright control and opens the file manager straight
-        // away; History is a square companion that stays quiet until it has
-        // songs.
-        const HISTORY_SIZE: f32 = 62.0;
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 10.0;
-            let upload_width = ui.available_width() - HISTORY_SIZE - 10.0;
-            if upload_button(ui, upload_width).clicked() {
+        ui.scope(|ui| {
+            let p = stage(intro, 0.0);
+            ui.multiply_opacity(p);
+            let (rect, _) =
+                ui.allocate_exact_size(Vec2::new(ui.available_width(), BRAND), Sense::hover());
+            let center = Pos2::new(rect.center().x, rect.top() + MARK * 0.5);
+            // A warm halo behind the lockup gives the page depth without a
+            // single hard edge.
+            paint_glow(ui, center, MARK * 2.6, 0.9);
+            // The mark settles the last few per cent as it lands.
+            let mark = MARK * (0.92 + 0.08 * p);
+            theme::draw_mark(
+                ui.painter(),
+                Rect::from_center_size(center, Vec2::splat(mark)),
+                theme::CREAM,
+            );
+            ui.painter().text(
+                Pos2::new(rect.center().x, rect.top() + MARK + 16.0 + 20.0),
+                Align2::CENTER_CENTER,
+                "Chording",
+                theme::semibold(32.0),
+                theme::CREAM,
+            );
+            ui.painter().text(
+                Pos2::new(rect.center().x, rect.top() + MARK + 16.0 + 40.0 + 6.0 + 9.0),
+                Align2::CENTER_CENTER,
+                "Upload a song. See its chords.",
+                theme::regular(13.5),
+                theme::MUTED,
+            );
+        });
+
+        ui.add_space(26.0);
+        ui.scope(|ui| {
+            ui.multiply_opacity(stage(intro, 0.1));
+            theme::search_field(ui, &mut app.song_query, ui.available_width());
+        });
+
+        ui.add_space(10.0);
+        ui.scope(|ui| {
+            ui.multiply_opacity(stage(intro, 0.18));
+            if upload_button(ui, ui.available_width()).clicked() {
                 pick_file(app);
             }
-            if history_button(ui, HISTORY_SIZE, !empty).clicked() {
-                app.history_open = true;
-            }
         });
-        ui.add_space(2.0);
-        if link_action(ui).clicked() {
-            app.link_open = true;
-        }
-        if empty {
-            ui.add_space(22.0);
+
+        ui.add_space(10.0);
+        ui.scope(|ui| {
+            ui.multiply_opacity(stage(intro, 0.26));
+            let gap = 10.0;
+            let width = (ui.available_width() - gap) * 0.5;
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                if home_chip(ui, theme::Icon::History, "History", width, !empty).clicked() {
+                    app.history_open = true;
+                }
+                if home_chip(ui, theme::Icon::Plus, "Add a link", width, true).clicked() {
+                    app.link_open = true;
+                }
+            });
+        });
+
+        ui.add_space(16.0);
+        ui.scope(|ui| {
+            ui.multiply_opacity(stage(intro, 0.34));
             ui.label(
-                RichText::new("No songs yet")
-                    .font(theme::medium(16.0))
-                    .color(theme::CREAM_DIM),
+                RichText::new("MP3, WAV, M4A or a link")
+                    .font(theme::regular(11.5))
+                    .color(theme::MUTED.gamma_multiply(0.8)),
             );
-            ui.add_space(4.0);
-            ui.label(
-                RichText::new("Upload a track to see its chords")
-                    .font(theme::regular(12.5))
-                    .color(theme::MUTED),
-            );
-        }
+        });
     });
+}
+
+/// Normalised entrance progress, restarted each time the page is opened. With
+/// animations turned off the page is simply shown settled.
+fn home_intro(ui: &egui::Ui) -> f32 {
+    if ui.style().animation_time <= 0.0 {
+        return 1.0;
+    }
+    let now = ui.input(|input| input.time);
+    let start = ui
+        .ctx()
+        .data_mut(|data| *data.get_temp_mut_or_insert_with(egui::Id::unique("home_intro"), || now));
+    let elapsed = (now - start) as f32;
+    if elapsed < HOME_INTRO {
+        ui.ctx().request_repaint();
+    }
+    (elapsed / HOME_INTRO).clamp(0.0, 1.0)
+}
+
+/// Forget the entrance so the next visit to the page plays it again.
+pub(crate) fn reset_intro(ctx: &egui::Context) {
+    ctx.data_mut(|data| data.remove_temp::<f64>(egui::Id::unique("home_intro")));
+}
+
+/// One piece's share of the entrance: waits for `delay`, then eases in.
+fn stage(intro: f32, delay: f32) -> f32 {
+    ease_out(((intro - delay) / 0.5).clamp(0.0, 1.0))
+}
+
+fn ease_out(t: f32) -> f32 {
+    1.0 - (1.0 - t) * (1.0 - t) * (1.0 - t)
+}
+
+/// A soft warm halo, built from a few translucent circles so it has no edge.
+fn paint_glow(ui: &egui::Ui, center: Pos2, radius: f32, strength: f32) {
+    let painter = ui.painter();
+    const STEPS: usize = 16;
+    for step in (1..=STEPS).rev() {
+        let t = step as f32 / STEPS as f32;
+        let alpha = (strength * 3.0 * (1.0 - t) * (1.0 - t)).round() as u8;
+        if alpha == 0 {
+            continue;
+        }
+        painter.circle_filled(
+            center,
+            radius * t,
+            Color32::from_rgba_unmultiplied(0xF5, 0xEC, 0xCB, alpha),
+        );
+    }
 }
 
 /// Once a query is typed the block moves to the top of the page, leaving the
@@ -106,22 +197,29 @@ fn search_home(app: &mut ChordaiApp, ui: &mut egui::Ui, entries: &[LibraryEntry]
     ui.add_space(12.0);
     theme::search_field(ui, &mut app.song_query, ui.available_width());
     ui.add_space(10.0);
-
-    const HISTORY_SIZE: f32 = 62.0;
+    if upload_button(ui, ui.available_width()).clicked() {
+        pick_file(app);
+    }
+    ui.add_space(10.0);
+    let gap = 10.0;
+    let width = (ui.available_width() - gap) * 0.5;
     ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 10.0;
-        let upload_width = ui.available_width() - HISTORY_SIZE - 10.0;
-        if upload_button(ui, upload_width).clicked() {
-            pick_file(app);
-        }
-        if history_button(ui, HISTORY_SIZE, !entries.is_empty()).clicked() {
+        ui.spacing_mut().item_spacing.x = gap;
+        if home_chip(
+            ui,
+            theme::Icon::History,
+            "History",
+            width,
+            !entries.is_empty(),
+        )
+        .clicked()
+        {
             app.history_open = true;
         }
+        if home_chip(ui, theme::Icon::Plus, "Add a link", width, true).clicked() {
+            app.link_open = true;
+        }
     });
-    ui.add_space(2.0);
-    if link_action(ui).clicked() {
-        app.link_open = true;
-    }
     ui.add_space(18.0);
     search_results(app, ui, entries);
 }
@@ -349,104 +447,108 @@ fn video_row(
 }
 
 /// The bright control on the page. The icon and label are centred together so
-/// the button reads as one object instead of a card with a label stuck to it.
+/// the button reads as one object instead of a card with a label stuck to it,
+/// and the fill eases down as the pointer arrives.
 fn upload_button(ui: &mut egui::Ui, width: f32) -> egui::Response {
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 56.0), Sense::click());
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 58.0), Sense::click());
+    let hover = ui.ctx().animate_bool_with_time(
+        ui.scope_id().with("upload_hover"),
+        response.hovered(),
+        0.16,
+    );
     let fill = if response.is_pointer_button_down_on() {
-        theme::CREAM.gamma_multiply(0.84)
-    } else if response.hovered() {
-        theme::CREAM.gamma_multiply(0.93)
+        theme::CREAM.gamma_multiply(0.86)
     } else {
-        theme::CREAM
+        theme::blend(theme::CREAM, theme::CREAM.gamma_multiply(0.93), hover)
     };
     let painter = ui.painter();
-    painter.rect_filled(rect, CornerRadius::same(16), fill);
-    let icon = Rect::from_center_size(
-        Pos2::new(rect.center().x - 34.0, rect.center().y),
-        Vec2::splat(20.0),
-    );
-    theme::draw_icon(painter, theme::Icon::Upload, icon, theme::NAVY);
-    painter.text(
-        Pos2::new(icon.right() + 9.0, rect.center().y),
-        Align2::LEFT_CENTER,
-        "Upload",
+    painter.rect_filled(rect, CornerRadius::same(18), fill);
+    let galley = painter.layout_no_wrap(
+        "Upload a song".to_owned(),
         theme::semibold(15.5),
         theme::NAVY,
     );
-    response
+    let glyph = 20.0;
+    let gap = 9.0;
+    let total = glyph + gap + galley.size().x;
+    let left = rect.center().x - total * 0.5;
+    theme::draw_icon(
+        painter,
+        theme::Icon::Upload,
+        Rect::from_center_size(
+            Pos2::new(left + glyph * 0.5, rect.center().y),
+            Vec2::splat(glyph),
+        ),
+        theme::NAVY,
+    );
+    painter.galley(
+        Pos2::new(left + glyph + gap, rect.center().y - galley.size().y * 0.5),
+        galley,
+        theme::NAVY,
+    );
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-/// History is a square companion to Upload: same height, outlined rather than
-/// filled, and dimmed to a whisper when there is nothing to list.
-fn history_button(ui: &mut egui::Ui, size: f32, enabled: bool) -> egui::Response {
-    let (rect, response) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
-    let hovered = enabled && response.hovered();
-    let fill = if !enabled {
-        theme::BG_DEEP
-    } else if response.is_pointer_button_down_on() {
-        theme::SURFACE_3.gamma_multiply(0.8)
-    } else if hovered {
+/// A quiet companion to Upload: outline only, icon and label centred together,
+/// lifting on hover and dimmed to a whisper when there is nothing behind it.
+fn home_chip(
+    ui: &mut egui::Ui,
+    icon: theme::Icon,
+    label: &str,
+    width: f32,
+    enabled: bool,
+) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 46.0), Sense::click());
+    let hover = ui.ctx().animate_bool_with_time(
+        ui.scope_id().with(("home_chip", label)),
+        enabled && response.hovered(),
+        0.16,
+    );
+    let ink = if enabled {
+        theme::blend(theme::CREAM_DIM, theme::CREAM, hover)
+    } else {
+        theme::MUTED.gamma_multiply(0.4)
+    };
+    let fill = if enabled && response.is_pointer_button_down_on() {
         theme::SURFACE_2
     } else {
-        theme::BG_DEEP
-    };
-    let ink = if enabled {
-        theme::INK
-    } else {
-        theme::MUTED.gamma_multiply(0.45)
+        theme::blend(theme::BG_DEEP, theme::SURFACE_2, hover)
     };
     let painter = ui.painter();
-    painter.rect_filled(rect, CornerRadius::same(16), fill);
+    painter.rect_filled(rect, CornerRadius::same(15), fill);
     painter.rect_stroke(
         rect,
-        CornerRadius::same(16),
+        CornerRadius::same(15),
         Stroke::new(
             1.0,
-            if hovered {
-                theme::LINE
-            } else {
-                theme::LINE.gamma_multiply(0.8)
-            },
+            theme::blend(theme::LINE.gamma_multiply(0.7), theme::LINE, hover),
         ),
         StrokeKind::Inside,
     );
+    let galley = painter.layout_no_wrap(label.to_owned(), theme::medium(13.5), ink);
+    let glyph = 17.0;
+    let gap = 8.0;
+    let total = glyph + gap + galley.size().x;
+    let left = rect.center().x - total * 0.5;
     theme::draw_icon(
         painter,
-        theme::Icon::History,
+        icon,
         Rect::from_center_size(
-            Pos2::new(rect.center().x, rect.center().y - 7.0),
-            Vec2::splat(20.0),
+            Pos2::new(left + glyph * 0.5, rect.center().y),
+            Vec2::splat(glyph),
         ),
         ink,
     );
-    painter.text(
-        Pos2::new(rect.center().x, rect.center().y + 15.0),
-        Align2::CENTER_CENTER,
-        "History",
-        theme::medium(10.0),
-        ink.gamma_multiply(0.9),
+    painter.galley(
+        Pos2::new(left + glyph + gap, rect.center().y - galley.size().y * 0.5),
+        galley,
+        ink,
     );
-    response
-}
-
-/// A quiet secondary affordance that still sits on the page gutter, so it
-/// lines up with the search field above instead of floating in its own inset.
-fn link_action(ui: &mut egui::Ui) -> egui::Response {
-    let (rect, response) =
-        ui.allocate_exact_size(Vec2::new(ui.available_width(), 30.0), Sense::click());
-    let color = if response.hovered() {
-        theme::CREAM_DIM
+    if enabled {
+        response.on_hover_cursor(egui::CursorIcon::PointingHand)
     } else {
-        theme::MUTED
-    };
-    ui.painter().text(
-        Pos2::new(rect.left(), rect.center().y),
-        Align2::LEFT_CENTER,
-        "Add from a link",
-        theme::medium(13.0),
-        color,
-    );
-    response
+        response
+    }
 }
 
 fn overlay_frame() -> egui::Frame {

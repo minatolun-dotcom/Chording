@@ -735,12 +735,29 @@ const CAROUSEL_SLIDE: f32 = 0.32;
 #[derive(Clone, Default)]
 struct CarouselSlide {
     index: Option<usize>,
+    /// The chord that was current when the slide began. Holding it means only
+    /// the offset moves while the strip travels one column.
+    from: Option<usize>,
     changed_at: f64,
-    /// Whether this change is being animated at all; a seek across the song
-    /// jumps straight to the new chords.
-    animate: bool,
-    /// True when the song moved forward; the strip then travels right to left.
-    forward: bool,
+}
+
+/// Where the strip sits `t` of the way through a change from `from` to
+/// `index`: the left-hand chord and an offset in columns. A positive offset
+/// slides the strip to the left, which is the direction playback travels.
+fn carousel_slide_state(from: Option<usize>, index: usize, t: f32) -> (usize, f32, bool) {
+    let moving = match from {
+        Some(old) if index == old + 1 => Some(true),
+        Some(old) if index + 1 == old => Some(false),
+        _ => None,
+    };
+    let anchor = from.map_or_else(|| index.saturating_sub(1), |old| old.saturating_sub(1));
+    match moving {
+        Some(forward) if t < 1.0 => {
+            let p = smoothstep(0.0, 1.0, t);
+            (anchor, if forward { p } else { -p }, true)
+        }
+        _ => (index.saturating_sub(1), 0.0, false),
+    }
 }
 
 /// The chord under the playhead with its neighbours in the song, as three
@@ -753,44 +770,18 @@ fn chord_carousel(ui: &mut egui::Ui, analysis: &Analysis, cursor: Option<f32>) {
     };
     let now = ui.input(|input| input.time);
     let slide_id = egui::Id::unique("chord_carousel_slide");
-    // `anchor` is the leftmost chord of the strip minus one; `offset` is how
-    // far it has slid, in columns. At rest offset is 0 and the current chord
+    // `anchor` is the chord in the left-hand column; `offset` is how far the
+    // strip has slid, in columns. At rest offset is 0 and the current chord
     // sits in the middle column.
     let (anchor, offset, animating) = ui.ctx().data_mut(|data| {
         let slide = data.get_temp_mut_or_insert_with(slide_id, CarouselSlide::default);
         if slide.index != Some(index) {
-            slide.animate = match slide.index {
-                Some(old) if index == old + 1 => {
-                    // The next chord is already in the right-hand column, so the
-                    // strip only needs to move one slot to bring it to the middle.
-                    slide.forward = true;
-                    slide.changed_at = now;
-                    true
-                }
-                Some(old) if index + 1 == old => {
-                    slide.forward = false;
-                    slide.changed_at = now;
-                    true
-                }
-                _ => false,
-            };
+            slide.from = slide.index;
+            slide.changed_at = now;
             slide.index = Some(index);
         }
         let t = ((now - slide.changed_at) as f32 / CAROUSEL_SLIDE).clamp(0.0, 1.0);
-        if slide.animate && t < 1.0 {
-            let p = smoothstep(0.0, 1.0, t);
-            // Forward: the old strip slides left by one slot. Backward: the new
-            // strip starts one slot to the right and settles back into place.
-            let (anchor, offset) = if slide.forward {
-                (index.saturating_sub(1), -p)
-            } else {
-                (index, 1.0 - p)
-            };
-            (anchor, offset, true)
-        } else {
-            slide.animate = false;
-            (index, 0.0, false)
-        }
+        carousel_slide_state(slide.from, index, t)
     });
     if animating {
         ui.ctx().request_repaint();
@@ -819,9 +810,10 @@ fn chord_carousel(ui: &mut egui::Ui, analysis: &Analysis, cursor: Option<f32>) {
     );
 }
 
-/// Paint a four-column strip clipped to the three visible columns. During a
-/// change only the offset moves, by one column, so the diagrams scroll past
-/// exactly one chord rather than a whole page.
+/// Paint the strip clipped to the three visible columns, carrying one extra
+/// column on either side. During a change only the offset moves, by one
+/// column, so the diagrams scroll past exactly one chord rather than a whole
+/// page.
 #[allow(clippy::too_many_arguments)]
 fn paint_carousel_row(
     ui: &mut egui::Ui,
@@ -838,10 +830,10 @@ fn paint_carousel_row(
     let last = analysis.segments.len().saturating_sub(1);
     ui.scope_builder(egui::UiBuilder::new().max_rect(row), |ui| {
         ui.set_clip_rect(row);
-        // Position 0 is one chord before the anchor, and the strip carries one
-        // chord beyond the visible three so advancing reveals a new diagram.
-        for slot in 0..4 {
-            let position = anchor as i64 - 1 + slot as i64;
+        // Five slots are drawn so either direction has a column waiting just
+        // outside the visible three while the strip slides.
+        for slot in -1..4 {
+            let position = anchor as i64 + slot as i64;
             let segment = position.clamp(0, last as i64) as usize;
             let chord = &analysis.segments[segment].chord;
             let shown = shown_chord(analysis, chord);
@@ -1648,6 +1640,36 @@ mod tests {
         assert_eq!(beat_highlight(9, 9, 0.0), 1.0);
         assert_eq!(beat_highlight(8, 9, 0.0), 0.0);
         assert_eq!(beat_highlight(8, 9, 0.5), 0.0);
+    }
+
+    #[test]
+    fn the_carousel_slides_right_to_left_on_a_chord_change() {
+        // Forward: start on the old three chords and travel left by one, so the
+        // next chord arrives from the right-hand column.
+        let (anchor, start, moving) = carousel_slide_state(Some(3), 4, 0.0);
+        assert!(moving, "a one-step change should animate");
+        assert_eq!(anchor, 2);
+        assert_eq!(start, 0.0);
+        let (_, middle, _) = carousel_slide_state(Some(3), 4, 0.5);
+        assert!(
+            middle > 0.0 && middle < 1.0,
+            "forward motion must slide left (positive offset), got {middle}"
+        );
+        let (settled_anchor, settled, moving) = carousel_slide_state(Some(3), 4, 1.0);
+        assert!(!moving);
+        assert_eq!(settled, 0.0);
+        assert_eq!(settled_anchor, 3);
+
+        // Backward: the strip starts where the old chords were and moves right.
+        let (anchor, middle, moving) = carousel_slide_state(Some(4), 3, 0.5);
+        assert!(moving);
+        assert_eq!(anchor, 3);
+        assert!(middle < 0.0, "rewinding must slide right, got {middle}");
+
+        // A jump across the song snaps rather than sliding through every chord.
+        let (anchor, offset, moving) = carousel_slide_state(Some(1), 7, 0.0);
+        assert!(!moving);
+        assert_eq!((anchor, offset), (6, 0.0));
     }
 
     #[test]
