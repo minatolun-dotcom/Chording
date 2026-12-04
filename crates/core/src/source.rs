@@ -147,18 +147,33 @@ fn resolve_youtube(raw: &str) -> Result<String, SourceError> {
     })
 }
 
+/// Total size from a range response's `Content-Range: bytes a-b/total`.
+fn content_range_total(response: &reqwest::blocking::Response) -> Option<u64> {
+    let value = response
+        .headers()
+        .get(reqwest::header::CONTENT_RANGE)?
+        .to_str()
+        .ok()?;
+    value.rsplit('/').next()?.trim().parse().ok()
+}
+
 /// Pull a googlevideo stream in bounded pieces.
 ///
 /// These URLs reject a plain request outright (403) and also reject an
 /// open-ended `bytes=0-`, but a bounded range is served. Chunking keeps every
 /// request acceptable and lets the transfer stop at the byte cap.
-fn download_ranged(url: &str, partial: &Path) -> Result<(), SourceError> {
+fn download_ranged(
+    url: &str,
+    partial: &Path,
+    progress: &mut dyn FnMut(u64, Option<u64>),
+) -> Result<(), SourceError> {
     const CHUNK: u64 = 1024 * 1024;
 
     let client = http_client()?;
     let mut file = File::create(partial)?;
     let mut buffer = [0u8; 64 * 1024];
     let mut copied: u64 = 0;
+    let mut total: Option<u64> = None;
     loop {
         let end = copied + CHUNK - 1;
         let response = client
@@ -169,6 +184,10 @@ fn download_ranged(url: &str, partial: &Path) -> Result<(), SourceError> {
             break;
         }
         let mut response = response.error_for_status()?;
+        if total.is_none() {
+            total = content_range_total(&response);
+            progress(copied, total);
+        }
         let mut wrote: u64 = 0;
         loop {
             let read = response.read(&mut buffer)?;
@@ -181,6 +200,7 @@ fn download_ranged(url: &str, partial: &Path) -> Result<(), SourceError> {
                 return Err(SourceError::new("file is too large to download"));
             }
             file.write_all(&buffer[..read])?;
+            progress(copied, total);
         }
         // A short answer means the stream ended.
         if wrote < CHUNK {
@@ -368,6 +388,15 @@ fn resolve_soundcloud(raw: &str) -> Result<String, SourceError> {
 
 /// Download a URL (direct, YouTube or SoundCloud) to `dest`, creating parent dirs.
 pub fn download(raw: &str, dest: &Path) -> Result<(), SourceError> {
+    download_with_progress(raw, dest, |_, _| {})
+}
+
+/// `download`, reporting `(bytes written, total bytes when the server says)`.
+pub fn download_with_progress(
+    raw: &str,
+    dest: &Path,
+    mut progress: impl FnMut(u64, Option<u64>),
+) -> Result<(), SourceError> {
     let kind = classify_url(raw);
     if kind == UrlKind::Unsupported {
         return Err(SourceError::new(format!("unsupported URL: {raw}")));
@@ -383,9 +412,13 @@ pub fn download(raw: &str, dest: &Path) -> Result<(), SourceError> {
     let partial = dest.with_file_name(format!("{file_name}.part"));
 
     let result = match kind {
-        UrlKind::YouTube => resolve_youtube(raw).and_then(|url| download_ranged(&url, &partial)),
-        UrlKind::SoundCloud => resolve_soundcloud(raw).and_then(|url| download_url(&url, &partial)),
-        _ => download_url(raw.trim(), &partial),
+        UrlKind::YouTube => {
+            resolve_youtube(raw).and_then(|url| download_ranged(&url, &partial, &mut progress))
+        }
+        UrlKind::SoundCloud => {
+            resolve_soundcloud(raw).and_then(|url| download_url(&url, &partial, &mut progress))
+        }
+        _ => download_url(raw.trim(), &partial, &mut progress),
     };
 
     match result {
@@ -400,15 +433,18 @@ pub fn download(raw: &str, dest: &Path) -> Result<(), SourceError> {
     }
 }
 
-fn download_url(url: &str, partial: &Path) -> Result<(), SourceError> {
+fn download_url(
+    url: &str,
+    partial: &Path,
+    progress: &mut dyn FnMut(u64, Option<u64>),
+) -> Result<(), SourceError> {
     let client = http_client()?;
     let mut response = client.get(url).send()?.error_for_status()?;
-    if response
-        .content_length()
-        .is_some_and(|length| length > MAX_DOWNLOAD_BYTES)
-    {
+    let total = response.content_length();
+    if total.is_some_and(|length| length > MAX_DOWNLOAD_BYTES) {
         return Err(SourceError::new("file is too large to download"));
     }
+    progress(0, total);
 
     let mut file = File::create(partial)?;
     let mut buffer = [0u8; 64 * 1024];
@@ -423,6 +459,7 @@ fn download_url(url: &str, partial: &Path) -> Result<(), SourceError> {
             return Err(SourceError::new("file is too large to download"));
         }
         file.write_all(&buffer[..read])?;
+        progress(copied, total);
     }
     file.sync_all()?;
     Ok(())

@@ -37,6 +37,21 @@ struct Settings {
 
 const SETTINGS_SCHEMA: u32 = 1;
 
+/// The track currently being fetched, shown on its own song page while the
+/// download runs.
+pub(crate) struct DownloadProgress {
+    pub(crate) title: String,
+    pub(crate) received: u64,
+    /// Total bytes, once the server has said how large the track is.
+    pub(crate) total: Option<u64>,
+}
+
+/// What the download thread reports back to the UI.
+pub(crate) enum DownloadEvent {
+    Progress { received: u64, total: Option<u64> },
+    Done(Result<(), String>),
+}
+
 /// One user correction to a detected chord, kept so it can be undone.
 pub(crate) struct ChordEdit {
     pub(crate) index: usize,
@@ -55,7 +70,7 @@ pub(crate) enum Job {
     },
     Download {
         inbox: PathBuf,
-        rx: Receiver<Result<(), String>>,
+        rx: Receiver<DownloadEvent>,
     },
 }
 
@@ -72,6 +87,8 @@ pub struct ChordaiApp {
     pub(crate) search: crate::search::Search,
     /// YouTube video currently being downloaded, so its row can say so.
     pub(crate) importing: Option<String>,
+    /// Live download shown on the song page until the track lands.
+    pub(crate) download: Option<DownloadProgress>,
     /// The song list overlay, closed by default so the home page stays calm.
     pub(crate) history_open: bool,
     /// The add-from-a-link overlay; the file picker is opened directly.
@@ -252,6 +269,7 @@ impl ChordaiApp {
             song_query: String::new(),
             search: crate::search::Search::new(),
             importing: None,
+            download: None,
             history_open: false,
             link_open: false,
             instrument: "guitar".to_string(),
@@ -479,6 +497,12 @@ impl ChordaiApp {
     pub(crate) fn select_entry(&mut self, id: &str) {
         self.stop_playback();
         self.selected_id = Some(id.to_string());
+        // Choosing a song replaces whatever the page was showing, including a
+        // fetch that was still running.
+        self.download = None;
+        // Coming back to the home screen should show a clean search field, not
+        // the query that found this song.
+        self.song_query.clear();
         self.analysis = None;
         self.waveform.clear();
         self.cursor_time = None;
@@ -585,9 +609,22 @@ impl ChordaiApp {
     pub(crate) fn start_download(&mut self, url: String, destination: PathBuf, inbox: PathBuf) {
         let (sender, receiver) = mpsc::channel();
         std::thread::spawn(move || {
-            let result =
-                chordai_core::source::download(&url, &destination).map_err(|err| err.to_string());
-            let _ = sender.send(result);
+            // One update per read would flood the UI thread; a few per second
+            // still looks continuous on a short bar.
+            let mut last = Instant::now() - Duration::from_secs(1);
+            let result = chordai_core::source::download_with_progress(
+                &url,
+                &destination,
+                |received, total| {
+                    if last.elapsed() < Duration::from_millis(120) {
+                        return;
+                    }
+                    last = Instant::now();
+                    let _ = sender.send(DownloadEvent::Progress { received, total });
+                },
+            )
+            .map_err(|err| err.to_string());
+            let _ = sender.send(DownloadEvent::Done(result));
         });
         self.jobs.push(Job::Download {
             inbox,
@@ -658,7 +695,15 @@ impl ChordaiApp {
                     Err(TryRecvError::Disconnected) => {}
                 },
                 Job::Download { inbox, rx } => match rx.try_recv() {
-                    Ok(Ok(())) => {
+                    Ok(DownloadEvent::Progress { received, total }) => {
+                        if let Some(download) = self.download.as_mut() {
+                            download.received = received;
+                            download.total = total;
+                        }
+                        pending.push(Job::Download { inbox, rx });
+                    }
+                    Ok(DownloadEvent::Done(Ok(()))) => {
+                        self.download = None;
                         let before = self.entry_ids();
                         let result = self
                             .library
@@ -672,20 +717,28 @@ impl ChordaiApp {
                                 ));
                                 if imported > 0 {
                                     self.open_newest_import(&before);
+                                } else {
+                                    self.screen = Screen::Library;
                                 }
                             }
-                            Some(Err(err)) => self.set_status(format!("Import failed: {err}")),
+                            Some(Err(err)) => {
+                                self.screen = Screen::Library;
+                                self.set_status(format!("Import failed: {err}"))
+                            }
                             None => self.set_status("Library is not available."),
                         }
                         self.importing = None;
                     }
-                    Ok(Err(err)) => {
+                    Ok(DownloadEvent::Done(Err(err))) => {
                         self.importing = None;
+                        self.download = None;
+                        self.screen = Screen::Library;
                         self.set_status(format!("Download failed: {err}"))
                     }
                     Err(TryRecvError::Empty) => pending.push(Job::Download { inbox, rx }),
                     Err(TryRecvError::Disconnected) => {
                         self.importing = None;
+                        self.download = None;
                         self.set_status("Download stopped unexpectedly.")
                     }
                 },

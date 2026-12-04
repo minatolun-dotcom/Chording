@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use chordai_core::source::{UrlKind, classify_url, copy_local, download};
+use chordai_core::source::{UrlKind, classify_url, copy_local, download, download_with_progress};
 
 fn temp_path(name: &str) -> PathBuf {
     std::env::temp_dir().join(format!("chordai-source-{}-{name}", std::process::id()))
@@ -54,6 +54,35 @@ fn downloads_direct_url() {
     download(&format!("http://{address}/song.mp3"), &dest).unwrap();
     handle.join().unwrap();
     assert_eq!(std::fs::read(&dest).unwrap(), expected);
+    std::fs::remove_file(dest).unwrap();
+}
+
+#[test]
+fn reports_download_progress() {
+    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let address = server.server_addr().to_ip().unwrap();
+    let body = b"audio-bytes".to_vec();
+    let expected = body.clone();
+    let handle = std::thread::spawn(move || {
+        let request = server.recv().unwrap();
+        request
+            .respond(tiny_http::Response::from_data(body))
+            .unwrap();
+    });
+
+    let dest = temp_path("progress.mp3");
+    let mut updates = Vec::new();
+    download_with_progress(
+        &format!("http://{address}/song.mp3"),
+        &dest,
+        |received, total| updates.push((received, total)),
+    )
+    .unwrap();
+    handle.join().unwrap();
+    assert_eq!(
+        updates.last(),
+        Some(&(expected.len() as u64, Some(expected.len() as u64)))
+    );
     std::fs::remove_file(dest).unwrap();
 }
 

@@ -28,6 +28,12 @@ const MAX_BPM: f32 = 300.0;
 const CANVAS_HEIGHT: f32 = WAVE_HEIGHT + 6.0 + BEAT_STRIP_HEIGHT + 12.0;
 
 pub fn show(app: &mut ChordaiApp, ui: &mut egui::Ui) {
+    // A tapped search result opens here while its audio is still arriving, so
+    // the fetch has a page of its own instead of leaving the user on search.
+    if let Some(download) = app.download.as_ref() {
+        downloading(ui, download);
+        return;
+    }
     let Some(selected_id) = app.selected_id.clone() else {
         missing(ui, "No song is selected.", "Go back and choose a song.");
         return;
@@ -159,6 +165,63 @@ fn analyse_state(app: &mut ChordaiApp, ui: &mut egui::Ui, entry: &LibraryEntry) 
         bullet(ui, "The key and the tempo");
         bullet(ui, "Playable diagrams for every chord in the song");
     });
+}
+
+/// The song page while the track is fetched: title, the real share downloaded
+/// so far, and the same compact card the first analysis uses.
+fn downloading(ui: &mut egui::Ui, download: &crate::app::DownloadProgress) {
+    ui.add_space(6.0);
+    theme::card(ui, |ui| {
+        ui.add(
+            egui::Label::new(
+                RichText::new(&download.title)
+                    .font(theme::semibold(14.5))
+                    .color(theme::INK),
+            )
+            .truncate(),
+        );
+        ui.add_space(12.0);
+        match download.total.filter(|total| *total > 0) {
+            Some(total) => download_progress(ui, ui.available_width(), download.received, total),
+            // The stream URL is still being resolved, so there is no honest
+            // percentage yet; keep the bar moving instead of frozen at zero.
+            None => analysis_progress(ui, ui.available_width()),
+        }
+        ui.add_space(10.0);
+        let caption = match download.total.filter(|total| *total > 0) {
+            Some(total) => format!(
+                "Downloading from YouTube… {} of {}",
+                megabytes(download.received),
+                megabytes(total)
+            ),
+            None => "Downloading from YouTube…".to_string(),
+        };
+        ui.label(
+            RichText::new(caption)
+                .font(theme::regular(12.5))
+                .color(theme::MUTED),
+        );
+    });
+}
+
+/// A determinate bar; unlike the analysis pass, download size is real.
+fn download_progress(ui: &mut egui::Ui, width: f32, received: u64, total: u64) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 6.0), Sense::hover());
+    let radius = CornerRadius::same(3);
+    let fraction = (received as f32 / total as f32).clamp(0.0, 1.0);
+    let painter = ui.painter();
+    painter.rect_filled(rect, radius, theme::SURFACE_3);
+    if fraction > 0.0 {
+        painter.rect_filled(
+            Rect::from_min_size(rect.min, Vec2::new(rect.width() * fraction, rect.height())),
+            radius,
+            theme::CREAM,
+        );
+    }
+}
+
+fn megabytes(bytes: u64) -> String {
+    format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
 }
 
 /// The compact first-analysis card: the song name and one moving progress bar.
@@ -645,62 +708,75 @@ fn chord_editor(app: &mut ChordaiApp, ui: &mut egui::Ui) {
     }
 }
 
-/// The chords around `time`: the one sounding, the one before it and the one
-/// that comes next in the song. At the ends the current chord stands in for
-/// the missing neighbour, so the row never wraps back to an unrelated chord.
-fn carousel_chords(analysis: &Analysis, time: f32) -> Option<(String, String, String)> {
+/// The chords around `time` and the segment they start at: the one sounding,
+/// the one before it and the one that comes next in the song. At the ends the
+/// current chord stands in for the missing neighbour, so the row never wraps
+/// back to an unrelated chord.
+fn carousel_chords(analysis: &Analysis, time: f32) -> Option<(usize, (String, String, String))> {
     let index = segment_index_at(analysis, time)?;
     let current = &analysis.segments[index];
     let previous = &analysis.segments[index.saturating_sub(1)];
     let next = analysis.segments.get(index + 1).unwrap_or(current);
     Some((
-        previous.chord.clone(),
-        current.chord.clone(),
-        next.chord.clone(),
+        index,
+        (
+            previous.chord.clone(),
+            current.chord.clone(),
+            next.chord.clone(),
+        ),
     ))
 }
 
-/// How long a chord change takes to swap in the carousel: the old row fades
-/// out over the first half, the new one fades in over the second.
-const CAROUSEL_FADE: f32 = 0.36;
+/// How long the carousel takes to slide one set of diagrams out and the next
+/// in, as the chords advance.
+const CAROUSEL_SLIDE: f32 = 0.32;
 
-/// What the carousel last showed, so a chord change can be blended instead of
-/// cutting straight to the new diagrams.
+/// What the carousel last showed and which segment it was on, so a chord change
+/// can slide sideways instead of cutting straight to the new diagrams.
 #[derive(Clone, Default)]
-struct CarouselFade {
+struct CarouselSlide {
     from: Option<(String, String, String)>,
     current: Option<(String, String, String)>,
+    index: Option<usize>,
     changed_at: f64,
+    /// True when the song moved forward; the rows then travel right to left.
+    forward: bool,
 }
 
 /// The chord under the playhead with its neighbours in the song, as three
 /// compact guitar diagrams: previous, current, next. They follow playback, and
 /// sitting directly on the page keeps them part of the song rather than a
-/// separate card.
+/// separate card. A chord change scrolls the whole row sideways.
 fn chord_carousel(ui: &mut egui::Ui, analysis: &Analysis, cursor: Option<f32>) {
-    let Some(chords) = carousel_chords(analysis, cursor.unwrap_or(0.0)) else {
+    let Some((index, chords)) = carousel_chords(analysis, cursor.unwrap_or(0.0)) else {
         return;
     };
     let now = ui.input(|input| input.time);
-    let fade_id = egui::Id::unique("chord_carousel_fade");
-    let (previous_chords, previous_alpha, current_alpha) = ui.ctx().data_mut(|data| {
-        let fade = data.get_temp_mut_or_insert_with(fade_id, CarouselFade::default);
-        if fade.current.as_ref() != Some(&chords) {
-            fade.from = fade.current.clone();
-            fade.current = Some(chords.clone());
-            fade.changed_at = now;
+    let slide_id = egui::Id::unique("chord_carousel_slide");
+    // Shifts are fractions of the row width: -1 means one width to the left.
+    let (previous_chords, previous_shift, current_shift) = ui.ctx().data_mut(|data| {
+        let slide = data.get_temp_mut_or_insert_with(slide_id, CarouselSlide::default);
+        if slide.current.as_ref() != Some(&chords) {
+            slide.forward = slide.index.is_none_or(|old| index >= old);
+            slide.from = slide.current.clone();
+            slide.current = Some(chords.clone());
+            slide.index = Some(index);
+            slide.changed_at = now;
         }
-        let t = ((now - fade.changed_at) as f32 / CAROUSEL_FADE).clamp(0.0, 1.0);
-        match fade.from.clone() {
-            Some(previous) if t < 1.0 => (
-                Some(previous),
-                (1.0 - t * 2.0).clamp(0.0, 1.0),
-                ((t - 0.5) * 2.0).clamp(0.0, 1.0),
-            ),
-            _ => (None, 0.0, 1.0),
+        let t = ((now - slide.changed_at) as f32 / CAROUSEL_SLIDE).clamp(0.0, 1.0);
+        match slide.from.clone() {
+            Some(previous) if t < 1.0 => {
+                let p = smoothstep(0.0, 1.0, t);
+                if slide.forward {
+                    (Some(previous), -p, 1.0 - p)
+                } else {
+                    (Some(previous), p, p - 1.0)
+                }
+            }
+            _ => (None, 0.0, 0.0),
         }
     });
-    if previous_alpha > 0.0 || current_alpha < 1.0 {
+    if previous_chords.is_some() {
         ui.ctx().request_repaint();
     }
 
@@ -719,7 +795,7 @@ fn chord_carousel(ui: &mut egui::Ui, analysis: &Analysis, cursor: Option<f32>) {
             ui,
             row,
             &previous,
-            previous_alpha,
+            previous_shift * row.width(),
             analysis,
             &open_notes,
             width,
@@ -730,7 +806,7 @@ fn chord_carousel(ui: &mut egui::Ui, analysis: &Analysis, cursor: Option<f32>) {
         ui,
         row,
         &chords,
-        current_alpha,
+        current_shift * row.width(),
         analysis,
         &open_notes,
         width,
@@ -738,24 +814,21 @@ fn chord_carousel(ui: &mut egui::Ui, analysis: &Analysis, cursor: Option<f32>) {
     );
 }
 
-/// Paint one set of three diagrams into `row`. Both the outgoing and incoming
-/// sets use the same rectangle, so a chord change is a calm fade in place
-/// rather than a layout jump.
+/// Paint one set of three diagrams into `row`, shifted by `dx`. The outgoing
+/// row and the incoming one both travel across the same clipped rectangle, so
+/// a chord change reads as a horizontal scroll, not a cross-fade.
 fn paint_carousel_row(
     ui: &mut egui::Ui,
     row: Rect,
     chords: &(String, String, String),
-    alpha: f32,
+    dx: f32,
     analysis: &Analysis,
     open_notes: &[String],
     width: f32,
     board_height: f32,
 ) {
-    if alpha <= 0.001 {
-        return;
-    }
     ui.scope_builder(egui::UiBuilder::new().max_rect(row), |ui| {
-        ui.set_opacity(alpha);
+        ui.set_clip_rect(row);
         for (index, (chord, is_current)) in [&chords.0, &chords.1, &chords.2]
             .into_iter()
             .zip([false, true, false])
@@ -763,13 +836,12 @@ fn paint_carousel_row(
         {
             let shown = shown_chord(analysis, chord);
             let fingering = dictionary::fingering(&shown, "guitar");
-            let left = row.left() + index as f32 * (width + 8.0);
+            let left = row.left() + dx + index as f32 * (width + 8.0);
             let column = Rect::from_min_size(
                 Pos2::new(left, row.top()),
                 Vec2::new(width, 20.0 + 3.0 + board_height),
             );
-            // The neighbours stay dimmer than the chord being played, as
-            // before; the fade opacity multiplies on top of that.
+            // The neighbours stay dimmer than the chord being played.
             ui.scope_builder(egui::UiBuilder::new().max_rect(column), |ui| {
                 ui.multiply_opacity(if is_current { 1.0 } else { 0.55 });
                 let painter = ui.painter();
@@ -1600,16 +1672,16 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            carousel_chords(&analysis, 1.0),
+            carousel_chords(&analysis, 1.0).map(|(_, chords)| chords),
             Some(("C".into(), "C".into(), "G".into()))
         );
         // The song order decides the next chord, not a cycle of unique chords.
         assert_eq!(
-            carousel_chords(&analysis, 5.0),
+            carousel_chords(&analysis, 5.0).map(|(_, chords)| chords),
             Some(("G".into(), "Am".into(), "F".into()))
         );
         assert_eq!(
-            carousel_chords(&analysis, 7.0),
+            carousel_chords(&analysis, 7.0).map(|(_, chords)| chords),
             Some(("Am".into(), "F".into(), "F".into()))
         );
     }

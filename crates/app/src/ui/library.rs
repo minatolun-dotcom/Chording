@@ -745,6 +745,17 @@ fn import_video(app: &mut ChordaiApp, video: &YoutubeResult) {
     }
     app.importing = Some(video.video_id.clone());
     app.set_status(format!("Downloading “{}”…", video.title));
+    // The song page opens straight away and shows the fetch, then the same
+    // page starts analysing as soon as the file lands.
+    app.download = Some(crate::app::DownloadProgress {
+        title: video.title.clone(),
+        received: 0,
+        total: None,
+    });
+    app.song_query.clear();
+    app.history_open = false;
+    app.link_open = false;
+    app.screen = Screen::Analysis;
     app.start_download(
         video.url(),
         inbox.join(file_name_for_title(&video.title)),

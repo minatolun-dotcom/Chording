@@ -33,12 +33,20 @@ fn tab_bar(_app: &mut ChordaiApp, ui: &mut egui::Ui) {
 }
 
 fn song_bar(app: &mut ChordaiApp, ui: &mut egui::Ui) {
+    // A song still being fetched is what the page is showing, so its title
+    // leads until the library entry exists.
+    let downloading = app
+        .download
+        .as_ref()
+        .map(|download| (download.title.clone(), "Downloading".to_string()));
     let entry = app
         .selected_id
         .as_ref()
         .and_then(|id| app.library.as_ref().and_then(|library| library.entry(id)))
         .map(|entry| (entry.title.clone(), source_label(&entry.origin)));
-    let (title, origin) = entry.unwrap_or_else(|| ("Song".to_string(), String::new()));
+    let (title, origin) = downloading
+        .or(entry)
+        .unwrap_or_else(|| ("Song".to_string(), String::new()));
 
     ui.horizontal(|ui| {
         if theme::icon_button(ui, Icon::Back, theme::INK).clicked() {
