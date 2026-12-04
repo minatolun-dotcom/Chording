@@ -727,56 +727,72 @@ fn carousel_chords(analysis: &Analysis, time: f32) -> Option<(usize, (String, St
     ))
 }
 
-/// How long the carousel takes to slide one set of diagrams out and the next
-/// in, as the chords advance.
+/// How long the carousel takes to slide by one chord slot.
 const CAROUSEL_SLIDE: f32 = 0.32;
 
-/// What the carousel last showed and which segment it was on, so a chord change
-/// can slide sideways instead of cutting straight to the new diagrams.
+/// What the carousel last showed, so a chord change can slide by one slot
+/// instead of replacing the whole row.
 #[derive(Clone, Default)]
 struct CarouselSlide {
-    from: Option<(String, String, String)>,
-    current: Option<(String, String, String)>,
     index: Option<usize>,
     changed_at: f64,
-    /// True when the song moved forward; the rows then travel right to left.
+    /// Whether this change is being animated at all; a seek across the song
+    /// jumps straight to the new chords.
+    animate: bool,
+    /// True when the song moved forward; the strip then travels right to left.
     forward: bool,
 }
 
 /// The chord under the playhead with its neighbours in the song, as three
 /// compact guitar diagrams: previous, current, next. They follow playback, and
 /// sitting directly on the page keeps them part of the song rather than a
-/// separate card. A chord change scrolls the whole row sideways.
+/// separate card. A chord change scrolls the strip by exactly one chord.
 fn chord_carousel(ui: &mut egui::Ui, analysis: &Analysis, cursor: Option<f32>) {
-    let Some((index, chords)) = carousel_chords(analysis, cursor.unwrap_or(0.0)) else {
+    let Some((index, _)) = carousel_chords(analysis, cursor.unwrap_or(0.0)) else {
         return;
     };
     let now = ui.input(|input| input.time);
     let slide_id = egui::Id::unique("chord_carousel_slide");
-    // Shifts are fractions of the row width: -1 means one width to the left.
-    let (previous_chords, previous_shift, current_shift) = ui.ctx().data_mut(|data| {
+    // `anchor` is the leftmost chord of the strip minus one; `offset` is how
+    // far it has slid, in columns. At rest offset is 0 and the current chord
+    // sits in the middle column.
+    let (anchor, offset, animating) = ui.ctx().data_mut(|data| {
         let slide = data.get_temp_mut_or_insert_with(slide_id, CarouselSlide::default);
-        if slide.current.as_ref() != Some(&chords) {
-            slide.forward = slide.index.is_none_or(|old| index >= old);
-            slide.from = slide.current.clone();
-            slide.current = Some(chords.clone());
+        if slide.index != Some(index) {
+            slide.animate = match slide.index {
+                Some(old) if index == old + 1 => {
+                    // The next chord is already in the right-hand column, so the
+                    // strip only needs to move one slot to bring it to the middle.
+                    slide.forward = true;
+                    slide.changed_at = now;
+                    true
+                }
+                Some(old) if index + 1 == old => {
+                    slide.forward = false;
+                    slide.changed_at = now;
+                    true
+                }
+                _ => false,
+            };
             slide.index = Some(index);
-            slide.changed_at = now;
         }
         let t = ((now - slide.changed_at) as f32 / CAROUSEL_SLIDE).clamp(0.0, 1.0);
-        match slide.from.clone() {
-            Some(previous) if t < 1.0 => {
-                let p = smoothstep(0.0, 1.0, t);
-                if slide.forward {
-                    (Some(previous), -p, 1.0 - p)
-                } else {
-                    (Some(previous), p, p - 1.0)
-                }
-            }
-            _ => (None, 0.0, 0.0),
+        if slide.animate && t < 1.0 {
+            let p = smoothstep(0.0, 1.0, t);
+            // Forward: the old strip slides left by one slot. Backward: the new
+            // strip starts one slot to the right and settles back into place.
+            let (anchor, offset) = if slide.forward {
+                (index.saturating_sub(1), -p)
+            } else {
+                (index, 1.0 - p)
+            };
+            (anchor, offset, true)
+        } else {
+            slide.animate = false;
+            (index, 0.0, false)
         }
     });
-    if previous_chords.is_some() {
+    if animating {
         ui.ctx().request_repaint();
     }
 
@@ -790,53 +806,48 @@ fn chord_carousel(ui: &mut egui::Ui, analysis: &Analysis, cursor: Option<f32>) {
     ui.add_space(10.0);
     let (row, _) =
         ui.allocate_exact_size(Vec2::new(ui.available_width(), row_height), Sense::hover());
-    if let Some(previous) = previous_chords {
-        paint_carousel_row(
-            ui,
-            row,
-            &previous,
-            previous_shift * row.width(),
-            analysis,
-            &open_notes,
-            width,
-            board_height,
-        );
-    }
     paint_carousel_row(
         ui,
         row,
-        &chords,
-        current_shift * row.width(),
         analysis,
+        index,
+        anchor,
+        offset,
         &open_notes,
         width,
         board_height,
     );
 }
 
-/// Paint one set of three diagrams into `row`, shifted by `dx`. The outgoing
-/// row and the incoming one both travel across the same clipped rectangle, so
-/// a chord change reads as a horizontal scroll, not a cross-fade.
+/// Paint a four-column strip clipped to the three visible columns. During a
+/// change only the offset moves, by one column, so the diagrams scroll past
+/// exactly one chord rather than a whole page.
+#[allow(clippy::too_many_arguments)]
 fn paint_carousel_row(
     ui: &mut egui::Ui,
     row: Rect,
-    chords: &(String, String, String),
-    dx: f32,
     analysis: &Analysis,
+    index: usize,
+    anchor: usize,
+    offset: f32,
     open_notes: &[String],
     width: f32,
     board_height: f32,
 ) {
+    let column_width = width + 8.0;
+    let last = analysis.segments.len().saturating_sub(1);
     ui.scope_builder(egui::UiBuilder::new().max_rect(row), |ui| {
         ui.set_clip_rect(row);
-        for (index, (chord, is_current)) in [&chords.0, &chords.1, &chords.2]
-            .into_iter()
-            .zip([false, true, false])
-            .enumerate()
-        {
+        // Position 0 is one chord before the anchor, and the strip carries one
+        // chord beyond the visible three so advancing reveals a new diagram.
+        for slot in 0..4 {
+            let position = anchor as i64 - 1 + slot as i64;
+            let segment = position.clamp(0, last as i64) as usize;
+            let chord = &analysis.segments[segment].chord;
             let shown = shown_chord(analysis, chord);
             let fingering = dictionary::fingering(&shown, "guitar");
-            let left = row.left() + dx + index as f32 * (width + 8.0);
+            let is_current = segment == index;
+            let left = row.left() + (slot as f32 - offset) * column_width;
             let column = Rect::from_min_size(
                 Pos2::new(left, row.top()),
                 Vec2::new(width, 20.0 + 3.0 + board_height),

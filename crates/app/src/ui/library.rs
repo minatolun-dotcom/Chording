@@ -24,14 +24,89 @@ pub fn show(app: &mut ChordaiApp, ui: &mut egui::Ui) {
         .map(|library| library.entries().to_vec())
         .unwrap_or_default();
 
-    // The home page is one search field and two actions. Songs live in the
-    // history overlay, so nothing competes with the search box.
+    if app.song_query.trim().is_empty() {
+        home(app, ui, &entries);
+    } else {
+        search_home(app, ui, &entries);
+    }
+
+    if app.history_open {
+        history_modal(app, ui, &entries);
+    }
+    if app.link_open {
+        link_modal(app, ui);
+    }
+}
+
+/// The landing page as one centred block: brand, search field and the two
+/// actions, sitting in the middle of the screen while there is nothing to
+/// show below them.
+fn home(app: &mut ChordaiApp, ui: &mut egui::Ui, entries: &[LibraryEntry]) {
+    const MARK: f32 = 60.0;
+    const BLOCK: f32 = MARK + 24.0 + 54.0 + 10.0 + 62.0 + 2.0 + 30.0;
+    const EMPTY_CAPTION: f32 = 22.0 + 20.0 + 4.0 + 17.0;
+    let empty = entries.is_empty();
+    let block = BLOCK + if empty { EMPTY_CAPTION } else { 0.0 };
+    // `available_height` here reflects the shrink-wrapped wrapper row, not the
+    // page, so measure the space left inside the central panel instead.
+    let available = (ui.clip_rect().bottom() - ui.cursor().top()).max(0.0);
+    ui.add_space(if available > block + 16.0 {
+        (available - block) * 0.5
+    } else {
+        8.0
+    });
+
+    ui.vertical_centered(|ui| {
+        // All vertical gaps are explicit below, so the height estimate used to
+        // centre the block matches the layout.
+        ui.spacing_mut().item_spacing.y = 0.0;
+        theme::brand(ui, MARK, 26.0);
+        ui.add_space(24.0);
+        theme::search_field(ui, &mut app.song_query, ui.available_width());
+        ui.add_space(10.0);
+
+        // Upload is the one bright control and opens the file manager straight
+        // away; History is a square companion that stays quiet until it has
+        // songs.
+        const HISTORY_SIZE: f32 = 62.0;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 10.0;
+            let upload_width = ui.available_width() - HISTORY_SIZE - 10.0;
+            if upload_button(ui, upload_width).clicked() {
+                pick_file(app);
+            }
+            if history_button(ui, HISTORY_SIZE, !empty).clicked() {
+                app.history_open = true;
+            }
+        });
+        ui.add_space(2.0);
+        if link_action(ui).clicked() {
+            app.link_open = true;
+        }
+        if empty {
+            ui.add_space(22.0);
+            ui.label(
+                RichText::new("No songs yet")
+                    .font(theme::medium(16.0))
+                    .color(theme::CREAM_DIM),
+            );
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new("Upload a track to see its chords")
+                    .font(theme::regular(12.5))
+                    .color(theme::MUTED),
+            );
+        }
+    });
+}
+
+/// Once a query is typed the block moves to the top of the page, leaving the
+/// rest of the screen for results.
+fn search_home(app: &mut ChordaiApp, ui: &mut egui::Ui, entries: &[LibraryEntry]) {
     ui.add_space(12.0);
     theme::search_field(ui, &mut app.song_query, ui.available_width());
     ui.add_space(10.0);
 
-    // Upload is the one bright control and opens the file manager straight
-    // away; History is a square companion that stays quiet until it has songs.
     const HISTORY_SIZE: f32 = 62.0;
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 10.0;
@@ -47,21 +122,8 @@ pub fn show(app: &mut ChordaiApp, ui: &mut egui::Ui) {
     if link_action(ui).clicked() {
         app.link_open = true;
     }
-    if entries.is_empty() && app.song_query.trim().is_empty() {
-        empty_state(ui);
-    }
-
-    if !app.song_query.trim().is_empty() {
-        ui.add_space(18.0);
-        search_results(app, ui, &entries);
-    }
-
-    if app.history_open {
-        history_modal(app, ui, &entries);
-    }
-    if app.link_open {
-        link_modal(app, ui);
-    }
+    ui.add_space(18.0);
+    search_results(app, ui, entries);
 }
 
 /// Results for the home search box: songs already on this device first, then
@@ -385,31 +447,6 @@ fn link_action(ui: &mut egui::Ui) -> egui::Response {
         color,
     );
     response
-}
-
-/// An empty library gets a composed state rather than a line of text under the
-/// buttons: the brand mark, large and faint, then one short invitation.
-fn empty_state(ui: &mut egui::Ui) {
-    let remaining = (ui.clip_rect().bottom() - ui.cursor().top() - 12.0).max(0.0);
-    if remaining < 120.0 {
-        return;
-    }
-    ui.add_space((remaining - 120.0) * 0.34);
-    ui.vertical_centered(|ui| {
-        theme::mark_tinted(ui, 72.0, theme::CREAM.gamma_multiply(0.16));
-        ui.add_space(18.0);
-        ui.label(
-            RichText::new("No songs yet")
-                .font(theme::medium(16.0))
-                .color(theme::CREAM_DIM),
-        );
-        ui.add_space(4.0);
-        ui.label(
-            RichText::new("Upload a track to see its chords")
-                .font(theme::regular(12.5))
-                .color(theme::MUTED),
-        );
-    });
 }
 
 fn overlay_frame() -> egui::Frame {

@@ -77,43 +77,63 @@ pub fn centered_row(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
     });
 }
 
-/// The app mark: three strings and a fret with two cream dots.
-pub fn mark(ui: &mut Ui, size: f32) {
-    mark_tinted(ui, size, CREAM);
+/// Draw the app mark: the same five strings, three frets and three dots as
+/// `res/icon.svg`, cropped to the launcher icon's inner card so it fills the
+/// rect the way the installed icon does.
+fn draw_mark(painter: &Painter, rect: Rect, color: Color32) {
+    // The launcher icon's rounded card, so the mark reads the same at app-bar
+    // size as it does on the home screen of the phone.
+    painter.rect_filled(
+        rect,
+        CornerRadius::same((rect.width() * 0.22).round() as u8),
+        SURFACE_2,
+    );
+    let x = |u: f32| rect.left() + rect.width() * u;
+    let y = |v: f32| rect.top() + rect.height() * v;
+    let stroke = (rect.width() * 0.0375).max(1.0);
+    for (u, top, bottom) in [
+        (0.25, 0.225, 0.775),
+        (0.375, 0.15, 0.85),
+        (0.5, 0.1, 0.9),
+        (0.625, 0.15, 0.85),
+        (0.75, 0.225, 0.775),
+    ] {
+        painter.line_segment(
+            [Pos2::new(x(u), y(top)), Pos2::new(x(u), y(bottom))],
+            Stroke::new(stroke, color),
+        );
+    }
+    for v in [0.35, 0.525, 0.7] {
+        painter.line_segment(
+            [Pos2::new(x(0.2), y(v)), Pos2::new(x(0.8), y(v))],
+            Stroke::new(stroke * 0.85, color.gamma_multiply(0.8)),
+        );
+    }
+    for (u, v) in [(0.375, 0.525), (0.625, 0.35), (0.625, 0.7)] {
+        painter.circle_filled(Pos2::new(x(u), y(v)), rect.width() * 0.075, color);
+    }
 }
 
-/// The same mark in a caller-chosen ink, for large quiet watermarks.
-pub fn mark_tinted(ui: &mut Ui, size: f32, color: Color32) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
-    let painter = ui.painter();
-    let inset = rect.shrink(size * 0.16);
-    for index in 0..3 {
-        let x = inset.left() + inset.width() * index as f32 / 2.0;
-        painter.line_segment(
-            [Pos2::new(x, inset.top()), Pos2::new(x, inset.bottom())],
-            Stroke::new(1.2, color),
-        );
-    }
-    for index in 0..2 {
-        let y = inset.top() + inset.height() * (index as f32 + 0.5) / 2.0;
-        painter.line_segment(
-            [Pos2::new(inset.left(), y), Pos2::new(inset.right(), y)],
-            Stroke::new(1.0, color.gamma_multiply(0.55)),
-        );
-    }
-    painter.circle_filled(
-        Pos2::new(
-            inset.left() + inset.width() * 0.5,
-            inset.top() + inset.height() * 0.25,
-        ),
-        size * 0.11,
-        color,
+/// The mark and wordmark as one lockup, so every screen that shows the brand
+/// uses the same drawing and spacing.
+pub fn brand(ui: &mut Ui, mark_size: f32, text_size: f32) -> Response {
+    let font = semibold(text_size);
+    let galley = ui
+        .painter()
+        .layout_no_wrap("Chording".to_string(), font.clone(), CREAM);
+    let gap = mark_size * 0.22;
+    let width = mark_size + gap + galley.size().x;
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, mark_size), Sense::hover());
+    let mark_rect = Rect::from_min_size(rect.min, Vec2::splat(mark_size));
+    draw_mark(ui.painter(), mark_rect, CREAM);
+    ui.painter().text(
+        Pos2::new(mark_rect.right() + gap, rect.center().y),
+        Align2::LEFT_CENTER,
+        "Chording",
+        font,
+        CREAM,
     );
-    painter.circle_filled(
-        Pos2::new(inset.right(), inset.top() + inset.height() * 0.75),
-        size * 0.09,
-        color,
-    );
+    response
 }
 
 // ---------------------------------------------------------------------------

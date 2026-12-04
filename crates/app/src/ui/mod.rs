@@ -14,6 +14,11 @@ use crate::update::Status;
 use theme::Icon;
 
 pub fn app_bar(app: &mut ChordaiApp, ui: &mut egui::Ui) {
+    // The idle home page carries its own, larger lockup in the middle of the
+    // page; the bar's compact brand returns once search results are showing.
+    if app.screen == Screen::Library && app.song_query.trim().is_empty() {
+        return;
+    }
     theme::centered_row(ui, |ui| match app.screen {
         Screen::Analysis => song_bar(app, ui),
         _ => tab_bar(app, ui),
@@ -22,13 +27,7 @@ pub fn app_bar(app: &mut ChordaiApp, ui: &mut egui::Ui) {
 
 fn tab_bar(_app: &mut ChordaiApp, ui: &mut egui::Ui) {
     ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 8.0;
-        theme::mark(ui, 28.0);
-        ui.label(
-            RichText::new("Chording")
-                .font(theme::medium(16.0))
-                .color(theme::CREAM),
-        );
+        theme::brand(ui, 28.0, 16.0);
     });
 }
 
