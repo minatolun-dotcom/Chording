@@ -448,6 +448,8 @@ pub enum Icon {
     Pause,
     SkipBack,
     SkipForward,
+    Upload,
+    History,
 }
 
 pub fn icon_button(ui: &mut Ui, icon: Icon, tint: Color32) -> Response {
@@ -486,6 +488,17 @@ pub fn draw_icon(painter: &Painter, icon: Icon, rect: Rect, color: Color32) {
             painter.line_segment([p(7.0, 10.0), p(12.0, 15.0)], stroke);
             painter.line_segment([p(17.0, 10.0), p(12.0, 15.0)], stroke);
             painter.line_segment([p(6.0, 19.0), p(18.0, 19.0)], stroke);
+        }
+        Icon::Upload => {
+            painter.line_segment([p(12.0, 16.0), p(12.0, 5.0)], stroke);
+            painter.line_segment([p(7.0, 10.0), p(12.0, 5.0)], stroke);
+            painter.line_segment([p(17.0, 10.0), p(12.0, 5.0)], stroke);
+            painter.line_segment([p(6.0, 20.0), p(18.0, 20.0)], stroke);
+        }
+        Icon::History => {
+            painter.circle_stroke(p(12.0, 12.0), rect.width() * 0.34, stroke);
+            painter.line_segment([p(12.0, 12.0), p(12.0, 7.5)], stroke);
+            painter.line_segment([p(12.0, 12.0), p(15.5, 14.0)], stroke);
         }
         Icon::Play => {
             painter.add(egui::Shape::convex_polygon(
@@ -981,6 +994,50 @@ pub fn text_field(ui: &mut Ui, text: &mut String, hint: &str, width: f32) -> Res
         ui.painter().rect_stroke(
             rect,
             CornerRadius::same(12),
+            Stroke::new(1.2, CREAM.gamma_multiply(0.7)),
+            StrokeKind::Inside,
+        );
+    }
+    response
+}
+
+/// The full-width song search field. The magnifier is drawn inside the field
+/// so the control reads as one surface rather than a field with a stray icon.
+pub fn search_field(ui: &mut Ui, text: &mut String, hint: &str, width: f32) -> Response {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 52.0), Sense::hover());
+    let painter = ui.painter();
+    painter.rect_filled(rect, CornerRadius::same(16), SURFACE_2);
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(16),
+        Stroke::new(1.0, LINE),
+        StrokeKind::Inside,
+    );
+    draw_icon(
+        painter,
+        Icon::Search,
+        Rect::from_center_size(
+            Pos2::new(rect.left() + 23.0, rect.center().y),
+            Vec2::splat(20.0),
+        ),
+        MUTED,
+    );
+    let response = ui.put(
+        Rect::from_min_max(
+            Pos2::new(rect.left() + 42.0, rect.top() + 6.0),
+            Pos2::new(rect.right() - 14.0, rect.bottom() - 6.0),
+        ),
+        TextEdit::singleline(text)
+            .hint_text(RichText::new(hint).color(MUTED).font(regular(14.5)))
+            .font(regular(15.0))
+            .text_color(INK)
+            .frame(egui::Frame::NONE)
+            .margin(Vec2::new(0.0, 8.0)),
+    );
+    if response.has_focus() {
+        ui.painter().rect_stroke(
+            rect,
+            CornerRadius::same(16),
             Stroke::new(1.2, CREAM.gamma_multiply(0.7)),
             StrokeKind::Inside,
         );

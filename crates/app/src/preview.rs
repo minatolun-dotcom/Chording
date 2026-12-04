@@ -468,6 +468,15 @@ mod tests {
             Vec2::new(820.0, 600.0),
             &directory.join("songs-wide.ppm"),
         );
+        app.history_open = true;
+        preview.capture(&mut app, phone, &directory.join("songs-history.ppm"));
+        app.history_open = false;
+        app.upload_open = true;
+        preview.capture(&mut app, phone, &directory.join("songs-upload.ppm"));
+        app.upload_open = false;
+        app.song_query = "slow".to_string();
+        preview.capture(&mut app, phone, &directory.join("songs-search.ppm"));
+        app.song_query.clear();
 
         app.screen = Screen::Dictionary;
         preview.capture(&mut app, phone, &directory.join("chords.ppm"));

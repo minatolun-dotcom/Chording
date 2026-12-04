@@ -18,48 +18,185 @@ pub fn show(app: &mut ChordaiApp, ui: &mut egui::Ui) {
         .map(|library| library.entries().to_vec())
         .unwrap_or_default();
 
-    ui.add_space(4.0);
-    theme::title(ui, "Your songs");
-    ui.add_space(1.0);
-    theme::caption(
-        ui,
-        match entries.len() {
-            0 => "No songs yet".to_string(),
-            1 => "1 song on this device".to_string(),
-            count => format!("{count} songs on this device"),
-        },
-    );
+    // The home page is only the search and two actions. Songs live in the
+    // history overlay, so nothing competes with the search box.
     ui.add_space(14.0);
-
-    import_card(app, ui);
-
-    ui.add_space(10.0);
+    theme::search_field(
+        ui,
+        &mut app.song_query,
+        "Search songs",
+        ui.available_width(),
+    );
+    ui.add_space(12.0);
+    let gap = 10.0;
+    let button_width = (ui.available_width() - gap) / 2.0;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = gap;
+        if action_button(ui, theme::Icon::Upload, "Upload", true, true, button_width).clicked() {
+            app.upload_open = true;
+        }
+        if action_button(
+            ui,
+            theme::Icon::History,
+            "History",
+            false,
+            !entries.is_empty(),
+            button_width,
+        )
+        .clicked()
+        {
+            app.history_open = true;
+        }
+    });
     if entries.is_empty() {
-        empty_state(ui);
-        return;
+        ui.add_space(16.0);
+        theme::caption(ui, "No songs yet. Upload one to get started.");
     }
 
-    ui.horizontal(|ui| {
-        theme::section(ui, "Recent");
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            theme::caption(ui, "Newest first");
-        });
-    });
-    ui.add_space(4.0);
+    let query = app.song_query.trim().to_lowercase();
+    if !query.is_empty() {
+        ui.add_space(18.0);
+        let matches: Vec<&LibraryEntry> = entries
+            .iter()
+            .rev()
+            .filter(|entry| {
+                entry.title.to_lowercase().contains(&query)
+                    || source_label(&entry.origin).to_lowercase().contains(&query)
+            })
+            .collect();
+        if matches.is_empty() {
+            theme::caption(ui, "No songs match that search.");
+        } else {
+            let height = (ui.clip_rect().bottom() - ui.cursor().top() - 8.0).max(96.0);
+            let width = ui.available_width();
+            ui.allocate_ui_with_layout(
+                Vec2::new(width, height),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt("song_search")
+                        .auto_shrink([false, false])
+                        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                        .show(ui, |ui| {
+                            ui.set_width(width);
+                            for entry in matches {
+                                song_row(app, ui, entry);
+                                ui.add_space(6.0);
+                            }
+                        });
+                },
+            );
+        }
+    }
 
-    // The page does not scroll. The list is the only part that may, and only
-    // when there are more songs than the screen can hold, so every song stays
-    // reachable without the whole page moving.
-    let height = (ui.clip_rect().bottom() - ui.cursor().top() - 8.0).max(96.0);
-    let width = ui.available_width();
-    ui.allocate_ui_with_layout(
-        Vec2::new(width, height),
-        egui::Layout::top_down(egui::Align::Min),
-        |ui| {
+    if app.history_open {
+        history_modal(app, ui, &entries);
+    }
+    if app.upload_open {
+        upload_modal(app, ui);
+    }
+}
+
+/// One of the two home actions. Upload is the only filled control on the page;
+/// History is quieter and dims when there is nothing to list.
+fn action_button(
+    ui: &mut egui::Ui,
+    icon: theme::Icon,
+    label: &str,
+    primary: bool,
+    enabled: bool,
+    width: f32,
+) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 58.0), Sense::click());
+    let (fill, ink) = if !enabled {
+        (theme::SURFACE, theme::MUTED.gamma_multiply(0.55))
+    } else if primary {
+        let fill = if response.is_pointer_button_down_on() {
+            theme::CREAM.gamma_multiply(0.84)
+        } else if response.hovered() {
+            theme::CREAM.gamma_multiply(0.93)
+        } else {
+            theme::CREAM
+        };
+        (fill, theme::NAVY)
+    } else {
+        let fill = if response.is_pointer_button_down_on() {
+            theme::SURFACE_3.gamma_multiply(0.8)
+        } else if response.hovered() {
+            theme::SURFACE_3
+        } else {
+            theme::SURFACE_2
+        };
+        (fill, theme::INK)
+    };
+    let painter = ui.painter();
+    painter.rect_filled(rect, CornerRadius::same(16), fill);
+    if !primary {
+        painter.rect_stroke(
+            rect,
+            CornerRadius::same(16),
+            Stroke::new(1.0, theme::LINE),
+            StrokeKind::Inside,
+        );
+    }
+    theme::draw_icon(
+        painter,
+        icon,
+        Rect::from_center_size(
+            Pos2::new(rect.left() + 26.0, rect.center().y),
+            Vec2::splat(22.0),
+        ),
+        ink,
+    );
+    painter.text(
+        Pos2::new(rect.left() + 46.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        label,
+        theme::semibold(14.5),
+        ink,
+    );
+    response
+}
+
+fn overlay_frame() -> egui::Frame {
+    egui::Frame::default()
+        .fill(theme::BG_DEEP)
+        .corner_radius(CornerRadius::same(22))
+        .inner_margin(egui::Margin::same(16))
+        .stroke(Stroke::new(1.0, theme::LINE))
+}
+
+/// The song list, opened from History. The home page itself never shows it.
+fn history_modal(app: &mut ChordaiApp, ui: &mut egui::Ui, entries: &[LibraryEntry]) {
+    let screen = ui.ctx().content_rect();
+    let width = (screen.width() - 56.0).min(430.0);
+    let mut close = false;
+    let modal = egui::Modal::new(egui::Id::unique("song_history"))
+        .frame(overlay_frame())
+        .show(ui.ctx(), |ui| {
+            ui.set_width(width);
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("History")
+                        .font(theme::semibold(19.0))
+                        .color(theme::CREAM),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if theme::icon_button(ui, theme::Icon::Close, theme::MUTED).clicked() {
+                        close = true;
+                    }
+                });
+            });
+            ui.add_space(8.0);
+            if entries.is_empty() {
+                theme::caption(ui, "No songs yet.");
+                return;
+            }
+            let height = (screen.height() * 0.56).min(520.0);
             egui::ScrollArea::vertical()
-                .id_salt("song_list")
-                .auto_shrink([false, false])
-                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                .id_salt("history_list")
+                .max_height(height)
+                .auto_shrink([false, true])
                 .show(ui, |ui| {
                     ui.set_width(width);
                     for entry in entries.iter().rev() {
@@ -67,69 +204,70 @@ pub fn show(app: &mut ChordaiApp, ui: &mut egui::Ui) {
                         ui.add_space(6.0);
                     }
                 });
-        },
-    );
+        });
+    if close || modal.should_close() {
+        app.history_open = false;
+    }
 }
 
-fn import_card(app: &mut ChordaiApp, ui: &mut egui::Ui) {
+/// Adding a song lives behind the Upload button: choose a file, or paste a
+/// link. The home page carries neither field until the user asks for it.
+fn upload_modal(app: &mut ChordaiApp, ui: &mut egui::Ui) {
+    let screen = ui.ctx().content_rect();
+    let width = (screen.width() - 56.0).min(380.0);
     let busy = app.is_busy();
-    theme::card(ui, |ui| {
-        ui.horizontal(|ui| {
-            ui.label(
-                RichText::new("Add a song")
-                    .font(theme::semibold(16.0))
-                    .color(theme::CREAM),
-            );
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if busy {
-                    ui.spinner();
-                    theme::caption(ui, "working…");
+    let mut close = false;
+    let modal = egui::Modal::new(egui::Id::unique("upload_song"))
+        .frame(overlay_frame())
+        .show(ui.ctx(), |ui| {
+            ui.set_width(width);
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("Add a song")
+                        .font(theme::semibold(19.0))
+                        .color(theme::CREAM),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if theme::icon_button(ui, theme::Icon::Close, theme::MUTED).clicked() {
+                        close = true;
+                    }
+                });
+            });
+            ui.add_space(14.0);
+            if theme::primary_button(ui, "Choose audio file", width).clicked() {
+                pick_file(app);
+                close = true;
+            }
+            ui.add_space(16.0);
+            theme::caption(ui, "or paste a link");
+            ui.add_space(6.0);
+            let gap = 8.0;
+            let input_width = (width - 64.0 - gap).max(120.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                theme::text_field(ui, &mut app.url_input, "https://…", input_width);
+                let fill = if busy { theme::SURFACE_2 } else { theme::CREAM };
+                let color = if busy { theme::MUTED } else { theme::NAVY };
+                let response = ui.add_sized(
+                    Vec2::new(64.0, 48.0),
+                    egui::Button::new(
+                        RichText::new("Add")
+                            .font(theme::semibold(14.0))
+                            .color(color),
+                    )
+                    .fill(fill)
+                    .stroke(Stroke::NONE)
+                    .corner_radius(CornerRadius::same(12)),
+                );
+                if response.clicked() && !busy {
+                    add_url(app);
+                    close = true;
                 }
             });
         });
-        ui.add_space(8.0);
-        if theme::primary_button(ui, "Choose audio file", ui.available_width()).clicked() {
-            pick_file(app);
-        }
-
-        ui.add_space(8.0);
-        let gap = 10.0;
-        let input_width = (ui.available_width() - 64.0 - gap).max(120.0);
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = gap;
-            theme::text_field(ui, &mut app.url_input, "Paste a link", input_width);
-            let fill = if busy { theme::SURFACE_2 } else { theme::CREAM };
-            let color = if busy { theme::MUTED } else { theme::NAVY };
-            let response = ui.add_sized(
-                Vec2::new(64.0, 48.0),
-                egui::Button::new(
-                    RichText::new("Add")
-                        .font(theme::semibold(14.0))
-                        .color(color),
-                )
-                .fill(fill)
-                .stroke(Stroke::NONE)
-                .corner_radius(CornerRadius::same(12)),
-            );
-            if response.clicked() && !busy {
-                add_url(app);
-            }
-        });
-    });
-}
-
-fn empty_state(ui: &mut egui::Ui) {
-    theme::card(ui, |ui| {
-        crate::ui::chord_sketch(ui, 100.0);
-        ui.add_space(2.0);
-        ui.vertical_centered(|ui| {
-            ui.label(
-                RichText::new("Your first song goes here")
-                    .font(theme::semibold(17.0))
-                    .color(theme::INK),
-            );
-        });
-    });
+    if close || modal.should_close() {
+        app.upload_open = false;
+    }
 }
 
 fn song_row(app: &mut ChordaiApp, ui: &mut egui::Ui, entry: &LibraryEntry) {
@@ -223,6 +361,8 @@ fn song_row(app: &mut ChordaiApp, ui: &mut egui::Ui, entry: &LibraryEntry) {
     if open.clicked() {
         app.select_entry(&entry.id);
         app.screen = Screen::Analysis;
+        app.history_open = false;
+        app.upload_open = false;
     }
     if trash.clicked() {
         app.confirm_delete = if app.confirm_delete.as_deref() == Some(entry.id.as_str()) {

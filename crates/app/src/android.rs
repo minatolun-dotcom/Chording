@@ -1,5 +1,29 @@
 use std::path::{Path, PathBuf};
 
+/// Whether the current screen has somewhere to go back to. Read from the
+/// native back bridge before Rust has had a chance to process a press.
+#[cfg(target_os = "android")]
+static BACK_NAVIGABLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Tell the activity whether a back press can be handled inside the app.
+#[cfg(target_os = "android")]
+pub fn set_back_navigable(navigable: bool) {
+    BACK_NAVIGABLE.store(navigable, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// JNI entry point for `MainActivity.nativeBack()`.
+///
+/// Returning `true` keeps the activity alive so the UI can leave the current
+/// screen; `false` lets Android finish it when the app is already at the root.
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_chordairust_app_MainActivity_nativeBack(
+    _env: jni::sys::JNIEnv,
+    _class: jni::sys::jclass,
+) -> jni::sys::jboolean {
+    BACK_NAVIGABLE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// System-bar insets, already converted to egui points.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct Insets {

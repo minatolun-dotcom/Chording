@@ -22,9 +22,10 @@ const BEAT_STRIP_HEIGHT: f32 = 30.0;
 /// Bounds for the manual tempo trim. Anything outside this is not a song.
 const MIN_BPM: f32 = 20.0;
 const MAX_BPM: f32 = 300.0;
-/// The timeline canvas: waveform and beat strip, plus the 10 point margin the
-/// card leaves around them.
-const CANVAS_HEIGHT: f32 = WAVE_HEIGHT + 6.0 + BEAT_STRIP_HEIGHT + 20.0;
+/// The timeline canvas: waveform and beat strip, with a little vertical room
+/// for the playhead dot above and the strip below. It runs edge to edge, so no
+/// horizontal padding is included.
+const CANVAS_HEIGHT: f32 = WAVE_HEIGHT + 6.0 + BEAT_STRIP_HEIGHT + 12.0;
 
 pub fn show(app: &mut ChordaiApp, ui: &mut egui::Ui) {
     let Some(selected_id) = app.selected_id.clone() else {
@@ -51,7 +52,7 @@ pub fn show(app: &mut ChordaiApp, ui: &mut egui::Ui) {
         return;
     };
 
-    let (undo_requested, meta_changed) = meta_card(app, ui, &mut analysis);
+    let (undo_requested, meta_changed, reanalyse_requested) = meta_card(app, ui, &mut analysis);
     ui.add_space(8.0);
     let view_changed = song_options(app, ui, &mut analysis) || meta_changed;
     ui.add_space(10.0);
@@ -95,6 +96,10 @@ pub fn show(app: &mut ChordaiApp, ui: &mut egui::Ui) {
     }
     if view_changed {
         app.save_analysis();
+    }
+    if reanalyse_requested {
+        app.reanalyse();
+        ui.ctx().request_repaint();
     }
     if let Some(index) = edit_request {
         app.begin_chord_edit(index);
@@ -177,9 +182,10 @@ fn bullet(ui: &mut egui::Ui, text: &str) {
 /// Transpose and the capo both move the shape key, so the timeline chip, the
 /// numerals and the diagrams always agree. The tempo stepper trims the
 /// detected BPM and Reset puts transpose, capo and tempo back to their
-/// defaults. Returns `(undo, changed)` for the caller to apply after the
-/// analysis is restored.
-fn meta_card(app: &ChordaiApp, ui: &mut egui::Ui, analysis: &mut Analysis) -> (bool, bool) {
+/// defaults. Re-analyse closes the row on the right. Returns
+/// `(undo, changed, reanalyse)` for the caller to apply after the analysis is
+/// restored.
+fn meta_card(app: &ChordaiApp, ui: &mut egui::Ui, analysis: &mut Analysis) -> (bool, bool, bool) {
     let mut changed = false;
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 8.0;
@@ -196,24 +202,37 @@ fn meta_card(app: &ChordaiApp, ui: &mut egui::Ui, analysis: &mut Analysis) -> (b
     });
 
     let mut undo = false;
+    let mut reanalyse = false;
     ui.add_space(5.0);
     ui.horizontal(|ui| {
-        if let Some(numerals) = progression(analysis) {
-            ui.label(
-                RichText::new(numerals.join("  ·  "))
-                    .font(theme::medium(11.5))
-                    .color(theme::MUTED.gamma_multiply(0.85)),
-            );
-        }
-        if !app.undo_chords.is_empty() {
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if theme::quiet_button(ui, "Undo fix", theme::MUTED).clicked() {
-                    undo = true;
+        // Actions anchor to the right edge; the numerals take whatever room
+        // is left and truncate, so a long progression never runs under them.
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if app.is_busy() {
+                ui.spinner();
+            } else if theme::quiet_button(ui, "Re-analyse", theme::CREAM).clicked() {
+                reanalyse = true;
+            }
+            if !app.undo_chords.is_empty()
+                && theme::quiet_button(ui, "Undo fix", theme::MUTED).clicked()
+            {
+                undo = true;
+            }
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                if let Some(numerals) = progression(analysis) {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(numerals.join("  ·  "))
+                                .font(theme::medium(11.5))
+                                .color(theme::MUTED.gamma_multiply(0.85)),
+                        )
+                        .truncate(),
+                    );
                 }
             });
-        }
+        });
     });
-    (undo, changed)
+    (undo, changed, reanalyse)
 }
 
 /// The tempo readout with a one-BPM trim on each side. The detected value is
@@ -601,70 +620,142 @@ fn carousel_chords(analysis: &Analysis, time: f32) -> Option<(String, String, St
     ))
 }
 
+/// How long a chord change takes to swap in the carousel: the old row fades
+/// out over the first half, the new one fades in over the second.
+const CAROUSEL_FADE: f32 = 0.36;
+
+/// What the carousel last showed, so a chord change can be blended instead of
+/// cutting straight to the new diagrams.
+#[derive(Clone, Default)]
+struct CarouselFade {
+    from: Option<(String, String, String)>,
+    current: Option<(String, String, String)>,
+    changed_at: f64,
+}
+
 /// The chord under the playhead with its neighbours in the song, as three
 /// compact guitar diagrams: previous, current, next. They follow playback, and
 /// sitting directly on the page keeps them part of the song rather than a
 /// separate card.
 fn chord_carousel(ui: &mut egui::Ui, analysis: &Analysis, cursor: Option<f32>) {
-    let Some((previous, current, next)) = carousel_chords(analysis, cursor.unwrap_or(0.0))
-    else {
+    let Some(chords) = carousel_chords(analysis, cursor.unwrap_or(0.0)) else {
         return;
     };
+    let now = ui.input(|input| input.time);
+    let fade_id = egui::Id::unique("chord_carousel_fade");
+    let (previous_chords, previous_alpha, current_alpha) = ui.ctx().data_mut(|data| {
+        let fade = data.get_temp_mut_or_insert_with(fade_id, CarouselFade::default);
+        if fade.current.as_ref() != Some(&chords) {
+            fade.from = fade.current.clone();
+            fade.current = Some(chords.clone());
+            fade.changed_at = now;
+        }
+        let t = ((now - fade.changed_at) as f32 / CAROUSEL_FADE).clamp(0.0, 1.0);
+        match fade.from.clone() {
+            Some(previous) if t < 1.0 => (
+                Some(previous),
+                (1.0 - t * 2.0).clamp(0.0, 1.0),
+                ((t - 0.5) * 2.0).clamp(0.0, 1.0),
+            ),
+            _ => (None, 0.0, 1.0),
+        }
+    });
+    if previous_alpha > 0.0 || current_alpha < 1.0 {
+        ui.ctx().request_repaint();
+    }
+
     let open_notes = theme::tuning_notes("guitar");
-    let width = ((ui.available_width() - 16.0) / 3.0).max(64.0);
+    let gap = 8.0;
+    let width = ((ui.available_width() - gap * 2.0) / 3.0).max(64.0);
     // One explicit row height keeps all three diagrams on the same baseline;
     // centring zero-height columns made them step down across the row.
     let board_height = 68.0;
     let row_height = 20.0 + 3.0 + board_height;
-
     ui.add_space(10.0);
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 8.0;
-        for (chord, is_current) in [(&previous, false), (&current, true), (&next, false)] {
+    let (row, _) =
+        ui.allocate_exact_size(Vec2::new(ui.available_width(), row_height), Sense::hover());
+    if let Some(previous) = previous_chords {
+        paint_carousel_row(
+            ui,
+            row,
+            &previous,
+            previous_alpha,
+            analysis,
+            &open_notes,
+            width,
+            board_height,
+        );
+    }
+    paint_carousel_row(
+        ui,
+        row,
+        &chords,
+        current_alpha,
+        analysis,
+        &open_notes,
+        width,
+        board_height,
+    );
+}
+
+/// Paint one set of three diagrams into `row`. Both the outgoing and incoming
+/// sets use the same rectangle, so a chord change is a calm fade in place
+/// rather than a layout jump.
+fn paint_carousel_row(
+    ui: &mut egui::Ui,
+    row: Rect,
+    chords: &(String, String, String),
+    alpha: f32,
+    analysis: &Analysis,
+    open_notes: &[String],
+    width: f32,
+    board_height: f32,
+) {
+    if alpha <= 0.001 {
+        return;
+    }
+    ui.scope_builder(egui::UiBuilder::new().max_rect(row), |ui| {
+        ui.set_opacity(alpha);
+        for (index, (chord, is_current)) in [&chords.0, &chords.1, &chords.2]
+            .into_iter()
+            .zip([false, true, false])
+            .enumerate()
+        {
             let shown = shown_chord(analysis, chord);
             let fingering = dictionary::fingering(&shown, "guitar");
-            ui.allocate_ui_with_layout(
-                Vec2::new(width, row_height),
-                Layout::top_down(Align::Center),
-                |ui| {
-                    ui.set_width(width);
-                    // Paint the label into a fixed rect. A layout slot still
-                    // grows with the larger current-chord face, which put the
-                    // middle board below its neighbours; an exact rect keeps
-                    // all three boards on one baseline.
-                    let (label_rect, _) =
-                        ui.allocate_exact_size(Vec2::new(width, 20.0), Sense::hover());
-                    ui.painter().text(
-                        label_rect.center(),
-                        Align2::CENTER_CENTER,
-                        &shown,
-                        if is_current {
-                            theme::semibold(15.0)
-                        } else {
-                            theme::medium(12.5)
-                        },
-                        if is_current {
-                            theme::CREAM
-                        } else {
-                            theme::MUTED
-                        },
-                    );
-                    ui.add_space(3.0);
-                    // Every board goes through the same scope. Wrapping only
-                    // the dimmed boards made those columns taller, so the
-                    // current board was centred a few points lower than its
-                    // neighbours.
-                    ui.scope(|ui| {
-                        ui.set_opacity(if is_current { 1.0 } else { 0.55 });
-                        theme::fretboard(
-                            ui,
-                            Vec2::new(width, board_height),
-                            fingering.as_ref(),
-                            &open_notes,
-                        );
-                    });
-                },
+            let left = row.left() + index as f32 * (width + 8.0);
+            let column = Rect::from_min_size(
+                Pos2::new(left, row.top()),
+                Vec2::new(width, 20.0 + 3.0 + board_height),
             );
+            // The neighbours stay dimmer than the chord being played, as
+            // before; the fade opacity multiplies on top of that.
+            ui.scope_builder(egui::UiBuilder::new().max_rect(column), |ui| {
+                ui.multiply_opacity(if is_current { 1.0 } else { 0.55 });
+                let painter = ui.painter();
+                let label_rect =
+                    Rect::from_min_size(Pos2::new(left, row.top()), Vec2::new(width, 20.0));
+                painter.text(
+                    label_rect.center(),
+                    Align2::CENTER_CENTER,
+                    &shown,
+                    if is_current {
+                        theme::semibold(15.0)
+                    } else {
+                        theme::medium(12.5)
+                    },
+                    if is_current {
+                        theme::CREAM
+                    } else {
+                        theme::MUTED
+                    },
+                );
+                let board = Rect::from_min_size(
+                    Pos2::new(left, row.top() + 23.0),
+                    Vec2::new(width, board_height),
+                );
+                theme::draw_fretboard(painter, board, fingering.as_ref(), open_notes);
+            });
         }
     });
 }
@@ -734,7 +825,7 @@ fn timeline(
     // underneath it. The camera is therefore derived from the cursor, and
     // the offset is allowed to go negative so the first seconds still sit
     // under the needle instead of the playhead sitting on the left edge.
-    let inner = canvas.shrink(10.0);
+    let inner = canvas.shrink2(Vec2::new(0.0, 6.0));
     let wave = Rect::from_min_size(inner.min, Vec2::new(inner.width(), WAVE_HEIGHT));
     let strip = Rect::from_min_size(
         Pos2::new(inner.left(), wave.bottom() + 6.0),
@@ -804,13 +895,11 @@ fn timeline(
     offset = offset.clamp(min_offset, max_offset);
     *state.offset = Some(offset);
 
+    // The timeline sits straight on the page: no card, no rounded well,
+    // nothing framing the waveform but the wave itself.
     let painter = ui.painter_at(canvas);
-    painter.rect_filled(canvas, CornerRadius::same(16), theme::BG_DEEP);
 
     let x_of = |time: f32| inner.left() + (time - offset) * px_per_sec;
-
-    // Waveform well: a slightly lighter inset with the beat grid behind it.
-    painter.rect_filled(wave, CornerRadius::same(10), theme::BG);
     // Keep the detected downbeat as given: wrapping it into one beat would
     // keep the lines in place but shift which one is drawn as a bar.
     let phase = analysis.beat_phase.unwrap_or(0.0);
@@ -914,8 +1003,8 @@ fn timeline(
     }
 
     // Beat strip: one cell per beat, labelled with the chord that sounds in
-    // it, so the harmonic rhythm is visible at a glance.
-    painter.rect_filled(strip, CornerRadius::same(8), theme::BG);
+    // it, so the harmonic rhythm is visible at a glance. The cells carry the
+    // strip; it has no background panel of its own.
     if bpm.is_some() {
         let first = ((offset - phase) / beat_period).floor() as i64 - 1;
         for index in first..first + 512 {

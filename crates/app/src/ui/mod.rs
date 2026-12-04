@@ -29,13 +29,6 @@ fn tab_bar(_app: &mut ChordaiApp, ui: &mut egui::Ui) {
                 .font(theme::medium(16.0))
                 .color(theme::CREAM),
         );
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.label(
-                RichText::new("on-device")
-                    .font(theme::regular(11.0))
-                    .color(theme::MUTED.gamma_multiply(0.8)),
-            );
-        });
     });
 }
 
@@ -52,8 +45,9 @@ fn song_bar(app: &mut ChordaiApp, ui: &mut egui::Ui) {
             app.go_back();
         }
         ui.add_space(2.0);
-        let bar_width = ui.available_width();
-        let title_width = (bar_width - 130.0).max(80.0);
+        // Re-analyse lives with the progression below, so the title gets the
+        // whole header to itself and a long name has room to scroll.
+        let title_width = ui.available_width().max(80.0);
         ui.vertical(|ui| {
             ui.set_max_width(title_width);
             ui.spacing_mut().item_spacing.y = 0.0;
@@ -66,39 +60,39 @@ fn song_bar(app: &mut ChordaiApp, ui: &mut egui::Ui) {
                 );
             }
         });
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if app.is_busy() {
-                ui.spinner();
-            } else if app.analysis.is_some()
-                && theme::quiet_button(ui, "Re-analyse", theme::CREAM).clicked()
-            {
-                app.reanalyse();
-            }
-        });
     });
 }
 
 /// The song title in the header. A title that fits is simply drawn; a longer
-/// one slides back and forth on a cosine ease, slowing to a stop at each end
-/// instead of snapping back, so the whole name is readable without truncating.
+/// one scrolls steadily from right to left and repeats without end, so the
+/// whole name is readable without truncating or reversing direction.
 fn song_title(ui: &mut egui::Ui, title: &str, width: f32) {
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 19.0), Sense::hover());
     let painter = ui.painter().with_clip_rect(rect);
     let galley = painter.layout_no_wrap(title.to_owned(), theme::medium(15.0), theme::INK);
+    let height = rect.center().y - galley.size().y * 0.5;
     let overflow = galley.size().x - rect.width();
-    let shift = if overflow > 0.5 {
-        // One full sweep (across and back) takes overflow/18 seconds, which is
-        // a readable pace for a long title at this size.
-        let period = (overflow / 18.0).max(1.5);
-        let phase = (ui.input(|input| input.time) as f32 / period).fract();
-        ui.ctx()
-            .request_repaint_after(std::time::Duration::from_millis(16));
-        overflow * 0.5 * (1.0 - (phase * std::f32::consts::TAU).cos())
-    } else {
-        0.0
-    };
+    if overflow <= 0.5 {
+        painter.galley(Pos2::new(rect.left(), height), galley, theme::INK);
+        return;
+    }
+    // A gap keeps the end of one pass from running into the start of the next.
+    const GAP: f32 = 56.0;
+    const SPEED: f32 = 26.0;
+    let cycle = galley.size().x + GAP;
+    let elapsed = ui.input(|input| input.time) as f32;
+    let shift = (elapsed * SPEED) % cycle;
+    ui.ctx()
+        .request_repaint_after(std::time::Duration::from_millis(16));
+    // Draw two copies so the loop is seamless: the second one is already
+    // entering as the first leaves.
     painter.galley(
-        Pos2::new(rect.left() - shift, rect.center().y - galley.size().y * 0.5),
+        Pos2::new(rect.left() - shift, height),
+        galley.clone(),
+        theme::INK,
+    );
+    painter.galley(
+        Pos2::new(rect.left() - shift + cycle, height),
         galley,
         theme::INK,
     );

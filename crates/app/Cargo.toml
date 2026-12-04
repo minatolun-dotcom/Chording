@@ -1,6 +1,6 @@
 [package]
 name = "chordai-app"
-version = "0.4.14"
+version = "0.4.15"
 edition = "2024"
 publish = false
 
@@ -66,7 +66,7 @@ icon = "@mipmap/ic_launcher"
 has_code = true
 
 [[package.metadata.android.application.activity]]
-name = "android.app.NativeActivity"
+name = "com.chordairust.app.MainActivity"
 
 [[package.metadata.android.application.activity.meta_data]]
 name = "android.app.lib_name"
