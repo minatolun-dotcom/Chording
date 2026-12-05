@@ -4,6 +4,9 @@ version = "0.4.25"
 edition = "2024"
 publish = false
 
+[features]
+revert-to-old-design = []
+
 [lib]
 crate-type = ["cdylib", "lib"]
 

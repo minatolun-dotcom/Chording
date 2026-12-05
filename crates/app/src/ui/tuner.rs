@@ -209,13 +209,16 @@ fn dial(ui: &mut egui::Ui, needle: Option<(usize, f32)>) {
 
 /// The six open strings, low to high, with the one being heard picked out.
 fn strings(ui: &mut egui::Ui, active: Option<usize>, live: bool) {
+    // Minimum 48pt touch target width for string buttons
+    let min_width = 48.0;
     let gap = 6.0;
     let width = ((ui.available_width() - gap * 5.0) / 6.0).max(38.0);
+    let effective_width = width.max(min_width);
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = gap;
         for (index, string) in STRINGS.iter().enumerate() {
             let selected = active == Some(index);
-            let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 58.0), Sense::hover());
+            let (rect, _) = ui.allocate_exact_size(Vec2::new(effective_width, 58.0), Sense::hover());
             let fill = if selected {
                 theme::CREAM
             } else if live {
@@ -256,4 +259,111 @@ fn strings(ui: &mut egui::Ui, active: Option<usize>, live: bool) {
             );
         }
     });
+}
+
+#[cfg(feature = "revert-to-old-design")]
+mod old_design {
+    use eframe::egui::{self, Align2, CornerRadius, Pos2, RichText, Sense, Stroke, StrokeKind, Vec2};
+    use crate::ui::theme;
+
+    /// Simple tuner without mic permission cards - the old design
+    pub fn show_tuner(ui: &mut egui::Ui) {
+        ui.add_space(4.0);
+        theme::title(ui, "Tuner");
+        theme::caption(ui, "Standard tuning · A4 = 440 Hz");
+        ui.add_space(14.0);
+
+        // Old design dial
+        let width = ui.available_width();
+        let height = 132.0;
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
+        let painter = ui.painter();
+        let pivot = Pos2::new(rect.center().x, rect.bottom() - 6.0);
+        let radius = (width * 0.42).min(height * 0.92);
+        let angle = |cents: f32| -std::f32::consts::FRAC_PI_2 + (cents / 50.0) * 0.96;
+
+        // Draw scale marks -50 to +50 cents
+        for step in -5..=5 {
+            let cents = step as f32 * 10.0;
+            let a = angle(cents);
+            let inner = radius - if step == 0 { 18.0 } else { 11.0 };
+            let outer = radius;
+            let colour = if step == 0 {
+                theme::CREAM.gamma_multiply(0.75)
+            } else {
+                theme::LINE
+            };
+            painter.line_segment(
+                [
+                    Pos2::new(pivot.x + a.cos() * inner, pivot.y + a.sin() * inner),
+                    Pos2::new(pivot.x + a.cos() * outer, pivot.y + a.sin() * outer),
+                ],
+                Stroke::new(if step == 0 { 2.0 } else { 1.0 }, colour),
+            );
+        }
+
+        // Needle at 0 cents (in tune)
+        let cents = 0.0;
+        let in_tune = cents.abs() <= 4.0;
+        let colour = if in_tune {
+            theme::CREAM
+        } else {
+            theme::CREAM_DIM
+        };
+        let a = angle(cents);
+        let tip = Pos2::new(
+            pivot.x + a.cos() * (radius - 6.0),
+            pivot.y + a.sin() * (radius - 6.0),
+        );
+        painter.line_segment([pivot, tip], Stroke::new(2.5, colour));
+        painter.circle_filled(pivot, 5.0, colour);
+        painter.circle_stroke(pivot, 9.0, Stroke::new(1.0, theme::LINE));
+
+        // Strings below
+        ui.add_space(14.0);
+        let gap = 6.0;
+        let width = ((ui.available_width() - gap * 5.0) / 6.0).max(38.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            for (index, string) in STRINGS.iter().enumerate() {
+                let selected = index == 0; // Simplified: always show string 0 selected in old design
+                let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 58.0), Sense::hover());
+                let fill = if selected {
+                    theme::CREAM
+                } else {
+                    theme::BG_DEEP
+                };
+                let ink = if selected {
+                    theme::NAVY
+                } else {
+                    theme::MUTED.gamma_multiply(0.7)
+                };
+                let painter = ui.painter();
+                painter.rect_filled(rect, CornerRadius::same(14), fill);
+                if !selected {
+                    painter.rect_stroke(
+                        rect,
+                        CornerRadius::same(14),
+                        Stroke::new(1.0, theme::LINE.gamma_multiply(0.8)),
+                        StrokeKind::Inside,
+                    );
+                }
+                painter.text(
+                    Pos2::new(rect.center().x, rect.center().y - 6.0),
+                    Align2::CENTER_CENTER,
+                    string.name,
+                    theme::semibold(19.0),
+                    ink,
+                );
+                painter.text(
+                    Pos2::new(rect.center().x, rect.center().y + 14.0),
+                    Align2::CENTER_CENTER,
+                    string.octave.to_string(),
+                    theme::regular(10.5),
+                    ink.gamma_multiply(0.75),
+                );
+            }
+        });
+        ui.add_space(18.0);
+    }
 }
