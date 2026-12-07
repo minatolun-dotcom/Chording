@@ -2,6 +2,8 @@ pub mod android;
 pub mod app;
 pub mod player;
 pub mod search;
+#[cfg(not(feature = "revert-to-old-design"))]
+pub mod tone;
 pub mod tuner;
 pub mod ui;
 

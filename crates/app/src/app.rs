@@ -305,6 +305,7 @@ impl ChordaiApp {
     }
 
     /// Show Android's microphone prompt from the tuner.
+    #[cfg(not(feature = "revert-to-old-design"))]
     pub(crate) fn request_microphone(&mut self) {
         crate::android::request_mic();
         self.tuner.mic = crate::android::MicPermission::Unknown;
@@ -1000,28 +1001,35 @@ impl ChordaiApp {
                 0.0
             }
             + self.insets.top;
-        egui::Panel::top("app_bar")
-            .exact_size(app_bar_height)
-            .show_separator_line(false)
-            .frame(
-                egui::Frame::default()
-                    .fill(theme::BG)
-                    .inner_margin(egui::Margin {
-                        left: left_margin,
-                        right: right_margin,
-                        top: self.insets.top as i8,
-                        bottom: 0,
-                    }),
-            )
-            .show(ui, |ui| ui::app_bar(self, ui));
+        // The tuner is a full-bleed page of its own: it draws its preset row
+        // where the app bar would sit, so the bar would only duplicate it.
+        if self.screen != Screen::Tuner {
+            egui::Panel::top("app_bar")
+                .exact_size(app_bar_height)
+                .show_separator_line(false)
+                .frame(
+                    egui::Frame::default()
+                        .fill(theme::BG)
+                        .inner_margin(egui::Margin {
+                            left: left_margin,
+                            right: right_margin,
+                            top: self.insets.top as i8,
+                            bottom: 0,
+                        }),
+                )
+                .show(ui, |ui| ui::app_bar(self, ui));
+        }
 
+        // The tuner's meter runs edge to edge, so its page gets no gutter; the
+        // screen insets are applied by the page itself.
+        let tuner = self.screen == Screen::Tuner;
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::default()
                     .fill(theme::BG)
                     .inner_margin(egui::Margin {
-                        left: left_margin,
-                        right: right_margin,
+                        left: if tuner { 0 } else { left_margin },
+                        right: if tuner { 0 } else { right_margin },
                         top: 0,
                         bottom: 0,
                     }),
@@ -1037,6 +1045,19 @@ impl ChordaiApp {
                 // list is bounded to the space that is left.
                 if self.screen == Screen::Library {
                     theme::centered(ui, |ui| ui::library::show(self, ui));
+                    return;
+                }
+                // The tuner is one fixed page that fills the screen between
+                // the status bar and the navigation, exactly as designed.
+                if self.screen == Screen::Tuner {
+                    ui.set_min_height(ui.available_height());
+                    egui::ScrollArea::vertical()
+                        .id_salt(id)
+                        .auto_shrink([false, false])
+                        .scroll_bar_visibility(
+                            egui::scroll_area::ScrollBarVisibility::AlwaysHidden,
+                        )
+                        .show(ui, |ui| ui::tuner::show(self, ui));
                     return;
                 }
                 // The landing page replays its entrance on the next visit.

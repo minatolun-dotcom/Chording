@@ -1,6 +1,6 @@
 [package]
 name = "chordai-app"
-version = "0.4.27"
+version = "0.4.30"
 edition = "2024"
 publish = false
 
@@ -63,6 +63,10 @@ name = "android.permission.INTERNET"
 # The tuner listens to the guitar through the microphone.
 [[package.metadata.android.uses_permission]]
 name = "android.permission.RECORD_AUDIO"
+
+# A short tick confirms a string has come into tune.
+[[package.metadata.android.uses_permission]]
+name = "android.permission.VIBRATE"
 
 [package.metadata.android.application]
 label = "Chording"

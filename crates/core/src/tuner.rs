@@ -6,15 +6,19 @@
 //! world as the chord analysis.
 
 /// Lowest frequency the detector will look for.
-const MIN_HZ: f32 = 55.0;
+/// Guitar fundamentals range from ~82Hz (low E) to ~880Hz (high E).
+const MIN_HZ: f32 = 82.0;
 /// Highest frequency the detector will look for. Nothing on a guitar is above
 /// the high E's octave, so this keeps harmonics out of the search.
-const MAX_HZ: f32 = 1200.0;
+const MAX_HZ: f32 = 880.0;
 /// YIN's absolute threshold: the first dip below this wins, which avoids the
 /// octave-down errors a plain global minimum makes on a plucked string.
-const THRESHOLD: f32 = 0.15;
+/// Increased from 0.15 to require a clearer signal peak, reducing false detections
+/// from room noise and harmonic-rich transients.
+const THRESHOLD: f32 = 0.25;
 /// Below this RMS the input is treated as room noise rather than a note.
-const SILENCE_RMS: f32 = 0.004;
+/// Increased from 0.004 to avoid detecting quiet room ambience as notes.
+const SILENCE_RMS: f32 = 0.01;
 
 /// One open string, in standard tuning.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -57,6 +61,9 @@ pub const STRINGS: [GuitarString; 6] = [
         frequency: 329.628,
     },
 ];
+
+/// The standard-tuning fundamentals, low to high.
+pub const STANDARD_FREQUENCIES: [f32; 6] = [82.407, 110.0, 146.832, 195.998, 246.942, 329.628];
 
 /// A detected pitch and how sure the detector is about it, from 0 to 1.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -191,11 +198,22 @@ pub fn detect(samples: &[f32], sample_rate: f32) -> Option<Pitch> {
 /// The comparison happens within one octave, so a harmonic or a note played an
 /// octave up still points at the string being tuned.
 pub fn read(pitch: Pitch) -> Reading {
+    read_against(pitch, &STANDARD_FREQUENCIES)
+}
+
+/// Match a frequency to the nearest string of any tuning, in cents.
+///
+/// `targets` are the open-string fundamentals, low to high; the returned
+/// reading indexes into them.
+pub fn read_against(pitch: Pitch, targets: &[f32]) -> Reading {
+    if targets.is_empty() {
+        return read_against(pitch, &STANDARD_FREQUENCIES);
+    }
     let mut best = 0;
     let mut best_cents = f32::INFINITY;
     let mut best_raw = f32::INFINITY;
-    for (index, string) in STRINGS.iter().enumerate() {
-        let raw = 1200.0 * (pitch.frequency / string.frequency).log2();
+    for (index, target) in targets.iter().enumerate() {
+        let raw = cents_between(pitch.frequency, *target);
         let cents = fold(raw);
         // The two E strings are two octaves apart, so they fold onto the same
         // note. When that happens the octave the player is nearer to decides.
@@ -213,6 +231,36 @@ pub fn read(pitch: Pitch) -> Reading {
         frequency: pitch.frequency,
         clarity: pitch.clarity,
     }
+}
+
+/// Read the pitch against one chosen string, ignoring the others.
+///
+/// Used when the player picks a string by hand: the reading stays on that
+/// string even when another one is nearer. Folding the interval into a single
+/// octave keeps a harmonic (or a note played an octave up) reading as the same
+/// string.
+pub fn read_for_string(pitch: Pitch, string: usize) -> Reading {
+    read_for_string_against(pitch, &STANDARD_FREQUENCIES, string)
+}
+
+/// Read the pitch against one chosen string of any tuning.
+pub fn read_for_string_against(pitch: Pitch, targets: &[f32], string: usize) -> Reading {
+    if targets.is_empty() {
+        return read_for_string_against(pitch, &STANDARD_FREQUENCIES, string);
+    }
+    let index = string.min(targets.len() - 1);
+    let target = targets[index];
+    Reading {
+        string: index,
+        cents: fold(cents_between(pitch.frequency, target)),
+        frequency: pitch.frequency,
+        clarity: pitch.clarity,
+    }
+}
+
+/// Distance between two frequencies in cents.
+fn cents_between(frequency: f32, target: f32) -> f32 {
+    1200.0 * (frequency / target).log2()
 }
 
 /// Fold an interval into the half-octave either side of zero.
@@ -285,6 +333,44 @@ mod tests {
             .map(|i| ((i as f32 * 12.9898).sin() * 43758.547).fract() * 0.0005)
             .collect();
         assert!(detect(&noise, 44_100.0).is_none());
+    }
+
+    #[test]
+    fn a_chosen_string_is_read_against_itself() {
+        let sharp = Pitch {
+            frequency: 110.0 * 2f32.powf(30.0 / 1200.0),
+            clarity: 0.9,
+        };
+        let reading = read_for_string(sharp, 1);
+        assert_eq!(reading.string, 1);
+        assert!((reading.cents - 30.0).abs() < 0.1);
+
+        // An octave harmonic of the chosen string still reads in tune.
+        let harmonic = read_for_string(
+            Pitch {
+                frequency: 220.0,
+                clarity: 0.9,
+            },
+            1,
+        );
+        assert_eq!(harmonic.string, 1);
+        assert!(harmonic.cents.abs() < 0.1);
+    }
+
+    #[test]
+    fn a_drop_d_tuning_reads_against_its_own_strings() {
+        // D2, A2, D3, G3, B3, E4: the low string is a whole step below standard.
+        let drop_d = [73.416, 110.0, 146.832, 195.998, 246.942, 329.628];
+        let pitch = Pitch {
+            frequency: 73.416,
+            clarity: 0.9,
+        };
+        let reading = read_against(pitch, &drop_d);
+        assert_eq!(reading.string, 0);
+        assert!(reading.in_tune());
+        // Standard tuning has no low D, so the same pitch folds to the octave
+        // D string instead; the chosen tuning is what makes it the low string.
+        assert_ne!(read(pitch).string, 0);
     }
 
     #[test]

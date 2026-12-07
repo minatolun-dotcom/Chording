@@ -538,6 +538,15 @@ mod tests {
             clarity: 0.95,
         });
         preview.capture(&mut app, phone, &directory.join("tuner-in-tune.ppm"));
+        app.tuner.target = Some(1);
+        app.tuner.reading = Some(chordai_core::tuner::Reading {
+            string: 1,
+            cents: -18.0,
+            frequency: 108.9,
+            clarity: 0.9,
+        });
+        preview.capture(&mut app, phone, &directory.join("tuner-pick.ppm"));
+        app.tuner.target = None;
         app.tuner.mic = crate::android::MicPermission::Unknown;
         app.tuner.reading = None;
         preview.capture(&mut app, phone, &directory.join("tuner-prompt.ppm"));

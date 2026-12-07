@@ -23,12 +23,12 @@ behaviour. Nothing from it is loaded at runtime.
 - URL import: direct audio URLs, YouTube, and SoundCloud
 - Local and downloaded audio in MP3, M4A/AAC, WAV, FLAC, OGG and AIFF
 - Android file picker (SAF) and a desktop file picker
-- A guitar tuner: the microphone hears the string, the dial shows how many
-  cents it is sharp or flat, and the six standard-tuning strings light up as
-  they are played
+- A guitar tuner: the microphone hears the string and the headstock lights it
+  up. Leave it on Auto or tap a string to tune that one, and the screen says
+  plainly whether to tune up or down
 - A persistent library (`library.json`, `audio/`, `analyses/`)
 - A dark navy / cream mobile UI modelled on Chordai: bottom tabs, a waveform
-  timeline with cream chord pills, and a tuner dial. Figtree is
+  timeline with cream chord pills, and a tuner headstock. Figtree is
   bundled, so the typography does not depend on system fonts.
 
 ## Look and feel
@@ -47,9 +47,11 @@ The app is designed as a phone app first:
   playback; tapping a beat opens the chord correction sheet. Three compact
   guitar diagrams below the timeline share one baseline and show the previous,
   current and next chord as playback moves.
-- **Tuner** - a needle across a cents scale, the note being heard, and the six
-  open strings. The microphone is opened only while the page is visible, and
-  Android's RECORD_AUDIO permission is requested the first time it is needed.
+- **Tuner** - the tip of the neck with all six strings. Auto follows whatever
+  is played, or tap a string to hear its pitch and hold the reading on it; the
+  note sits above a plain Tune up / Tune down / In tune answer. The microphone
+  is opened only while the page is visible, and Android's RECORD_AUDIO
+  permission is requested the first time it is needed.
 
 Navigation is a bottom bar with an active pill. The bar is hidden on the song
 screen, which uses a back arrow and a Re-analyse action instead. The Android

@@ -355,6 +355,73 @@ pub extern "system" fn Java_com_chordairust_app_AudioRecorder_nativePermission(
     }
 }
 
+/// One short tick when a string comes into tune.
+#[cfg(target_os = "android")]
+pub fn haptic_tap() {
+    use jni::objects::JObject;
+    use jni::refs::Global;
+    use jni::{JValue, jni_sig, jni_str};
+
+    let Some(app) = APP.get() else {
+        return;
+    };
+    let vm_ptr = app.vm_as_ptr() as usize;
+    let activity_ptr = app.activity_as_ptr() as usize;
+    if vm_ptr == 0 || activity_ptr == 0 {
+        return;
+    }
+    let outcome = std::panic::catch_unwind(|| -> Result<(), jni::errors::Error> {
+        let vm = unsafe { jni::JavaVM::from_raw(vm_ptr as *mut jni::sys::JavaVM) };
+        vm.attach_current_thread(|env| -> Result<(), jni::errors::Error> {
+            let raw_activity = activity_ptr as jni::sys::jobject;
+            // SAFETY: the activity pointer is valid while the app lives.
+            let activity = unsafe { env.as_cast_raw::<Global<JObject>>(&raw_activity)? };
+            env.call_static_method(
+                jni_str!("com/chordairust/app/Haptics"),
+                jni_str!("tap"),
+                jni_sig!("(Landroid/content/Context;)V"),
+                &[JValue::Object(&*activity)],
+            )?;
+            Ok(())
+        })
+    });
+    if let Err(error) = outcome {
+        log::warn!("could not tap the vibrator: {error:?}");
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+pub fn haptic_tap() {}
+
+/// Play a short reference pitch for the tuner.
+#[cfg(all(target_os = "android", not(feature = "revert-to-old-design")))]
+pub fn play_tone(frequency: f32) {
+    use jni::{JValue, jni_sig, jni_str};
+
+    let Some(app) = APP.get() else {
+        return;
+    };
+    let vm_ptr = app.vm_as_ptr() as usize;
+    if vm_ptr == 0 {
+        return;
+    }
+    let outcome = std::panic::catch_unwind(|| -> Result<(), jni::errors::Error> {
+        let vm = unsafe { jni::JavaVM::from_raw(vm_ptr as *mut jni::sys::JavaVM) };
+        vm.attach_current_thread(|env| -> Result<(), jni::errors::Error> {
+            env.call_static_method(
+                jni_str!("com/chordairust/app/TonePlayer"),
+                jni_str!("play"),
+                jni_sig!("(F)V"),
+                &[JValue::Float(frequency)],
+            )?;
+            Ok(())
+        })
+    });
+    if let Err(error) = outcome {
+        log::warn!("could not play the reference tone: {error:?}");
+    }
+}
+
 /// System-bar insets, already converted to egui points.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct Insets {
