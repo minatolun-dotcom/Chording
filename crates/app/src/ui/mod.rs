@@ -8,6 +8,7 @@ use eframe::egui::{
 };
 
 use crate::app::{ChordaiApp, Screen};
+use crate::update::Status;
 use theme::Icon;
 
 /// Seconds the home page takes to trade its lockup for the search results.
@@ -248,4 +249,249 @@ pub fn chord_sketch(ui: &mut egui::Ui, height: f32) {
 #[allow(dead_code)]
 fn color_alpha(color: Color32, alpha: u8) -> Color32 {
     Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), alpha)
+}
+
+/// A small floating update pill centred above the navigation, or above the
+/// bottom of the screen when no navigation is shown. It starts minimized and
+/// shows only the version and the one action that matters; tapping the label
+/// opens the release notes. The minimized pill keeps one width for every
+/// status, so it does not jump about as the text and the progress change.
+pub(crate) fn update_popup(app: &mut ChordaiApp, ui: &mut egui::Ui) {
+    if !app.updater.should_show() {
+        return;
+    }
+    let status = app.updater.status().clone();
+    let mut install = false;
+    let mut resume = false;
+    let mut toggle = false;
+
+    let nav = matches!(app.screen, Screen::Library | Screen::Tuner);
+    let bottom = app.insets.bottom + if nav { theme::NAV_HEIGHT } else { 0.0 } + 14.0;
+    let available = ui.ctx().content_rect().width() - app.insets.left - app.insets.right;
+    let max_width = (available - 32.0).clamp(180.0, 320.0);
+    let expanded = app.updater.is_expanded();
+    let content_width = max_width.min(300.0);
+
+    egui::Area::new(egui::Id::unique("update_popup"))
+        .order(egui::Order::Foreground)
+        .movable(false)
+        .fade_in(false)
+        .anchor(Align2::CENTER_BOTTOM, Vec2::new(0.0, -bottom))
+        .show(ui.ctx(), |ui| {
+            // Measure the widest label and action the pill can ever show, so
+            // one fixed width holds both the longest version text and the
+            // Install chip without clipping either.
+            let widest_label = ["Update 0.0.0", "Update paused"]
+                .into_iter()
+                .map(|text| {
+                    ui.painter()
+                        .layout_no_wrap(text.to_owned(), theme::semibold(12.5), theme::INK)
+                        .size()
+                        .x
+                })
+                .fold(0.0, f32::max);
+            let widest_action = ui
+                .painter()
+                .layout_no_wrap("Install".to_owned(), theme::semibold(12.0), theme::NAVY)
+                .size()
+                .x
+                + 22.0;
+            let glyph = 20.0;
+            let gap = 7.0;
+            let margins = 24.0;
+            // A couple of pixels of slack cover the difference between a
+            // measured galley and the one the row actually lays out.
+            let slack = 6.0;
+            let pill_width = glyph + gap + widest_label + gap + widest_action + margins + slack;
+            ui.set_max_width(max_width.max(pill_width));
+            egui::Frame::default()
+                .fill(theme::SURFACE_2)
+                .corner_radius(CornerRadius::same(if expanded { 16 } else { 22 }))
+                .stroke(Stroke::new(1.0, theme::LINE))
+                .shadow(egui::epaint::Shadow {
+                    offset: [0, 6],
+                    blur: 18,
+                    spread: 0,
+                    color: Color32::from_black_alpha(110),
+                })
+                .inner_margin(if expanded {
+                    egui::Margin::symmetric(14, 9)
+                } else {
+                    egui::Margin::symmetric(12, 5)
+                })
+                .show(ui, |ui| {
+                    if expanded {
+                        ui.set_width(content_width - 28.0);
+                    } else {
+                        ui.set_width(pill_width - margins);
+                    }
+                    // The pill row stays in both states, so tapping the label
+                    // always opens or closes the notes and the action is never
+                    // lost.
+                    ui.spacing_mut().interact_size.y = 26.0;
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 7.0;
+                        let mut tapped = status_glyph(ui, &status).clicked();
+                        let label = match &status {
+                            Status::Downloading { version, .. } | Status::Ready { version } => {
+                                format!("Update {version}")
+                            }
+                            Status::Failed { .. } => "Update paused".to_string(),
+                            _ => "Update".to_string(),
+                        };
+                        tapped |= ui
+                            .label(
+                                RichText::new(label)
+                                    .font(theme::semibold(12.5))
+                                    .color(theme::INK),
+                            )
+                            .interact(Sense::click())
+                            .clicked();
+                        if tapped {
+                            toggle = true;
+                        }
+                        // The readout ends the fixed row instead of widening
+                        // it, so the pill stays put as the status changes.
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            match &status {
+                                Status::Downloading {
+                                    received, total, ..
+                                } => {
+                                    if let Some(total) = total.filter(|total| *total > 0) {
+                                        let percent = (*received as f64 / total as f64 * 100.0)
+                                            .clamp(0.0, 100.0)
+                                            as u32;
+                                        ui.label(
+                                            RichText::new(format!("{percent}%"))
+                                                .font(theme::medium(11.0))
+                                                .color(theme::MUTED),
+                                        );
+                                    }
+                                }
+                                Status::Ready { .. } => {
+                                    if pill_action(ui, "Install").clicked() {
+                                        install = true;
+                                    }
+                                }
+                                Status::Failed { .. } => {
+                                    if pill_action(ui, "Resume").clicked() {
+                                        resume = true;
+                                    }
+                                }
+                                _ => {}
+                            }
+                        });
+                    });
+
+                    if expanded {
+                        details(app, ui, &status);
+                    }
+                });
+        });
+
+    if toggle {
+        app.updater.toggle_expanded();
+    }
+    if resume {
+        app.updater.retry();
+    }
+    if install {
+        app.install_update();
+    }
+}
+
+/// The one action inside the pill: a cream lozenge small enough to sit on the
+/// same line as the version.
+fn pill_action(ui: &mut egui::Ui, text: &str) -> egui::Response {
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text.to_owned(), theme::semibold(12.0), theme::NAVY);
+    let width = galley.size().x + 22.0;
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 26.0), Sense::click());
+    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+    let fill = if response.is_pointer_button_down_on() {
+        theme::CREAM.gamma_multiply(0.85)
+    } else if response.hovered() {
+        theme::CREAM.gamma_multiply(0.93)
+    } else {
+        theme::CREAM
+    };
+    ui.painter().rect_filled(rect, CornerRadius::same(13), fill);
+    ui.painter()
+        .galley(rect.center() - galley.size() * 0.5, galley, theme::NAVY);
+    response
+}
+
+/// Notes under the pill, shown only when the card is expanded. Short by
+/// design: a couple of lines and no repeated version or size readouts.
+fn details(app: &ChordaiApp, ui: &mut egui::Ui, status: &Status) {
+    ui.spacing_mut().interact_size.y = 18.0;
+    ui.spacing_mut().item_spacing.y = 5.0;
+    ui.add_space(6.0);
+
+    let notes = app.updater.notes();
+    if !notes.is_empty() {
+        ui.label(
+            RichText::new(notes)
+                .font(theme::regular(12.0))
+                .color(theme::CREAM_DIM)
+                .line_height(Some(17.0)),
+        );
+    }
+
+    if let Status::Failed { message } = status {
+        ui.label(
+            RichText::new(message)
+                .font(theme::regular(12.0))
+                .color(theme::DANGER)
+                .line_height(Some(17.0)),
+        );
+    }
+    if matches!(status, Status::Downloading { .. }) {
+        ui.add_space(4.0);
+        progress_bar(ui, app.updater.received(), app.updater.total(), false);
+    }
+}
+
+fn status_glyph(ui: &mut egui::Ui, status: &Status) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::click());
+    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+    let painter = ui.painter();
+    match status {
+        Status::Ready { .. } => {
+            painter.circle_filled(rect.center(), 10.0, theme::CREAM);
+            theme::draw_icon(painter, Icon::Check, rect.shrink(6.0), theme::NAVY);
+        }
+        Status::Failed { .. } => {
+            painter.circle_filled(rect.center(), 10.0, theme::SURFACE_3);
+            theme::draw_icon(painter, Icon::Download, rect.shrink(6.0), theme::DANGER);
+        }
+        _ => {
+            painter.circle_filled(rect.center(), 10.0, theme::SURFACE_3);
+            theme::draw_icon(painter, Icon::Download, rect.shrink(6.0), theme::CREAM);
+        }
+    }
+    response
+}
+
+fn progress_bar(ui: &mut egui::Ui, received: u64, total: Option<u64>, complete: bool) {
+    ui.add_space(6.0);
+    let width = ui.available_width();
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 3.0), Sense::hover());
+    let fraction = if complete {
+        1.0
+    } else {
+        total.filter(|total| *total > 0).map_or(0.0, |total| {
+            (received as f32 / total as f32).clamp(0.0, 1.0)
+        })
+    };
+    let radius = CornerRadius::same(2);
+    ui.painter().rect_filled(rect, radius, theme::SURFACE_3);
+    if fraction > 0.0 {
+        ui.painter().rect_filled(
+            Rect::from_min_size(rect.min, Vec2::new(width * fraction, 3.0)),
+            radius,
+            theme::CREAM,
+        );
+    }
 }

@@ -64,6 +64,10 @@ name = "android.permission.INTERNET"
 [[package.metadata.android.uses_permission]]
 name = "android.permission.RECORD_AUDIO"
 
+# Self-updates use PackageInstaller; Android still asks the user to confirm.
+[[package.metadata.android.uses_permission]]
+name = "android.permission.REQUEST_INSTALL_PACKAGES"
+
 # A short tick confirms a string has come into tune.
 [[package.metadata.android.uses_permission]]
 name = "android.permission.VIBRATE"

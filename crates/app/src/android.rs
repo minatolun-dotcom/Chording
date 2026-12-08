@@ -623,6 +623,114 @@ pub fn launch_picker(
     Ok(())
 }
 
+/// Copy the downloaded APK into a PackageInstaller session before the user
+/// asks to install it. The copy is the slow part of opening the system
+/// installer, so doing it once the download is ready makes the Install tap
+/// feel immediate. Failure is silent: `install_apk` still copies on demand.
+#[cfg(target_os = "android")]
+pub fn prepare_apk(app: &winit::platform::android::activity::AndroidApp, apk: &Path) {
+    use jni::objects::JObject;
+    use jni::refs::Global;
+    use jni::{JValue, jni_sig, jni_str};
+
+    let path = apk.to_string_lossy().into_owned();
+    let vm_ptr = app.vm_as_ptr() as usize;
+    let activity_ptr = app.activity_as_ptr() as usize;
+    if vm_ptr == 0 || activity_ptr == 0 {
+        return;
+    }
+
+    // FindClass needs the app's class loader, so this must run on the Java
+    // main thread rather than on the updater's worker.
+    app.run_on_java_main_thread(Box::new(move || {
+        let outcome = std::panic::catch_unwind(|| -> Result<(), jni::errors::Error> {
+            let vm = unsafe { jni::JavaVM::from_raw(vm_ptr as *mut jni::sys::JavaVM) };
+            vm.attach_current_thread(|env| -> Result<(), jni::errors::Error> {
+                let raw_activity = activity_ptr as jni::sys::jobject;
+                // SAFETY: the activity pointer is valid while the app lives.
+                let activity = unsafe { env.as_cast_raw::<Global<JObject>>(&raw_activity)? };
+                let path = env.new_string(path)?;
+                env.call_static_method(
+                    jni_str!("com/chordairust/app/UpdateInstaller"),
+                    jni_str!("prepare"),
+                    jni_sig!("(Landroid/content/Context;Ljava/lang/String;)V"),
+                    &[JValue::Object(&*activity), JValue::from(&path)],
+                )?;
+                Ok(())
+            })
+        });
+        match outcome {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => log::warn!("could not stage the update: {error}"),
+            Err(_) => log::warn!("panic while staging the update"),
+        }
+    }));
+}
+
+/// Hand the downloaded APK to Android's PackageInstaller.
+///
+/// The call is posted to the Java main thread and returns at once: waiting for
+/// that thread from the UI loop froze the frame (and the Install tap) for up to
+/// four seconds, which is what made the installer feel stuck. The result is
+/// delivered on the returned channel and polled by the update card.
+#[cfg(target_os = "android")]
+pub fn install_apk(
+    app: &winit::platform::android::activity::AndroidApp,
+    apk: &Path,
+) -> Result<std::sync::mpsc::Receiver<Result<(), String>>, String> {
+    use jni::objects::{JObject, JString};
+    use jni::refs::Global;
+    use jni::{JValue, jni_sig, jni_str};
+
+    let path = apk.to_string_lossy().into_owned();
+    let vm_ptr = app.vm_as_ptr() as usize;
+    let activity_ptr = app.activity_as_ptr() as usize;
+    if vm_ptr == 0 || activity_ptr == 0 {
+        return Err("Android is not ready to install the update.".to_string());
+    }
+
+    let (sender, receiver) = std::sync::mpsc::channel();
+    // Run on the Java main thread so `FindClass` uses the app's class loader;
+    // a thread attached only for the call cannot see `UpdateInstaller`.
+    app.run_on_java_main_thread(Box::new(move || {
+        let outcome =
+            std::panic::catch_unwind(|| -> Result<Result<(), String>, jni::errors::Error> {
+                let vm = unsafe { jni::JavaVM::from_raw(vm_ptr as *mut jni::sys::JavaVM) };
+                vm.attach_current_thread(|env| -> Result<Result<(), String>, jni::errors::Error> {
+                    let raw_activity = activity_ptr as jni::sys::jobject;
+                    // SAFETY: the activity pointer is valid while the app lives.
+                    let activity = unsafe { env.as_cast_raw::<Global<JObject>>(&raw_activity)? };
+                    let path = env.new_string(path)?;
+                    let returned = env
+                        .call_static_method(
+                            jni_str!("com/chordairust/app/UpdateInstaller"),
+                            jni_str!("install"),
+                            jni_sig!(
+                                "(Landroid/content/Context;Ljava/lang/String;)Ljava/lang/String;"
+                            ),
+                            &[JValue::Object(&*activity), JValue::from(&path)],
+                        )?
+                        .l()?;
+                    if returned.as_raw().is_null() {
+                        return Ok(Ok(()));
+                    }
+                    let message = unsafe { JString::from_raw(env, returned.as_raw()) };
+                    Ok(Err(message.try_to_string(env)?))
+                })
+            });
+
+        let result = match outcome {
+            Ok(Ok(Ok(()))) => Ok(()),
+            Ok(Ok(Err(reason))) => Err(reason),
+            Ok(Err(error)) => Err(format!("Could not start the installer: {error}")),
+            Err(_) => Err("Could not start the installer.".to_string()),
+        };
+        let _ = sender.send(result);
+    }));
+
+    Ok(receiver)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

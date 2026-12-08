@@ -6,6 +6,7 @@ pub mod search;
 pub mod tone;
 pub mod tuner;
 pub mod ui;
+pub mod update;
 
 #[cfg(test)]
 mod preview;

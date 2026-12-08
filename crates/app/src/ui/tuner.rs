@@ -190,8 +190,55 @@ fn preset_row(app: &mut ChordaiApp, ui: &mut egui::Ui, scale: f32) -> Rect {
     pill
 }
 
-/// The chromatic meter: grid, centre line, needle and the one instruction that
-/// matters — tune up, tune down, or in tune.
+/// One sample of the craft's flight path, kept only long enough to draw the
+/// thin wake behind it.
+#[derive(Clone, Copy)]
+struct TrailPoint {
+    /// Horizontal offset from the centre, in [-1, 1].
+    x: f32,
+    at: f64,
+}
+
+/// The flight state that survives between frames: the craft's damped position
+/// and its wake. The grid is derived from the position every frame, so it can
+/// never drift out of sync with the pitch.
+struct Flight {
+    x: f32,
+    vx: f32,
+    at: f64,
+    trail: Vec<TrailPoint>,
+}
+
+impl Default for Flight {
+    fn default() -> Self {
+        Self {
+            x: 0.0,
+            vx: 0.0,
+            at: 0.0,
+            trail: Vec::with_capacity(TRAIL_POINTS),
+        }
+    }
+}
+
+/// How long the wake takes to fade, and its hard cap. A short-lived trail
+/// keeps the flight feeling without ever becoming a line on a dial.
+const TRAIL_SECONDS: f64 = 0.34;
+const TRAIL_POINTS: usize = 48;
+/// Spring and damper for the craft: near-critical damping, so a new note
+/// glides to its place quickly and settles without bouncing.
+const FLIGHT_STIFFNESS: f32 = 120.0;
+const FLIGHT_DAMPING: f32 = 19.0;
+
+// The scene's own palette: a dark flight deck instead of the app's navy.
+const DECK: Color32 = Color32::from_rgb(0x07, 0x13, 0x0e);
+const GRID_LINE: Color32 = Color32::from_rgb(0x1b, 0x39, 0x2b);
+const GRID_EDGE: Color32 = Color32::from_rgb(0x24, 0x4c, 0x38);
+const FLIGHT_GREEN: Color32 = Color32::from_rgb(0x6e, 0xe7, 0xa4);
+
+/// The chromatic meter: a small craft flying horizontally over a dark green
+/// grid. Cents move the craft, and the grid shifts the opposite way by the
+/// same distance, so the world streams past while the craft changes pitch.
+/// There is no dial, scale or ruler here.
 #[cfg(not(feature = "revert-to-old-design"))]
 fn meter(ui: &mut egui::Ui, reading: Option<Reading>, height: f32, scale: f32) {
     let (rect, _) = ui.allocate_exact_size(
@@ -199,94 +246,188 @@ fn meter(ui: &mut egui::Ui, reading: Option<Reading>, height: f32, scale: f32) {
         Sense::hover(),
     );
     let painter = ui.painter().clone();
-    painter.rect_filled(rect, 0, theme::BG);
+    painter.rect_filled(rect, 0, DECK);
 
-    // Grid, then the hairline edges that separate the panel from the screen.
+    let now = ui.input(|input| input.time);
+    let animate = ui.style().animation_time > 0.0;
+    let target = match reading {
+        Some(reading) => (reading.cents / 50.0).clamp(-1.0, 1.0),
+        None => 0.0,
+    };
+
+    // The craft's position is a damped spring towards the measured cents. The
+    // detector already smooths its reading; this second stage gives the marker
+    // weight, so direction changes ease instead of snapping.
+    let id = ui.scope_id().with("flight");
+    // A shared handle keeps the per-frame lookup cheap: the state is created
+    // once and then borrowed, instead of cloning the wake every frame.
+    let state = ui.data_mut(|data| {
+        data.get_temp_mut_or_insert_with::<std::sync::Arc<std::sync::Mutex<Flight>>>(id, || {
+            std::sync::Arc::new(std::sync::Mutex::new(Flight::default()))
+        })
+        .clone()
+    });
+    let mut flight = state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let dt = if flight.at > 0.0 {
+        (now - flight.at).clamp(0.0, 0.05) as f32
+    } else {
+        0.0
+    };
+    flight.at = now;
+    if animate {
+        // Sub-stepping keeps the spring stable if a frame arrives late.
+        let steps = ((dt / 0.016).ceil() as usize).clamp(1, 3);
+        let step = dt / steps as f32;
+        for _ in 0..steps {
+            let accel = (target - flight.x) * FLIGHT_STIFFNESS - flight.vx * FLIGHT_DAMPING;
+            flight.vx += accel * step;
+            flight.x += flight.vx * step;
+        }
+        if target == 0.0 && flight.x.abs() < 0.0005 && flight.vx.abs() < 0.01 {
+            flight.x = 0.0;
+            flight.vx = 0.0;
+        }
+        if (target - flight.x).abs() > 0.0005 || flight.vx.abs() > 0.01 {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(16));
+        }
+    } else {
+        // Previews and reduced motion show the settled position.
+        flight.x = target;
+        flight.vx = 0.0;
+    }
+
+    let centre = rect.center().x;
+    let travel = rect.width() * 0.34;
+    let ship = Pos2::new(centre + flight.x * travel, rect.top() + rect.height() * 0.46);
+    let tuned = reading.is_some_and(|reading| reading.in_tune());
+
+    // The grid: square cells in a dark green deck. It is shifted by exactly the
+    // craft's displacement in the opposite direction (craft right, grid left),
+    // then wrapped on its own cell, so the motion cannot desynchronise.
     let step = 42.0 * scale;
-    let grid = Color32::from_rgba_unmultiplied(147, 168, 187, 30);
-    let grid_stroke = Stroke::new(1.0, grid);
-    let mut x = rect.left();
+    let shift = -flight.x * travel;
+    let mut x = rect.left() + shift.rem_euclid(step) - step;
     while x <= rect.right() + 0.5 {
-        painter.line_segment(
-            [Pos2::new(x, rect.top()), Pos2::new(x, rect.bottom())],
-            grid_stroke,
-        );
+        if x >= rect.left() - 0.5 {
+            painter.line_segment(
+                [Pos2::new(x, rect.top()), Pos2::new(x, rect.bottom())],
+                Stroke::new(1.0, GRID_LINE),
+            );
+        }
         x += step;
     }
     let mut y = rect.top();
     while y <= rect.bottom() + 0.5 {
         painter.line_segment(
             [Pos2::new(rect.left(), y), Pos2::new(rect.right(), y)],
-            grid_stroke,
+            Stroke::new(1.0, GRID_LINE),
         );
         y += step;
     }
-    let edge = Color32::from_rgba_unmultiplied(43, 69, 93, 140);
     painter.line_segment(
         [rect.left_top(), rect.right_top()],
-        Stroke::new(1.0, edge),
+        Stroke::new(1.0, GRID_EDGE),
     );
     painter.line_segment(
         [rect.left_bottom(), rect.right_bottom()],
-        Stroke::new(1.0, edge),
+        Stroke::new(1.0, GRID_EDGE),
     );
 
-    // The centre line is the app's warm alert colour, as in the design.
-    let centre = rect.center().x;
-    let line_end = rect.bottom() - 36.0 * scale;
-    painter.line_segment(
-        [Pos2::new(centre, rect.top()), Pos2::new(centre, line_end)],
-        Stroke::new(4.0, alpha(theme::DANGER, 26)),
-    );
-    painter.line_segment(
-        [Pos2::new(centre, rect.top()), Pos2::new(centre, line_end)],
-        Stroke::new(1.5, theme::DANGER),
-    );
-
-    // Flat on the left, sharp on the right.
-    let glyph_colour = alpha(theme::CREAM_DIM, 150);
-    let glyph_y = rect.top() + rect.height() * 0.38;
-    flat_glyph(&painter, Pos2::new(rect.left() + 22.0, glyph_y), 11.0 * scale, glyph_colour);
-    sharp_glyph(
-        &painter,
-        Pos2::new(rect.right() - 22.0, glyph_y),
-        11.0 * scale,
-        glyph_colour,
-    );
-
-    let tuned = reading.is_some_and(|reading| reading.in_tune());
-    let needle_x = match reading {
-        Some(reading) => {
-            centre + (reading.cents / 50.0).clamp(-1.0, 1.0) * rect.width() * 0.34
-        }
-        None => centre,
+    // A pair of fixed gates, not a dial line: the craft is home when it sits
+    // between them. They warm to green as the note comes into tune.
+    let gate = 9.0 * scale;
+    let gate_colour = if tuned {
+        alpha(FLIGHT_GREEN, 170)
+    } else {
+        alpha(theme::CREAM_DIM, 80)
     };
-    let needle = Pos2::new(needle_x, glyph_y);
-    let radius = 9.0 * scale;
+    painter.line_segment(
+        [
+            Pos2::new(centre, rect.top() + 10.0 * scale),
+            Pos2::new(centre, rect.top() + 10.0 * scale + gate),
+        ],
+        Stroke::new(1.5, gate_colour),
+    );
+
+    painter.text(
+        Pos2::new(rect.left() + 14.0 * scale, rect.top() + 11.0 * scale),
+        Align2::LEFT_TOP,
+        "FLAT",
+        theme::medium(9.5),
+        alpha(theme::CREAM_DIM, 90),
+    );
+    painter.text(
+        Pos2::new(rect.right() - 14.0 * scale, rect.top() + 11.0 * scale),
+        Align2::RIGHT_TOP,
+        "SHARP",
+        theme::medium(9.5),
+        alpha(theme::CREAM_DIM, 90),
+    );
+
+    // Wake: a short, thin line that fades with age. It follows the craft's
+    // recent positions, so it shows where the note has been rather than
+    // accumulating into a permanent line.
+    flight.trail.retain(|point| now - point.at < TRAIL_SECONDS);
+    if reading.is_some()
+        && flight
+            .trail
+            .last()
+            .is_none_or(|point| (point.x - flight.x).abs() * travel > 0.6)
+    {
+        if flight.trail.len() >= TRAIL_POINTS {
+            flight.trail.remove(0);
+        }
+        let x = flight.x;
+        flight.trail.push(TrailPoint { x, at: now });
+    }
+    if flight.trail.len() >= 2 {
+        let colour = if tuned { FLIGHT_GREEN } else { Color32::WHITE };
+        for pair in flight.trail.windows(2) {
+            let age = ((now - pair[0].at) / TRAIL_SECONDS).clamp(0.0, 1.0) as f32;
+            let strength = (1.0 - age).powf(1.6);
+            let from = Pos2::new(centre + pair[0].x * travel, ship.y);
+            let to = Pos2::new(centre + pair[1].x * travel, ship.y);
+            // A faint halo under a fine core: glow without a fat stroke.
+            painter.line_segment(
+                [from, to],
+                Stroke::new(2.8 * scale, alpha(colour, (34.0 * strength) as u8)),
+            );
+            painter.line_segment(
+                [from, to],
+                Stroke::new(1.15, alpha(colour, (150.0 * strength) as u8)),
+            );
+        }
+    }
+    if !flight.trail.is_empty() {
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(16));
+    }
+
+    // The craft: a clean white ring with a small core. It only turns green in
+    // tune, and its glow is deliberately restrained.
     let colour = match reading {
-        Some(_) if tuned => theme::CYAN,
-        Some(_) => theme::CREAM,
-        None => Color32::from_rgb(0x41, 0x56, 0x6b),
+        Some(_) if tuned => FLIGHT_GREEN,
+        Some(_) => Color32::WHITE,
+        None => alpha(theme::CREAM_DIM, 120),
     };
     if reading.is_some() {
-        painter.circle_filled(needle, radius + 6.0, alpha(colour, 22));
+        painter.circle_filled(ship, 15.0 * scale, alpha(colour, if tuned { 26 } else { 12 }));
     }
-    painter.circle_filled(needle, radius, colour);
-    let tail = needle + Vec2::new(0.0, radius + 3.0);
-    painter.add(egui::Shape::convex_polygon(
-        vec![
-            tail + Vec2::new(-3.5 * scale, -3.5 * scale),
-            tail + Vec2::new(3.5 * scale, -3.5 * scale),
-            tail + Vec2::new(0.0, 3.5 * scale),
-        ],
-        colour,
-        Stroke::NONE,
-    ));
+    if tuned && animate {
+        let pulse = ((now * 2.6).sin() as f32 * 0.5 + 0.5).clamp(0.0, 1.0);
+        painter.circle_stroke(
+            ship,
+            (11.0 + 3.0 * pulse) * scale,
+            Stroke::new(1.0, alpha(FLIGHT_GREEN, (46.0 * (1.0 - pulse)) as u8)),
+        );
+    }
+    painter.circle_stroke(ship, 8.0 * scale, Stroke::new(1.6, colour));
+    painter.circle_filled(ship, 2.2 * scale, colour);
 
-    // Only a heard note earns a caption; silence leaves the meter quiet.
     if let Some(reading) = reading {
         let (caption, colour) = if tuned {
-            ("IN TUNE", theme::CYAN)
+            ("IN TUNE", FLIGHT_GREEN)
         } else if reading.cents < 0.0 {
             ("TUNE UP", theme::INK)
         } else {
@@ -300,54 +441,9 @@ fn meter(ui: &mut egui::Ui, reading: Option<Reading>, height: f32, scale: f32) {
             colour,
         );
     }
+
 }
 
-#[cfg(not(feature = "revert-to-old-design"))]
-fn flat_glyph(painter: &Painter, centre: Pos2, size: f32, colour: Color32) {
-    let stroke = Stroke::new(1.4, colour);
-    painter.line_segment(
-        [
-            Pos2::new(centre.x - size * 0.35, centre.y - size * 0.9),
-            Pos2::new(centre.x - size * 0.35, centre.y + size * 0.85),
-        ],
-        stroke,
-    );
-    let bowl = 0.55 * size;
-    let mut points = Vec::new();
-    for step in 0..=10 {
-        let angle = -std::f32::consts::FRAC_PI_2 + step as f32 * std::f32::consts::PI / 10.0;
-        points.push(Pos2::new(
-            centre.x - size * 0.35 + bowl * angle.cos(),
-            centre.y + size * 0.35 + bowl * angle.sin(),
-        ));
-    }
-    painter.add(egui::Shape::line(points, stroke));
-}
-
-#[cfg(not(feature = "revert-to-old-design"))]
-fn sharp_glyph(painter: &Painter, centre: Pos2, size: f32, colour: Color32) {
-    let stroke = Stroke::new(1.4, colour);
-    for shift in [-0.35_f32, 0.35] {
-        painter.line_segment(
-            [
-                Pos2::new(centre.x + shift * size - 2.0, centre.y - size * 0.85),
-                Pos2::new(centre.x + shift * size + 1.0, centre.y + size * 0.85),
-            ],
-            stroke,
-        );
-    }
-    for shift in [-0.3_f32, 0.35] {
-        painter.line_segment(
-            [
-                Pos2::new(centre.x - size * 0.9, centre.y + shift * size),
-                Pos2::new(centre.x + size * 0.9, centre.y + shift * size),
-            ],
-            stroke,
-        );
-    }
-}
-
-/// A slim prompt for the microphone, only while it is missing.
 #[cfg(not(feature = "revert-to-old-design"))]
 fn mic_banner(app: &mut ChordaiApp, ui: &mut egui::Ui, scale: f32) {
     let (text, filled) = match app.tuner.mic {
@@ -393,9 +489,11 @@ fn mic_banner(app: &mut ChordaiApp, ui: &mut egui::Ui, scale: f32) {
 /* Headstock                                                           */
 /* ------------------------------------------------------------------ */
 
-/// Nut slots left to right, as string indexes: D, A, E on the bass side.
+// At the nut the strings run low to high, exactly as on the instrument:
+// E A D on the bass side, G B e on the treble side. The pegs above them are
+// E A D / G B e too, so each string leaves its own post for its own slot.
 #[cfg(not(feature = "revert-to-old-design"))]
-const NUT_ORDER: [usize; 6] = [2, 1, 0, 3, 4, 5];
+const NUT_ORDER: [usize; 6] = [0, 1, 2, 3, 4, 5];
 /// The three peg rows, as a fraction of the board's height.
 #[cfg(not(feature = "revert-to-old-design"))]
 const PEG_ROWS: [f32; 3] = [0.17, 0.485, 0.79];
@@ -433,6 +531,14 @@ fn headstock(
     let post_x = |side_right: bool| cx + if side_right { 72.0 } else { -72.0 } * unit;
     let key_x = |side_right: bool| cx + if side_right { 140.0 } else { -140.0 } * unit;
     let label_x = |side_right: bool| cx + if side_right { 184.0 } else { -184.0 } * unit;
+    // Which of the three pegs a string uses. The outer strings (low E and high
+    // e) sit nearest the nut; D and G sit at the tip, so no string crosses
+    // another on its way from the nut to its post.
+    let peg_row = |index: usize| match index {
+        0 => 2,
+        2 => 0,
+        other => other % 3,
+    };
     let slot_x = |slot: usize| {
         let offsets = [-56.0, -34.0, -11.0, 11.0, 34.0, 56.0];
         cx + offsets[slot] * unit
@@ -534,7 +640,7 @@ fn headstock(
     // a string hole, so the six keys read as a real 3 + 3 machine-head set.
     for index in 0..6 {
         let side_right = index >= 3;
-        let row = index % 3;
+        let row = peg_row(index);
         let y = row_y(row);
         let post = Pos2::new(post_x(side_right), y);
         let key = Pos2::new(key_x(side_right), y);
@@ -654,7 +760,7 @@ fn headstock(
     // Six strings, each from its nut slot to its own peg.
     let string_colour = Color32::from_rgb(0xa9, 0xb3, 0xba);
     for (slot, index) in NUT_ORDER.iter().enumerate() {
-        let peg = index % 3;
+        let peg = peg_row(*index);
         let side_right = *index >= 3;
         let post = Pos2::new(post_x(side_right), row_y(peg));
         let start = Pos2::new(slot_x(slot), nut_y - 10.0 * unit);
@@ -679,7 +785,7 @@ fn headstock(
     let mut picked = None;
     for index in 0..6 {
         let side_right = index >= 3;
-        let y = row_y(index % 3);
+        let y = row_y(peg_row(index));
         let centre = Pos2::new(label_x(side_right), y);
         let active = lit == Some(index);
         let radius = (22.0 * unit).clamp(16.0, 22.0);
@@ -760,7 +866,7 @@ fn headstock(
         for (slot, index) in NUT_ORDER.iter().enumerate() {
             let side_right = *index >= 3;
             let start = Pos2::new(slot_x(slot), nut_y - 10.0 * unit);
-            let end = Pos2::new(post_x(side_right), row_y(index % 3));
+            let end = Pos2::new(post_x(side_right), row_y(peg_row(*index)));
             let distance = distance_to_segment(pointer, start, end);
             if distance < best_distance {
                 best_distance = distance;

@@ -152,6 +152,11 @@ pub struct ChordaiApp {
     pub(crate) follow_cursor: bool,
     /// Seconds per second of glide left over after a flick of the timeline.
     pub(crate) timeline_momentum: f32,
+    /// Launch-time update check and downloaded APK.
+    pub(crate) updater: crate::update::Updater,
+    /// Result of the asynchronous installer launch, polled from `draw`.
+    #[cfg(target_os = "android")]
+    pub(crate) install_rx: Option<Receiver<Result<(), String>>>,
     /// Audio playback for the selected song.
     pub(crate) player: Player,
     #[cfg(target_os = "android")]
@@ -215,6 +220,13 @@ impl ChordaiApp {
         // A permission granted in an earlier session should not need a tap.
         crate::android::refresh_mic_permission();
         app.tuner.mic = crate::android::mic_permission();
+        #[cfg(target_os = "android")]
+        {
+            // Check only on Android: the installer is an Android component and
+            // desktop builds are normally run from source.
+            let updates = app.root.with_file_name("updates");
+            app.updater = crate::update::Updater::check(updates);
+        }
         app
     }
 
@@ -292,6 +304,9 @@ impl ChordaiApp {
             timeline_offset: None,
             follow_cursor: false,
             timeline_momentum: 0.0,
+            updater: crate::update::Updater::default(),
+            #[cfg(target_os = "android")]
+            install_rx: None,
             player,
             #[cfg(target_os = "android")]
             android_app,
@@ -947,6 +962,28 @@ impl ChordaiApp {
         }
         self.refresh_insets();
         self.poll_jobs();
+        #[cfg(target_os = "android")]
+        self.poll_install();
+        if self.updater.poll() {
+            ui.ctx().request_repaint();
+        }
+        #[cfg(target_os = "android")]
+        if self.install_rx.is_some() {
+            ui.ctx().request_repaint_after(Duration::from_millis(120));
+        }
+        // A freshly downloaded APK is staged right away: the session copy is
+        // what used to make tapping Install feel slow.
+        if let Some(path) = self.updater.take_prepare_request() {
+            #[cfg(target_os = "android")]
+            if let Some(app) = self.android_app.as_ref() {
+                crate::android::prepare_apk(app, &path);
+            }
+            #[cfg(not(target_os = "android"))]
+            let _ = path;
+        }
+        if self.updater.is_checking() {
+            ui.ctx().request_repaint_after(Duration::from_millis(250));
+        }
         // The tuner listens only while its page is open, so the microphone is
         // released the moment the player leaves the tab.
         if self.screen == Screen::Tuner {
@@ -1082,11 +1119,76 @@ impl ChordaiApp {
                     });
             });
 
+        // Floating above everything, clear of the navigation: the update card
+        // must never shrink the page or cover a tap.
+        ui::update_popup(self, ui);
+
         // Declare the new state only after the frame has drawn it: a screen
         // opened inside this frame (a selected song) must answer back before
         // the activity would finish on the next press.
         #[cfg(target_os = "android")]
         crate::android::set_back_navigable(self.back_navigable());
+    }
+
+    /// Open Android's installer for the downloaded APK.
+    pub(crate) fn install_update(&mut self) {
+        let Some(path) = self.updater.apk_path().map(Path::to_path_buf) else {
+            self.updater
+                .set_notice("The update has not finished downloading.");
+            return;
+        };
+        #[cfg(target_os = "android")]
+        {
+            // The Java call only starts the installer; it is answered on the
+            // update card's next frame, so a tap never blocks the UI.
+            if self.install_rx.is_some() {
+                return;
+            }
+            let Some(app) = self.android_app.as_ref() else {
+                self.updater.set_notice("Android is not available.");
+                return;
+            };
+            match crate::android::install_apk(app, &path) {
+                Ok(receiver) => {
+                    self.install_rx = Some(receiver);
+                    self.updater.set_notice("Opening the Android installer…");
+                }
+                Err(reason) => self.updater.set_notice(reason),
+            }
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            let _ = path;
+            self.updater
+                .set_notice("Installing is only available in the Android build.");
+        }
+    }
+
+    /// Collect the installer's answer without waiting for it. `permission`
+    /// means Android needs the "install unknown apps" toggle first.
+    #[cfg(target_os = "android")]
+    fn poll_install(&mut self) {
+        let Some(receiver) = &self.install_rx else {
+            return;
+        };
+        match receiver.try_recv() {
+            Ok(Ok(())) => self.install_rx = None,
+            Ok(Err(reason)) => {
+                self.install_rx = None;
+                if reason == "permission" {
+                    self.updater
+                        .set_notice("Allow installs from Chording, then tap Install again.");
+                } else {
+                    self.updater.set_notice(reason);
+                }
+            }
+            Err(TryRecvError::Empty) => {}
+            Err(TryRecvError::Disconnected) => {
+                self.install_rx = None;
+                self.updater
+                    .set_notice("The installer did not respond. Tap Install again.");
+            }
+        }
     }
 
     /// Whether a back press can leave something inside the app.
