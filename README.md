@@ -155,6 +155,13 @@ cargo test -p chordai-core --test real_world -- --ignored --nocapture
 The audio is not checked in. Tempo passes at half or double time; key must
 match. Set `CHORDAI_REAL_DIR` to use recordings from another folder.
 
+Cross-genre, cross-era catalog (55 real recordings from 1961 to 2024; key is
+advisory, chord coverage is gated):
+
+```bash
+cargo test -p chordai-core --release --test genres -- --ignored --nocapture
+```
+
 To render the phone layout without a display server (the test writes PPM files):
 
 ```bash

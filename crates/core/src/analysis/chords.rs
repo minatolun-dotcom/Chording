@@ -17,12 +17,17 @@ const COVERAGE_RATIO: f32 = 0.20;
 /// chords, so this is a bias, not a ban: a clearly sounding borrowed chord still
 /// wins, while a marginal chromatic reading loses to the diatonic chord that is
 /// actually being played.
-const FOREIGN_CHORD_PENALTY: f32 = 0.12;
+const FOREIGN_CHORD_PENALTY: f32 = 0.16;
 /// Cost of the wrong triad quality on a scale degree: Dm in D major, or F in
 /// E minor, where the key says D and F#m. Hearing the parallel minor because a
 /// third is blurred is the most common way a major song grows a minor chord it
 /// never plays.
 const QUALITY_MISMATCH_PENALTY: f32 = 0.14;
+/// The mediant (iii in a major key) shares two tones with the tonic and two
+/// with the submediant, so a rootless I or vi voicing can outscore both as Bm
+/// in G or F#m in D. Pop and worship songs visit it far less often than I, IV,
+/// V or vi, so it has to win by a real margin.
+const MEDIANT_PENALTY: f32 = 0.12;
 /// Reward for a candidate whose root is the note actually sounding in the bass.
 /// This is the cue that separates B from G#m: they share B and D#, so the upper
 /// notes cannot decide it, while the bassist plays the chord root. It is a
@@ -33,6 +38,11 @@ const BASS_ROOT_BONUS: f32 = 0.12;
 /// root, the bar is the major chord, not its relative minor.
 const RELATIVE_MAJOR_BASS_RATIO: f32 = 1.5;
 const RELATIVE_MAJOR_BASS_FLOOR: f32 = 0.35;
+/// Extra evidence for the major dominant of a minor key. The major V is the
+/// tonal norm and a minor v is the natural-minor exception, so a bar with no
+/// audible third (a power-chord G in C minor) should be spelled G rather than
+/// Gm even when the scale's B<flat> is louder than the leading tone.
+const DOMINANT_MAJOR_BONUS: f32 = 0.10;
 /// Median-filter width, in frames, before merging labels into segments.
 const SMOOTHING_WINDOW: usize = 5;
 /// Segments shorter than this are folded into their neighbour.
@@ -143,8 +153,8 @@ impl Key {
     /// How the scale treats this root.
     ///
     /// `None` means the root is outside the key. `Some(None)` means it is in
-    /// the key but its quality is flexible (a minor key's dominant, which is
-    /// played major as often as minor). `Some(Some(minor))` is the expected
+    /// the key but its quality is flexible (a minor key's subdominant, which
+    /// is played major as often as minor). `Some(Some(minor))` is the expected
     /// triad quality.
     fn degree(&self, root: usize) -> Option<Option<bool>> {
         let degree = (root + 12 - self.root) % 12;
@@ -158,16 +168,33 @@ impl Key {
             (false, 11) => Some(Some(false)),
             (true, 0) => Some(Some(true)),
             (true, 3 | 8 | 10) => Some(Some(false)),
+            // The dominant is major in tonal harmony; a natural-minor v is the
+            // exception. Expecting major lets a power-chord V be spelled right.
+            (true, 7) => Some(Some(false)),
             // Minor-key songs borrow the major IV (Dorian) as often as they
             // use the diatonic minor iv, so both qualities are allowed.
             (true, 5) => Some(None),
-            (true, 2 | 7) => Some(None),
+            (true, 2) => Some(None),
             _ => None,
         }
     }
 
+    /// Evidence on top of the notes for the quality the key almost always
+    /// uses on this degree. Only the minor key's dominant earns a bonus: its
+    /// third is the leading tone, which a strummed power chord leaves out, and
+    /// the scale's flattened seventh (from the melody or a neighbouring chord)
+    /// otherwise outscores it.
+    fn bonus(&self, root: usize, suffix: &str) -> f32 {
+        let degree = (root + 12 - self.root) % 12;
+        if self.minor && degree == 7 && suffix.is_empty() {
+            DOMINANT_MAJOR_BONUS
+        } else {
+            0.0
+        }
+    }
+
     fn penalty(&self, root: usize, suffix: &str) -> f32 {
-        match self.degree(root) {
+        let penalty = match self.degree(root) {
             None => FOREIGN_CHORD_PENALTY,
             Some(Some(expected_minor)) if matches!(suffix, "" | "m") => {
                 if expected_minor == (suffix == "m") {
@@ -177,6 +204,12 @@ impl Key {
                 }
             }
             Some(_) => 0.0,
+        };
+        let interval = (root + 12 - self.root) % 12;
+        if !self.minor && interval == 4 {
+            penalty + MEDIANT_PENALTY
+        } else {
+            penalty
         }
     }
 }
@@ -248,6 +281,7 @@ fn classify_in_key(
             let label = format!("{root_name}{}", template.suffix);
             if let Some(key) = key {
                 score -= key.penalty(root, template.suffix);
+                score += key.bonus(root, template.suffix);
             }
             candidates.push((label, score));
         }
@@ -365,23 +399,81 @@ pub fn detect_with_key(
         }
         merged.push(segment);
     }
+    resolve_supertonic_to_dominant(&mut merged, chroma, key);
     apply_bass_roots(&mut merged, chroma);
     merged
 }
 
-/// Mean low-band chroma over a segment, or `None` when there is no bass data or
-/// the segment falls outside it.
-fn mean_bass(chroma: &Chroma, start: f32, end: f32) -> Option<[f32; 12]> {
-    if chroma.bass.is_empty() || chroma.hop_seconds <= 0.0 {
+/// In a major key, a supertonic minor bar whose dominant is just as loud is
+/// the dominant bar heard through the previous chord. The V root is not a
+/// chord tone of ii, so real energy there means the V is what is playing;
+/// Viva la Vida's E<flat> bar rings the previous D<flat> and the melody's
+/// B<flat>, which spells B<flat>m even though the bar is E<flat>.
+fn resolve_supertonic_to_dominant(
+    segments: &mut Vec<ChordSegment>,
+    chroma: &Chroma,
+    key: Option<Key>,
+) {
+    let Some(key) = key else {
+        return;
+    };
+    if key.minor {
+        return;
+    }
+    let supertonic = (key.root + 2) % 12;
+    let dominant = (key.root + 7) % 12;
+    let dominant_third = (dominant + 4) % 12;
+    let mut changed = false;
+    for segment in segments.iter_mut() {
+        if suffix_of(&segment.chord) != "m" || root_of_label(&segment.chord) != Some(supertonic) {
+            continue;
+        }
+        let Some(full) = mean_band(
+            &chroma.frames,
+            chroma.hop_seconds,
+            segment.start,
+            segment.end,
+        ) else {
+            continue;
+        };
+        // The V root must be sounding, and its major third too: a song in
+        // C minor read as its relative major has a loud F, but the A natural
+        // that would make it F major is not there.
+        if full[dominant] >= full[supertonic] * 0.8 && full[dominant_third] >= full[dominant] * 0.35
+        {
+            segment.chord = ROOTS[dominant].to_string();
+            changed = true;
+        }
+    }
+    if changed {
+        let mut merged: Vec<ChordSegment> = Vec::with_capacity(segments.len());
+        for segment in segments.drain(..) {
+            if let Some(previous) = merged.last_mut()
+                && previous.chord == segment.chord
+            {
+                previous.end = segment.end;
+                previous.confidence = previous.confidence.max(segment.confidence);
+                continue;
+            }
+            merged.push(segment);
+        }
+        *segments = merged;
+    }
+}
+
+/// Mean of a chroma band over a time window, or `None` when the window is
+/// empty or the band was not computed.
+fn mean_band(frames: &[[f32; 12]], hop_seconds: f32, start: f32, end: f32) -> Option<[f32; 12]> {
+    if frames.is_empty() || hop_seconds <= 0.0 {
         return None;
     }
-    let first = (start / chroma.hop_seconds).floor().max(0.0) as usize;
-    let last = ((end / chroma.hop_seconds).ceil() as usize).min(chroma.bass.len());
+    let first = (start / hop_seconds).floor().max(0.0) as usize;
+    let last = ((end / hop_seconds).ceil() as usize).min(frames.len());
     if first >= last {
         return None;
     }
     let mut mean = [0.0f32; 12];
-    for frame in &chroma.bass[first..last] {
+    for frame in &frames[first..last] {
         for (slot, value) in mean.iter_mut().zip(frame) {
             *slot += value;
         }
@@ -390,6 +482,12 @@ fn mean_bass(chroma: &Chroma, start: f32, end: f32) -> Option<[f32; 12]> {
         *value /= (last - first) as f32;
     }
     Some(mean)
+}
+
+/// Mean low-band chroma over a segment, or `None` when there is no bass data or
+/// the segment falls outside it.
+fn mean_bass(chroma: &Chroma, start: f32, end: f32) -> Option<[f32; 12]> {
+    mean_band(&chroma.bass, chroma.hop_seconds, start, end)
 }
 
 /// Root pitch class of a label such as `C#m`.
@@ -739,6 +837,7 @@ pub fn detect_with_grid_key(
         segments[0].start = opening.start;
         segments[0].confidence = segments[0].confidence.max(opening.confidence);
     }
+    resolve_supertonic_to_dominant(&mut segments, chroma, key);
     apply_bass_roots(&mut segments, chroma);
     segments
 }
@@ -816,8 +915,8 @@ mod tests {
             Some("CM7")
         );
 
-        // A sus2 is a sus4 from another root; precise can name it, basic has
-        // no triad to fall back to and reports nothing.
+        // A sus2 is a sus4 from another root; precise can name it, basic
+        // collapses it to the major triad whose third it displaces.
         assert_eq!(
             label(&[0, 2, 7], ChordComplexity::Precise).as_deref(),
             Some("Csus2")
@@ -857,6 +956,73 @@ mod tests {
         assert_eq!(
             classify_in_key(&frame, Some(&bass), &BASIC_TEMPLATES, None).map(|(label, _)| label),
             Some("G#m".to_string())
+        );
+    }
+
+    #[test]
+    fn a_rootless_tonic_is_not_named_as_the_mediant() {
+        // Build My Life's G chord with a weak G, a strong B and D from the
+        // guitar voicing, and an F# bleeding over from the next D chord. The
+        // Bm template fits those notes, but the song is in G and the mediant
+        // must not outrank the tonic it is standing in for.
+        let mut frame = [0.0f32; 12];
+        frame[7] = 0.30; // G
+        frame[11] = 1.0; // B
+        frame[2] = 1.0; // D
+        frame[6] = 0.35; // F#
+        let norm = frame.iter().map(|value| value * value).sum::<f32>().sqrt();
+        let frame = frame.map(|value| value / norm);
+
+        let key = Key::parse("G");
+        let label = classify_in_key(&frame, None, &BASIC_TEMPLATES, key).map(|(label, _)| label);
+        assert_eq!(label.as_deref(), Some("G"));
+    }
+
+    #[test]
+    fn minor_key_dominant_is_named_major_not_minor() {
+        // Crazy's fourth bar is a strummed Gsus4 resolving to G: G and D are
+        // loud, the leading tone B is faint and the scale's B<flat> bleeds in
+        // from the melody. The key says the dominant is major, so the bar is G,
+        // not Gm, and the flat-seventh chord must not take it either.
+        let mut frame = [0.0f32; 12];
+        frame[7] = 0.52; // G
+        frame[11] = 0.25; // B, the faint major third
+        frame[2] = 1.0; // D
+        frame[10] = 0.47; // B<flat>, bleed from the key
+        frame[0] = 0.23; // C, the suspended fourth
+        let norm = frame.iter().map(|value| value * value).sum::<f32>().sqrt();
+        let frame = frame.map(|value| value / norm);
+        let key = Key::parse("Cm");
+        let label = classify_in_key(&frame, None, &BASIC_TEMPLATES, key).map(|(label, _)| label);
+        assert_eq!(label.as_deref(), Some("G"));
+    }
+
+    #[test]
+    fn a_supertonic_bar_with_a_loud_dominant_is_the_dominant() {
+        // Viva la Vida's chorus bar is E<flat>, but the previous D<flat> and
+        // the melody's B<flat> ring through it, so the chroma fits B<flat>m
+        // (B<flat> D<flat> F). The E<flat> root is just as loud, and a V root
+        // is not a tone of ii, so the bar has to come back as E<flat>.
+        let mut frame = [0.0f32; 12];
+        frame[1] = 1.0; // D<flat>
+        frame[10] = 0.97; // B<flat>
+        frame[3] = 0.91; // E<flat>
+        frame[5] = 0.62; // F
+        frame[7] = 0.42; // G, E<flat>'s major third
+        frame[8] = 0.78; // A<flat>
+        let norm = frame.iter().map(|value| value * value).sum::<f32>().sqrt();
+        let frame = frame.map(|value| value / norm);
+        let chroma = Chroma {
+            frames: repeated(frame, 120),
+            bass: Vec::new(),
+            hop_seconds: 0.02,
+        };
+        let segments =
+            detect_with_grid_key(&chroma, ChordComplexity::Basic, 120.0, 0.0, Some("G#"));
+        assert_eq!(segments[0].chord, "D#", "segments were {segments:?}");
+        assert!(
+            segments.iter().all(|segment| segment.chord != "A#m"),
+            "segments were {segments:?}"
         );
     }
 
