@@ -353,7 +353,9 @@ pub fn detect_with_key(
         .frames
         .iter()
         .enumerate()
-        .map(|(index, frame)| classify_in_key(frame, chroma.bass.get(index), set, key))
+        .map(|(index, _)| {
+            classify_in_key(&chroma.chord_frame(index), chroma.bass.get(index), set, key)
+        })
         .collect();
     let labels: Vec<Option<(String, f32)>> = (0..raw.len())
         .map(|index| median_label(&raw, index))
@@ -652,7 +654,9 @@ pub fn detect_with_grid_key(
         .frames
         .iter()
         .enumerate()
-        .map(|(index, frame)| classify_in_key(frame, chroma.bass.get(index), set, key))
+        .map(|(index, _)| {
+            classify_in_key(&chroma.chord_frame(index), chroma.bass.get(index), set, key)
+        })
         .collect();
     let labels: Vec<Option<(String, f32)>> = (0..raw.len())
         .map(|index| median_label(&raw, index))
@@ -893,6 +897,7 @@ mod tests {
             let norm = frame.iter().map(|v| v * v).sum::<f32>().sqrt();
             Chroma {
                 frames: vec![frame.map(|value| value / norm); 20],
+                side: Vec::new(),
                 bass: Vec::new(),
                 hop_seconds: 0.02,
             }
@@ -1014,6 +1019,7 @@ mod tests {
         let frame = frame.map(|value| value / norm);
         let chroma = Chroma {
             frames: repeated(frame, 120),
+            side: Vec::new(),
             bass: Vec::new(),
             hop_seconds: 0.02,
         };
@@ -1035,6 +1041,7 @@ mod tests {
         b_bass[11] = 1.0;
         let chroma = Chroma {
             frames: frames.clone(),
+            side: Vec::new(),
             bass: vec![b_bass; 100],
             hop_seconds: 0.02,
         };
@@ -1045,6 +1052,7 @@ mod tests {
         g_bass[8] = 1.0;
         let chroma = Chroma {
             frames,
+            side: Vec::new(),
             bass: vec![g_bass; 100],
             hop_seconds: 0.02,
         };
@@ -1075,6 +1083,7 @@ mod tests {
         frames.extend(vec![c; 10]);
         let chroma = Chroma {
             frames,
+            side: Vec::new(),
             bass: Vec::new(),
             hop_seconds: 0.02,
         };
@@ -1089,6 +1098,7 @@ mod tests {
     fn chroma_of(frames: Vec<[f32; 12]>, hop_seconds: f32) -> Chroma {
         Chroma {
             frames,
+            side: Vec::new(),
             bass: Vec::new(),
             hop_seconds,
         }

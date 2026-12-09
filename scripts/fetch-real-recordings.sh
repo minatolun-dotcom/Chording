@@ -106,6 +106,25 @@ done <<'EOF'
 63-rush|search:Ayra Starr Rush official video
 64-water|search:Tyla Water official music video
 65-last-last|search:Burna Boy Last Last official music video
+66-kill-bill|search:SZA Kill Bill official audio
+67-save-your-tears|search:The Weeknd Save Your Tears official audio
+68-paint-the-town-red|search:Doja Cat Paint The Town Red official video
+69-bad-habit|search:Steve Lacy Bad Habit official video
+70-titi-me-pregunto|search:Bad Bunny Titi Me Pregunto official video
+71-provenza|search:Karol G Provenza official video
+72-despecha|search:Rosalia Despecha official video
+73-ella-baila-sola|search:Eslabon Armado Peso Pluma Ella Baila Sola official video
+74-bzrp-53|search:Shakira Bizarrap Music Sessions 53 official video
+75-snooze|search:SZA Snooze official audio
+76-cuff-it|search:Beyonce CUFF IT official audio
+77-unholy|search:Sam Smith Unholy official video
+78-me-porto-bonito|search:Bad Bunny Me Porto Bonito official video
+79-ojitos-lindos|search:Bad Bunny Ojitos Lindos official video
+80-pepas|search:Farruko Pepas official video
+81-todo-de-ti|search:Rauw Alejandro Todo de Ti official video
+82-somebody-that-i-used-to-know|search:Gotye Somebody That I Used To Know official video
+83-toxic|search:Britney Spears Toxic official video
+84-cheap-thrills|search:Sia Cheap Thrills official video
 EOF
 
 echo

@@ -85,8 +85,14 @@ pub fn refine_key(
     let Some(bpm) = bpm else {
         return (label.to_string(), confidence);
     };
+    // The key is a property of the whole mix, not of the wide instruments, so
+    // the side-channel vocal discount is left out of this pass.
+    let mono_only = Chroma {
+        side: Vec::new(),
+        ..chroma.clone()
+    };
     let segments =
-        chords::detect_with_grid_key(chroma, complexity, bpm, bar_phase.unwrap_or(0.0), None);
+        chords::detect_with_grid_key(&mono_only, complexity, bpm, bar_phase.unwrap_or(0.0), None);
     let opening_key = segments
         .iter()
         .find(|segment| segment.end - segment.start >= 5.0 && segment.start < duration * 0.25)
@@ -254,7 +260,26 @@ pub fn refine_key(
     // tiny low-band values are noise, not a minor third. Only read the bass
     // when it carries real energy, and otherwise trust the full chroma.
     let low_is_clear = low_minor.max(low_major) >= 0.02;
-    let minor = if relative_minor_ending || relative_minor_tonic || minor_tonic_from_opening {
+    // A sparse loop can keep its tonic chord quiet enough that both the bass
+    // and the averaged chroma prefer the parallel major (an Fm i-iv-VI vamp
+    // reads F major). The chords still spell the mode: a minor key builds
+    // chords on its minor third and its minor sixth (the iv and VI of
+    // i-iv-VI), while the major third is no louder than the minor third.
+    // Requiring both degrees to carry real time keeps a borrowed bIII in a
+    // genuinely major song from flipping it.
+    let minor_from_chord_degrees = !base.minor
+        && confidence < 0.95
+        && minor_chord_degrees(
+            root_seconds[(root + 3) % 12] / chorded_seconds.max(f32::EPSILON),
+            root_seconds[(root + 8) % 12] / chorded_seconds.max(f32::EPSILON),
+            full_minor,
+            full_major,
+        );
+    let minor = if relative_minor_ending
+        || relative_minor_tonic
+        || minor_tonic_from_opening
+        || minor_from_chord_degrees
+    {
         true
     } else if root == base.root
         && let Some(chord) = opening_chord
@@ -276,6 +301,25 @@ pub fn refine_key(
     let suffix = if minor { "m" } else { "" };
     let key = format!("{}{suffix}", ROOTS[root]);
     (key, confidence.max(0.7))
+}
+
+/// Whether a song's chords spell a minor tonic that the chroma read as major.
+///
+/// Both minor-key degrees (b3 and b6) have to be real chords, not one passing
+/// borrowed chord, and the major third can be at most half again as loud as
+/// the minor third in the average chroma. Together they describe a i-iv-VI
+/// loop whose tonic triad is too quiet to win the scale correlation on its own.
+fn minor_chord_degrees(
+    minor_third_share: f32,
+    minor_sixth_share: f32,
+    full_minor: f32,
+    full_major: f32,
+) -> bool {
+    const MIN_DEGREE_SHARE: f32 = 0.025;
+    const MAX_MAJOR_THIRD_ADVANTAGE: f32 = 1.5;
+    minor_third_share >= MIN_DEGREE_SHARE
+        && minor_sixth_share >= MIN_DEGREE_SHARE
+        && full_major < full_minor * MAX_MAJOR_THIRD_ADVANTAGE
 }
 
 fn average_chroma(frames: &[[f32; 12]]) -> [f32; 12] {
@@ -321,4 +365,26 @@ pub fn detect_with_confidence(chroma: &Chroma) -> Option<(String, f32)> {
         }
     }
     best
+}
+
+#[cfg(test)]
+mod tests {
+    use super::minor_chord_degrees;
+
+    #[test]
+    fn a_minor_loop_with_both_minor_degrees_is_minor() {
+        // F as the tonic, with Ab (b3) and Db (b6) chords and a weak major
+        // third: an Fm i-iv-VI vamp.
+        assert!(minor_chord_degrees(0.04, 0.04, 0.15, 0.20));
+    }
+
+    #[test]
+    fn one_borrowed_minor_degree_does_not_flip_a_major_song() {
+        assert!(!minor_chord_degrees(0.01, 0.09, 0.10, 0.30));
+    }
+
+    #[test]
+    fn a_loud_major_third_keeps_the_major_reading() {
+        assert!(!minor_chord_degrees(0.04, 0.04, 0.10, 0.35));
+    }
 }

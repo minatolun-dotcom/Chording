@@ -16,6 +16,10 @@ pub const TARGET_SAMPLE_RATE: u32 = 44_100;
 #[derive(Debug, Clone)]
 pub struct Audio {
     pub samples: Vec<f32>,
+    /// The stereo side channel `(L - R) / 2` when the source has one. Centre
+    /// panned content cancels here, which isolates a lead vocal for discounting
+    /// without a separation model. Empty for mono and synthetic test audio.
+    pub side: Vec<f32>,
     pub sample_rate: u32,
     pub duration: f32,
 }
@@ -51,6 +55,7 @@ pub fn from_pcm(samples: Vec<f32>, sample_rate: u32) -> Audio {
     };
     Audio {
         samples,
+        side: Vec::new(),
         sample_rate,
         duration,
     }
@@ -79,6 +84,8 @@ pub fn decode(path: &Path) -> Result<Audio, AudioError> {
         symphonia::default::get_codecs().make(&track.codec_params, &DecoderOptions::default())?;
 
     let mut mono = Vec::<f32>::new();
+    let mut side = Vec::<f32>::new();
+    let mut has_side = true;
     loop {
         let packet = match probed.format.next_packet() {
             Ok(packet) => packet,
@@ -107,11 +114,21 @@ pub fn decode(path: &Path) -> Result<Audio, AudioError> {
                 sum += plane[frame];
             }
             mono.push(sum / planes.len() as f32);
+            if planes.len() >= 2 {
+                side.push((planes[0][frame] - planes[1][frame]) * 0.5);
+            }
+        }
+        if planes.len() < 2 {
+            has_side = false;
         }
     }
 
     let samples = resample(&mono, sample_rate, TARGET_SAMPLE_RATE);
-    Ok(from_pcm(samples, TARGET_SAMPLE_RATE))
+    let mut audio = from_pcm(samples, TARGET_SAMPLE_RATE);
+    if has_side {
+        audio.side = resample(&side, sample_rate, TARGET_SAMPLE_RATE);
+    }
+    Ok(audio)
 }
 
 fn resample(input: &[f32], from_rate: u32, to_rate: u32) -> Vec<f32> {

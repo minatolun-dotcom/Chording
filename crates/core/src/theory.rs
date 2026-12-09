@@ -209,7 +209,9 @@ pub struct ChordSegment {
 ///     song no longer reports 104.
 /// 12: an ending on a sustained non-tonic chord decides the tonic when the
 ///     chroma and the opening chord were captured by a long intro.
-pub const ANALYSIS_REVISION: u32 = 12;
+/// 13: the fast-tempo check accepts 85-100 BPM readings, so a song counted at
+///     two thirds of its beat (Kill Bill at 59) reports the beat (89).
+pub const ANALYSIS_REVISION: u32 = 13;
 
 /// The complete result of analysing one audio file.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

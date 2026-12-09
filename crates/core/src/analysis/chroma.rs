@@ -29,10 +29,61 @@ const BASS_MAX_FREQUENCY: f32 = 250.0;
 #[derive(Debug, Clone)]
 pub struct Chroma {
     pub frames: Vec<[f32; 12]>,
+    /// Harmonic profile of the side channel (L - R). Centre-panned lead vocals
+    /// cancel here, so it can tell a sung third from an instrument's. Empty
+    /// for mono sources and synthetic test audio.
+    pub side: Vec<[f32; 12]>,
     /// Low-band profile from the same frames, used to tell a chord from its
     /// relative major/minor. Empty when only harmonic chroma was supplied.
     pub bass: Vec<[f32; 12]>,
     pub hop_seconds: f32,
+}
+
+impl Chroma {
+    /// Frame used to score chord quality, with a sung third discounted.
+    ///
+    /// A lead vocal is centre panned, so it cancels in the side channel while
+    /// the instruments do not. When a pitch class is loud in the centre but
+    /// missing from the side, and it would act as the third of a triad whose
+    /// root is sounding, it is likely a held melody note rather than the chord
+    /// tone. Discounting it stops a ringing vocal from turning a major or
+    /// power chord into a minor one. The root and fifth are left alone: the
+    /// melody covering those does not change the chord's quality.
+    pub fn chord_frame(&self, index: usize) -> [f32; 12] {
+        let mut frame = self.frames[index];
+        if self.side.len() != self.frames.len() {
+            return frame;
+        }
+        let Some(side) = self.side.get(index) else {
+            return frame;
+        };
+        let mono_max = frame.iter().copied().fold(0.0f32, f32::max);
+        let side_max = side.iter().copied().fold(0.0f32, f32::max);
+        if mono_max <= 0.0 || side_max <= 1e-6 {
+            return frame;
+        }
+        let mut discounted = false;
+        for root in 0..12 {
+            if frame[root] < mono_max * 0.30 {
+                continue;
+            }
+            for third in [(root + 3) % 12, (root + 4) % 12] {
+                if frame[third] >= mono_max * 0.20 && side[third] < side_max * 0.10 {
+                    frame[third] *= 0.4;
+                    discounted = true;
+                }
+            }
+        }
+        if discounted {
+            let norm = frame.iter().map(|value| value * value).sum::<f32>().sqrt();
+            if norm > 0.0 {
+                for value in &mut frame {
+                    *value /= norm;
+                }
+            }
+        }
+        frame
+    }
 }
 
 /// Compute a harmonic pitch class profile by picking spectral peaks.
@@ -55,18 +106,52 @@ pub fn compute(audio: &Audio) -> Chroma {
         })
         .collect();
 
-    let mut frames = Vec::new();
-    let mut bass_frames = Vec::new();
+    let frames = harmonic_frames(&audio.samples, audio.sample_rate, fft.as_ref(), &window);
+    // The side signal is only consulted for chord quality; key, tempo, and the
+    // bass profile stay on the mono downmix, which keeps the centred kick and
+    // bass that the side channel cancels.
+    let side = if audio.side.len() == audio.samples.len() {
+        harmonic_frames(&audio.side, audio.sample_rate, fft.as_ref(), &window)
+    } else {
+        Vec::new()
+    };
+
     // Bass notes change at a fraction of the frame rate; a longer window every
     // fourth hop keeps the low band accurate without paying for it 43 times a
     // second.
     let bass_hop = HOP_SIZE * 4;
     let mut last_bass = [0.0f32; 12];
+    let mut bass_frames = Vec::with_capacity(frames.len());
+    for index in 0..frames.len() {
+        let start = index * HOP_SIZE;
+        if start % bass_hop == 0 {
+            last_bass = bass_chroma(audio, start, &bass_window, bass_fft.as_ref());
+        }
+        bass_frames.push(last_bass);
+    }
+
+    Chroma {
+        frames,
+        side,
+        bass: bass_frames,
+        hop_seconds: HOP_SIZE as f32 / audio.sample_rate.max(1) as f32,
+    }
+}
+
+/// Peak-picked pitch class profile for one signal.
+fn harmonic_frames(
+    signal: &[f32],
+    sample_rate: u32,
+    fft: &dyn rustfft::Fft<f32>,
+    window: &[f32],
+) -> Vec<[f32; 12]> {
+    let mut frames = Vec::new();
+    let mut buffer: Vec<Complex<f32>> = vec![Complex::new(0.0, 0.0); FFT_SIZE];
     let mut start = 0;
-    while start + FFT_SIZE <= audio.samples.len() {
-        let mut buffer: Vec<Complex<f32>> = (0..FFT_SIZE)
-            .map(|i| Complex::new(audio.samples[start + i] * window[i], 0.0))
-            .collect();
+    while start + FFT_SIZE <= signal.len() {
+        for (i, slot) in buffer.iter_mut().enumerate() {
+            *slot = Complex::new(signal[start + i] * window[i], 0.0);
+        }
         fft.process(&mut buffer);
 
         // Compress before comparing peaks: a loud fundamental would otherwise
@@ -80,7 +165,7 @@ pub fn compute(audio: &Audio) -> Chroma {
 
         let mut bins = [0.0f32; 12];
         for k in 1..magnitudes.len().saturating_sub(1) {
-            let frequency = k as f32 * audio.sample_rate as f32 / FFT_SIZE as f32;
+            let frequency = k as f32 * sample_rate as f32 / FFT_SIZE as f32;
             if !(MIN_FREQUENCY..=MAX_FREQUENCY).contains(&frequency) {
                 continue;
             }
@@ -107,18 +192,9 @@ pub fn compute(audio: &Audio) -> Chroma {
             }
         }
         frames.push(bins);
-        if start % bass_hop == 0 {
-            last_bass = bass_chroma(audio, start, &bass_window, bass_fft.as_ref());
-        }
-        bass_frames.push(last_bass);
         start += HOP_SIZE;
     }
-
-    Chroma {
-        frames,
-        bass: bass_frames,
-        hop_seconds: HOP_SIZE as f32 / audio.sample_rate.max(1) as f32,
-    }
+    frames
 }
 
 /// Low-band pitch classes for one frame: peak-picked like the harmonic chroma,

@@ -38,7 +38,10 @@ const SLOWER_PEAK_STRENGTH: f32 = 0.9;
 /// the range where that reading is plausible (a 79 BPM ballad is not a 53 BPM
 /// one); the faster candidate must still carry most of the raw periodicity.
 const FAST_CHECK_BELOW_BPM: f32 = 90.0;
-const FAST_CANDIDATE_MIN_BPM: f32 = 100.0;
+/// The faster reading only has to be plausible, not already fast: a 59 BPM
+/// half-note triplet belongs to an 89 BPM beat, and the old 100 BPM floor
+/// excluded exactly that correction (Kill Bill).
+const FAST_CANDIDATE_MIN_BPM: f32 = 85.0;
 const FAST_CANDIDATE_MAX_BPM: f32 = 140.0;
 const FAST_PEAK_STRENGTH: f32 = 0.75;
 /// A 6/8 pulse can be read a fourth too fast: the felt beat is three eighths,

@@ -23,6 +23,42 @@ fn c_sine_peaks_in_chroma_bin_zero() {
 }
 
 #[test]
+fn a_centred_vocal_third_is_discounted_but_a_wide_one_is_not() {
+    let mut mono = [0.0f32; 12];
+    mono[0] = 1.0; // C
+    mono[4] = 0.70; // E, the suspected vocal
+    mono[7] = 0.80; // G
+    let mut side = [0.0f32; 12];
+    side[0] = 1.0;
+    side[7] = 0.80;
+    let chroma = Chroma {
+        frames: vec![mono],
+        side: vec![side],
+        bass: Vec::new(),
+        hop_seconds: 0.02,
+    };
+    assert!(
+        chroma.chord_frame(0)[4] < 0.25,
+        "the centred third should be discounted"
+    );
+
+    let mut wide = [0.0f32; 12];
+    wide[4] = 0.70;
+    wide[0] = 0.90;
+    wide[7] = 0.80;
+    let chroma = Chroma {
+        frames: vec![mono],
+        side: vec![wide],
+        bass: Vec::new(),
+        hop_seconds: 0.02,
+    };
+    assert!(
+        chroma.chord_frame(0)[4] > 0.5,
+        "an instrumental third must survive"
+    );
+}
+
+#[test]
 fn silence_is_all_zero() {
     let chroma = compute(&from_pcm(vec![0.0; 44_100], 44_100));
     assert!(
