@@ -160,8 +160,8 @@ cargo test -p chordai-core --test real_world -- --ignored --nocapture
 The audio is not checked in. Tempo passes at half or double time; key must
 match. Set `CHORDAI_REAL_DIR` to use recordings from another folder.
 
-Cross-genre, cross-era catalog (74 real recordings from 1961 to 2023; key is
-advisory, chord coverage is gated):
+Cross-genre, cross-era catalog (124 real recordings from 1942 to 2024,
+including Christmas and Gospel; key is advisory, chord coverage is gated):
 
 ```bash
 cargo test -p chordai-core --release --test genres -- --ignored --nocapture

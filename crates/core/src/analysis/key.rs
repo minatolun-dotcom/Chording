@@ -133,6 +133,7 @@ pub fn refine_key(
     // and occupies a real share of the song, trust it over a borderline
     // correlation. A minor chord that only appears later is left alone.
     let mut minor_tonic_from_opening = false;
+    let mut opening_minor_root = None;
     if confidence < 0.85
         && root == base.root
         && let Some(first) = segments.first()
@@ -144,6 +145,7 @@ pub fn refine_key(
         && root_seconds[chord.root] >= chorded_seconds * 0.20
     {
         root = chord.root;
+        opening_minor_root = Some(chord.root);
         minor_tonic_from_opening = true;
     }
 
@@ -209,7 +211,7 @@ pub fn refine_key(
     // minor. Requiring a real share of the outro keeps a single stray chord
     // from flipping an otherwise major song.
     let mut relative_minor_tonic = false;
-    if !base.minor && chorded_seconds > 0.0 {
+    if !chroma_is_sure && !base.minor && chorded_seconds > 0.0 {
         let tail_start = duration * 0.90;
         let mut tail_seconds = [0.0f32; 12];
         let mut tail_total = 0.0f32;
@@ -269,6 +271,7 @@ pub fn refine_key(
     // genuinely major song from flipping it.
     let minor_from_chord_degrees = !base.minor
         && confidence < 0.95
+        && minor_share >= 0.45
         && minor_chord_degrees(
             root_seconds[(root + 3) % 12] / chorded_seconds.max(f32::EPSILON),
             root_seconds[(root + 8) % 12] / chorded_seconds.max(f32::EPSILON),
@@ -277,18 +280,23 @@ pub fn refine_key(
         );
     let minor = if relative_minor_ending
         || relative_minor_tonic
-        || minor_tonic_from_opening
+        || (minor_tonic_from_opening && opening_minor_root == Some(root))
         || minor_from_chord_degrees
     {
         true
     } else if root == base.root
         && let Some(chord) = opening_chord
         && chord.root == base.root
+        && full_major <= full_minor * 1.20
     {
         // The song opens on its tonic: the sustained opening chord is the
-        // cleanest statement of its quality.
+        // cleanest statement of its quality. Do not let a mislabelled minor
+        // opening chord overrule a chroma that clearly hears the major third.
         chord.minor
-    } else if low_is_clear && (low_minor > low_major * 1.08 || minor_share > 0.60) {
+    } else if low_is_clear
+        && (low_minor > low_major * 1.08 || minor_share > 0.60)
+        && full_major <= full_minor * 1.15
+    {
         true
     } else if low_is_clear && (low_major > low_minor * 1.08 || minor_share < 0.40) {
         false

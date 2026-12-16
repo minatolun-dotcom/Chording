@@ -35,11 +35,20 @@ while IFS='|' read -r name source; do
         url="https://www.youtube.com/watch?v=$source"
     fi
     echo "fetching $name"
-    yt-dlp --no-playlist \
+    attempt=1
+    until yt-dlp --no-playlist --retries 5 --extractor-retries 3 \
         -f 'bestaudio[ext=m4a]/bestaudio' \
         -x --audio-format m4a \
         -o "$dest/$name.%(ext)s" \
-        "$url"
+        "$url"; do
+        if [ "$attempt" -ge 3 ]; then
+            echo "failed $name after $attempt attempts" >&2
+            exit 1
+        fi
+        attempt=$((attempt + 1))
+        echo "retrying $name (attempt $attempt)"
+        sleep 3
+    done
 done <<'EOF'
 01-10000-reasons|XtwIT8JjddM
 02-holy-forever|IkHgxKemCRk
@@ -125,6 +134,56 @@ done <<'EOF'
 82-somebody-that-i-used-to-know|search:Gotye Somebody That I Used To Know official video
 83-toxic|search:Britney Spears Toxic official video
 84-cheap-thrills|search:Sia Cheap Thrills official video
+85-all-i-want-for-christmas-is-you|search:Mariah Carey All I Want For Christmas Is You official audio
+86-last-christmas|search:Wham Last Christmas official audio
+87-rockin-around-the-christmas-tree|search:Brenda Lee Rockin Around The Christmas Tree official audio
+88-jingle-bell-rock|search:Bobby Helms Jingle Bell Rock official audio
+89-feliz-navidad|search:Jose Feliciano Feliz Navidad official audio
+90-its-the-most-wonderful-time-of-the-year|search:Andy Williams It's The Most Wonderful Time Of The Year official audio
+91-the-christmas-song|search:Nat King Cole The Christmas Song official audio
+92-white-christmas|search:Bing Crosby White Christmas official audio
+93-let-it-snow|search:Dean Martin Let It Snow official audio
+94-its-beginning-to-look-a-lot-like-christmas|search:Michael Buble It's Beginning To Look A Lot Like Christmas official audio
+95-happy-xmas-war-is-over|search:John Lennon Happy Xmas War Is Over official audio
+96-do-they-know-its-christmas|search:Band Aid Do They Know It's Christmas official audio
+97-wonderful-christmastime|search:Paul McCartney Wonderful Christmastime official audio
+98-santa-tell-me|search:Ariana Grande Santa Tell Me official audio
+99-underneath-the-tree|search:Kelly Clarkson Underneath The Tree official audio
+100-holly-jolly-christmas|search:Michael Buble Holly Jolly Christmas official audio
+101-silent-night|search:Mariah Carey Silent Night official audio
+102-o-holy-night|search:Josh Groban O Holy Night official audio
+103-joy-to-the-world|search:Mariah Carey Joy To The World official audio
+104-hark-the-herald-angels-sing|search:Pentatonix Hark The Herald Angels Sing official audio
+105-o-come-all-ye-faithful|search:Pentatonix O Come All Ye Faithful official audio
+106-little-drummer-boy|search:Pentatonix Little Drummer Boy official audio
+107-away-in-a-manger|search:Pentatonix Away In A Manger official audio
+108-sleigh-ride|search:The Ronettes Sleigh Ride official audio
+109-santa-claus-is-coming-to-town|search:Bruce Springsteen Santa Claus Is Comin To Town official audio
+110-amazing-grace-my-chains-are-gone|search:Chris Tomlin Amazing Grace My Chains Are Gone official
+111-how-great-thou-art|search:Carrie Underwood How Great Thou Art official
+112-blessed-assurance|search:Alan Jackson Blessed Assurance official audio
+113-it-is-well|search:Bethel Music It Is Well official
+114-great-is-thy-faithfulness|search:Chris Rice Great Is Thy Faithfulness official
+115-holy-holy-holy|search:Audrey Assad Holy Holy Holy official
+116-come-thou-fount-of-every-blessing|search:Kings Kaleidoscope Come Thou Fount official
+117-be-thou-my-vision|search:Audrey Assad Be Thou My Vision official
+118-the-old-rugged-cross|search:Alan Jackson The Old Rugged Cross official
+119-because-he-lives|search:Gaither Vocal Band Because He Lives official
+120-ill-fly-away|search:Alison Krauss Gillian Welch I'll Fly Away official
+121-swing-low-sweet-chariot|search:Mahalia Jackson Swing Low Sweet Chariot official audio
+122-down-to-the-river-to-pray|search:Alison Krauss Down To The River To Pray official audio
+123-precious-lord-take-my-hand|search:Elvis Presley Precious Lord Take My Hand official audio
+124-his-eye-is-on-the-sparrow|search:Whitney Houston His Eye Is On The Sparrow official audio
+125-victory-in-jesus|search:Alan Jackson Victory In Jesus official
+126-in-the-garden|search:Alan Jackson In The Garden official
+127-take-me-to-the-king|search:Tamela Mann Take Me To The King official audio
+128-break-every-chain|search:Tasha Cobbs Break Every Chain official
+129-never-would-have-made-it|search:Marvin Sapp Never Would Have Made It official
+130-jireh|search:Maverick City Music Jireh official
+131-graves-into-gardens|search:Elevation Worship Graves Into Gardens official
+132-good-good-father|search:Chris Tomlin Good Good Father official
+133-oceans|search:Hillsong United Oceans official
+134-reckless-love|search:Bethel Music Reckless Love official
 EOF
 
 echo
