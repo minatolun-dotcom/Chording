@@ -23,9 +23,10 @@ behaviour. Nothing from it is loaded at runtime.
 - URL import: direct audio URLs, YouTube, and SoundCloud
 - Local and downloaded audio in MP3, M4A/AAC, WAV, FLAC, OGG and AIFF
 - Android file picker (SAF) and a desktop file picker
-- A guitar tuner: the complete [open-guitar-tuner](https://github.com/brings-me-my-scarves-and-water/open-guitar-tuner)
+- A tuner: the complete [open-guitar-tuner](https://github.com/brings-me-my-scarves-and-water/open-guitar-tuner)
   web app (UI, design, functions and YIN pitch detector) runs in the tuner
-  page. On Android it is hosted in a WebView; in a browser it runs from
+  page, with added instrument and tuning choices for guitar, bass, ukulele and
+  violin. On Android it is hosted in a WebView; in a browser it runs from
   `web/tuner/` with `python3 scripts/serve-tuner-web.py`
 - A persistent library (`library.json`, `audio/`, `analyses/`)
 - A dark navy / cream mobile UI modelled on Chordai: bottom tabs, a waveform
@@ -49,11 +50,12 @@ The app is designed as a phone app first:
   guitar diagrams below the timeline share one baseline and show the previous,
   current and next chord as playback moves.
 - **Tuner** - the open-guitar-tuner web app: a case-green readout, a ±50 cent
-  meter with a ±5 cent target band, six string rows and Auto / Start tuning
-  controls. On Android it runs in a WebView over the tuner page area, above
-  the native bottom navigation. The microphone is opened only while tuning,
-  and Android's RECORD_AUDIO permission is requested the first time it is
-  needed.
+  meter with a ±5 cent target band, string rows and Auto / Start tuning
+  controls. A pill in the top bar opens the instrument and tuning sheet with
+  Guitar, Bass, Ukulele and Violin presets, and the last choice is remembered.
+  On Android it runs in a WebView over the tuner page area, above the native
+  bottom navigation. The microphone is opened only while tuning, and Android's
+  RECORD_AUDIO permission is requested the first time it is needed.
 
 Navigation is a bottom bar with an active pill. The bar is hidden on the song
 screen, which uses a back arrow and a Re-analyse action instead. The Android

@@ -11,7 +11,6 @@ HTTPS on a non-localhost address.
 The app lives in web/tuner/ and is a copy of open-guitar-tuner (MIT licence).
 """
 
-import hashlib
 import http.server
 import os
 from pathlib import Path
@@ -34,24 +33,22 @@ CONTENT_TYPES = {
     ".txt": "text/plain; charset=utf-8",
 }
 
-SHELL_FILES = [
-    "index.html",
-    "style.css",
-    "tuner.js",
-    "notes.js",
-    "utils.js",
-    "pitch-worklet.js",
-    "manifest.webmanifest",
-]
-
-
-def build_id() -> str:
-    digest = hashlib.sha256()
-    for name in SHELL_FILES:
-        path = PUBLIC / name
-        if path.exists():
-            digest.update(path.read_bytes())
-    return digest.hexdigest()[:12]
+# The upstream app registers sw.js for offline use. On localhost that cache
+# hides edited files from the browser, so the test server replaces sw.js with a
+# worker that clears all caches, unregisters itself and reloads open pages.
+# Android does not bundle sw.js, and the deployed web app keeps the real one.
+REMOVE_CACHE_SW = """\
+self.addEventListener('install', () => self.skipWaiting());
+self.addEventListener('activate', (event) => {
+  event.waitUntil((async () => {
+    const keys = await caches.keys();
+    await Promise.all(keys.map((key) => caches.delete(key)));
+    await self.registration.unregister();
+    const windows = await self.clients.matchAll({ type: 'window' });
+    await Promise.all(windows.map((client) => client.navigate(client.url).catch(() => {})));
+  })());
+});
+"""
 
 
 class Handler(http.server.SimpleHTTPRequestHandler):
@@ -67,10 +64,7 @@ class Handler(http.server.SimpleHTTPRequestHandler):
     def do_GET(self):
         route = self.path.split("?", 1)[0]
         if route == "/sw.js":
-            # Stamp the cache name like deploy.sh does, so a content change
-            # makes a new offline cache instead of serving the old files.
-            body = (PUBLIC / "sw.js").read_text().replace("__BUILD_ID__", build_id())
-            data = body.encode()
+            data = REMOVE_CACHE_SW.encode()
             self.send_response(200)
             self.send_header("Content-Type", CONTENT_TYPES[".js"])
             self.send_header("Content-Length", str(len(data)))

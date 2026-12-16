@@ -23,7 +23,11 @@
 <div class="app" id="app" data-state="idle">
 
   <header class="topbar">
-    <h1 class="wordmark">Guitar Tuner</h1>
+    <h1 class="sr-only">Guitar Tuner</h1>
+    <button class="preset-pill" id="presetBtn" type="button" aria-haspopup="dialog" aria-controls="presetSheet" aria-expanded="false">
+      <span class="preset-pill-text" id="presetLabel">Guitar · Standard</span>
+      <svg class="preset-pill-chevron" viewBox="0 0 12 8" aria-hidden="true"><path d="M1 1.5 6 6.5 11 1.5"/></svg>
+    </button>
     <p class="status" id="status" role="status" aria-live="polite">Ready</p>
   </header>
 
@@ -84,6 +88,22 @@
       Start tuning
     </button>
   </footer>
+
+  <!-- ── Instrument and tuning picker ────────────────────────────────── -->
+  <div class="sheet-backdrop" id="sheetBackdrop" hidden>
+    <section class="sheet" id="presetSheet" role="dialog" aria-modal="true" aria-labelledby="sheetTitle">
+      <div class="sheet-head">
+        <h2 class="sheet-title" id="sheetTitle">Instrument &amp; tuning</h2>
+        <button class="sheet-close" id="sheetClose" type="button">Done</button>
+      </div>
+      <div class="sheet-body">
+        <h3 class="sheet-group">Instrument</h3>
+        <div class="choices choices-instruments" id="instrumentChoices"></div>
+        <h3 class="sheet-group">Tuning</h3>
+        <div class="choices choices-tunings" id="tuningChoices"></div>
+      </div>
+    </section>
+  </div>
 
   <!-- ── Blocking messages ───────────────────────────────────────────── -->
   <div class="notice" id="notice" hidden>

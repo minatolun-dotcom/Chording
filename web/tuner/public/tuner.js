@@ -9,7 +9,9 @@
  */
 
 import {
-  STRINGS,
+  INSTRUMENTS,
+  instrumentById,
+  tuningById,
   IN_TUNE_CENTS,
   METER_RANGE_CENTS,
   centsBetween,
@@ -42,13 +44,8 @@ const PX_PER_CENT = METER.halfSpan / METER_RANGE_CENTS;
 /** Wire geometry for the string rows. */
 const WIRE = { width: 300, midY: 14, cycles: 3, points: 48, maxAmplitude: 5.5 };
 
-/**
- * String gauges in inches, from a standard light set (.010–.046). They set the
- * drawn line weights, so the six strings read as six different strings.
- * The bottom three are wound; the rest are plain steel.
- */
-const GAUGES = { E4: 0.010, B3: 0.013, G3: 0.017, D3: 0.026, A2: 0.036, E2: 0.046 };
-const WOUND = new Set(['D3', 'A2', 'E2']);
+/** Saved so the chosen instrument and tuning survive reopening the tuner page. */
+const STORAGE_KEY = 'chording-tuner-selection';
 
 const TAU = Math.PI * 2;
 const prefersReducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
@@ -74,6 +71,12 @@ const dom = {
   strings: $('strings'),
   autoBtn: $('autoBtn'),
   powerBtn: $('powerBtn'),
+  presetBtn: $('presetBtn'),
+  presetLabel: $('presetLabel'),
+  sheetBackdrop: $('sheetBackdrop'),
+  sheetClose: $('sheetClose'),
+  instrumentChoices: $('instrumentChoices'),
+  tuningChoices: $('tuningChoices'),
   notice: $('notice'),
   noticeTitle: $('noticeTitle'),
   noticeBody: $('noticeBody'),
@@ -87,10 +90,15 @@ const SVG_NS = 'http://www.w3.org/2000/svg';
 
 const state = {
   running: false,
+  instrument: INSTRUMENTS[0],
+  tuning: INSTRUMENTS[0].tunings[0],
+  strings: INSTRUMENTS[0].tunings[0].strings,
+  /** Last tuning chosen for each instrument, so switching back restores it. */
+  tuningsByInstrument: {},
   /** null means auto-detect; otherwise the string the user pinned. */
   pinned: null,
   /** The string currently being displayed. */
-  active: STRINGS[0],
+  active: INSTRUMENTS[0].tunings[0].strings[0],
   smoothedCents: 0,
   detectedHz: null,
   lastValidAt: 0,
@@ -176,13 +184,14 @@ function wirePath(amplitude, phase) {
 }
 
 function buildStrings() {
+  dom.strings.textContent = '';
   const frag = document.createDocumentFragment();
 
   // Thinnest string on top, matching how a guitar looks held in playing
   // position — the low E is the one nearest you.
-  for (const string of [...STRINGS].reverse()) {
-    const gauge = GAUGES[string.id];
-    const strokeWidth = 1 + (gauge - 0.010) * 62;
+  for (const string of [...state.strings].reverse()) {
+    const gauge = string.gauge;
+    const strokeWidth = Math.max(1, 1 + (gauge - 0.010) * 62);
 
     const button = document.createElement('button');
     button.type = 'button';
@@ -220,7 +229,7 @@ function buildStrings() {
     wire.setAttribute('vector-effect', 'non-scaling-stroke');
     svg.appendChild(wire);
 
-    if (WOUND.has(string.id)) {
+    if (string.wound) {
       const winding = document.createElementNS(SVG_NS, 'path');
       winding.setAttribute('class', 'winding');
       winding.setAttribute('d', wirePath(0, 0));
@@ -343,6 +352,11 @@ async function start() {
     numberOfInputs: 1,
     numberOfOutputs: 1,
     outputChannelCount: [1],
+    processorOptions: {
+      fmin: state.instrument.fmin,
+      fmax: state.instrument.fmax,
+      highpassHz: state.instrument.highpassHz,
+    },
   });
 
   // The worklet emits silence, but it still has to be connected to the
@@ -635,7 +649,7 @@ function onDetection({ frequency, clarity }) {
     target = state.pinned;
     cents = centsBetween(hz, target.frequency);
   } else {
-    const match = nearestString(hz);
+    const match = nearestString(hz, state.strings);
     if (!match) return; // Not near any string — another instrument, or noise.
     target = match.string;
     cents = match.cents;
@@ -803,7 +817,161 @@ function setStatus(text) {
   set('status', dom.status, 'textContent', text);
 }
 
+/* ── Instrument and tuning picker ─────────────────────────────────────── */
+
+function renderPreset() {
+  dom.presetLabel.textContent = `${state.instrument.name} · ${state.tuning.name}`;
+}
+
+function makeChoice(label, detail, selected, onPick) {
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.className = 'choice';
+  button.setAttribute('aria-pressed', String(selected));
+
+  const name = document.createElement('span');
+  name.textContent = label;
+  button.appendChild(name);
+
+  if (detail) {
+    const small = document.createElement('small');
+    small.textContent = detail;
+    button.appendChild(small);
+  }
+
+  button.addEventListener('click', onPick);
+  return button;
+}
+
+function renderChoices() {
+  const instruments = document.createDocumentFragment();
+  for (const instrument of INSTRUMENTS) {
+    instruments.appendChild(
+      makeChoice(
+        instrument.name,
+        `${instrument.tunings.length} tunings`,
+        instrument.id === state.instrument.id,
+        () => pickInstrument(instrument)
+      )
+    );
+  }
+  dom.instrumentChoices.textContent = '';
+  dom.instrumentChoices.appendChild(instruments);
+
+  const tunings = document.createDocumentFragment();
+  for (const tuning of state.instrument.tunings) {
+    tunings.appendChild(
+      makeChoice(
+        tuning.name,
+        tuning.notesText,
+        tuning.id === state.tuning.id,
+        () => pickTuning(tuning)
+      )
+    );
+  }
+  dom.tuningChoices.textContent = '';
+  dom.tuningChoices.appendChild(tunings);
+}
+
+function applyTuning() {
+  state.strings = state.tuning.strings;
+  state.pinned = null;
+  state.active = state.strings[0];
+  medianHz.reset();
+  centsSmoother.reset();
+  markerSpring.snap(0);
+  state.detectedHz = null;
+  state.lastValidAt = 0;
+
+  // The rows are rebuilt and every painted value starts over.
+  for (const key of Object.keys(painted)) delete painted[key];
+  buildStrings();
+  syncSelectionUi();
+  renderPreset();
+}
+
+async function pickInstrument(instrument) {
+  if (instrument.id === state.instrument.id) return;
+  // A different instrument has a different pitch range, so the worklet is
+  // rebuilt; stop first instead of swapping strings under a running detector.
+  if (state.running) await stop();
+  state.instrument = instrument;
+  state.tuning = tuningById(instrument, state.tuningsByInstrument[instrument.id]);
+  state.tuningsByInstrument[instrument.id] = state.tuning.id;
+  applyTuning();
+  saveSelection();
+  renderChoices();
+}
+
+function pickTuning(tuning) {
+  state.tuning = tuning;
+  state.tuningsByInstrument[state.instrument.id] = tuning.id;
+  applyTuning();
+  saveSelection();
+  renderChoices();
+  closeSheet();
+}
+
+function openSheet() {
+  renderChoices();
+  dom.sheetBackdrop.hidden = false;
+  dom.presetBtn.setAttribute('aria-expanded', 'true');
+  dom.sheetClose.focus({ preventScroll: true });
+}
+
+function closeSheet() {
+  if (dom.sheetBackdrop.hidden) return;
+  dom.sheetBackdrop.hidden = true;
+  dom.presetBtn.setAttribute('aria-expanded', 'false');
+  dom.presetBtn.focus({ preventScroll: true });
+}
+
+function restoreSelection() {
+  let saved;
+  try {
+    saved = JSON.parse(localStorage.getItem(STORAGE_KEY) ?? 'null');
+  } catch {
+    return;
+  }
+  if (!saved || typeof saved !== 'object') return;
+
+  state.tuningsByInstrument =
+    saved.tunings && typeof saved.tunings === 'object' ? { ...saved.tunings } : {};
+  state.instrument = instrumentById(saved.instrument);
+  state.tuning = tuningById(
+    state.instrument,
+    state.tuningsByInstrument[state.instrument.id] ?? saved.tuning
+  );
+  state.strings = state.tuning.strings;
+  state.active = state.strings[0];
+}
+
+function saveSelection() {
+  try {
+    state.tuningsByInstrument[state.instrument.id] = state.tuning.id;
+    localStorage.setItem(
+      STORAGE_KEY,
+      JSON.stringify({
+        instrument: state.instrument.id,
+        tuning: state.tuning.id,
+        tunings: state.tuningsByInstrument,
+      })
+    );
+  } catch {
+    // Storage can be blocked; the tuner still works without remembering.
+  }
+}
+
 /* ── Wiring ───────────────────────────────────────────────────────────── */
+
+dom.presetBtn.addEventListener('click', openSheet);
+dom.sheetClose.addEventListener('click', closeSheet);
+dom.sheetBackdrop.addEventListener('click', (event) => {
+  if (event.target === dom.sheetBackdrop) closeSheet();
+});
+document.addEventListener('keydown', (event) => {
+  if (event.key === 'Escape' && !dom.sheetBackdrop.hidden) closeSheet();
+});
 
 dom.powerBtn.addEventListener('click', () => {
   if (state.running) stop();
@@ -841,6 +1009,8 @@ if ('serviceWorker' in navigator) {
   });
 }
 
+restoreSelection();
+renderPreset();
 buildMeter();
 buildStrings();
 syncSelectionUi();
