@@ -1,6 +1,6 @@
 [package]
 name = "chordai-app"
-version = "0.4.33"
+version = "0.4.34"
 edition = "2024"
 publish = false
 
@@ -60,9 +60,13 @@ target_sdk_version = 35
 [[package.metadata.android.uses_permission]]
 name = "android.permission.INTERNET"
 
-# The tuner listens to the guitar through the microphone.
+# The tuner listens to the guitar through the microphone. The WebView's
+# audio capture also checks MODIFY_AUDIO_SETTINGS (a normal permission).
 [[package.metadata.android.uses_permission]]
 name = "android.permission.RECORD_AUDIO"
+
+[[package.metadata.android.uses_permission]]
+name = "android.permission.MODIFY_AUDIO_SETTINGS"
 
 # Self-updates use PackageInstaller; Android still asks the user to confirm.
 [[package.metadata.android.uses_permission]]

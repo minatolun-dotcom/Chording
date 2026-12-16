@@ -1,22 +1,13 @@
-//! The tuner: a preset pill and Auto switch, the chromatic meter, and the
-//! headstock whose strings, pegs and labels all pick the string to tune.
-
-#[cfg(not(feature = "revert-to-old-design"))]
-use chordai_core::tuner::Reading;
-use eframe::egui;
+//! The tuner.
+//!
+//! The visual direction copies open-guitar-tuner: the inside of a guitar case
+//! with deep green felt, aged nickel for the wire and the type, and brass for
+//! anything active. The six strings along the bottom are drawn at true relative
+//! gauges in the thumb zone. The active string is the meter: it ripples at a
+//! speed that follows the deviation, and it stands straight when in tune.
 
 use crate::app::ChordaiApp;
-
-#[cfg(not(feature = "revert-to-old-design"))]
-use crate::android::MicPermission;
-#[cfg(not(feature = "revert-to-old-design"))]
-use crate::tuner::{frequencies, note_letter, TUNINGS};
-#[cfg(not(feature = "revert-to-old-design"))]
-use crate::ui::theme;
-#[cfg(not(feature = "revert-to-old-design"))]
-use eframe::egui::{
-    Align2, Color32, CornerRadius, Painter, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2,
-};
+use eframe::egui;
 
 pub fn show(app: &mut ChordaiApp, ui: &mut egui::Ui) {
     // The old dial is kept behind a build flag so the redesign can be compared
@@ -24,1029 +15,952 @@ pub fn show(app: &mut ChordaiApp, ui: &mut egui::Ui) {
     #[cfg(feature = "revert-to-old-design")]
     old_design::show_tuner(app, ui);
     #[cfg(not(feature = "revert-to-old-design"))]
-    current(app, ui);
+    modern::show(app, ui);
 }
 
 #[cfg(not(feature = "revert-to-old-design"))]
-fn current(app: &mut ChordaiApp, ui: &mut egui::Ui) {
-    let width = ui.available_width();
-    let scale = (width / 390.0).clamp(0.8, 1.2);
+mod modern {
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
 
-    ui.add_space(app.insets.top as f32 + 10.0);
-    let preset_rect = preset_row(app, ui, scale);
-    ui.add_space(18.0 * scale);
+    use eframe::egui::{
+        self, Align2, Color32, CornerRadius, FontFamily, FontId, Painter, Pos2, Rect, Sense, Shape,
+        Stroke, StrokeKind, Vec2,
+    };
 
-    let reading = app.tuner.reading;
-    let target = app.tuner.target;
-    // A reading left over from another tuning would name the wrong note.
-    let shown = reading.filter(|reading| target.is_none_or(|target| reading.string == target));
+    use crate::android::MicPermission;
+    use crate::app::ChordaiApp;
+    use crate::tuner::{TUNINGS, frequencies, note_letter, note_octave};
+    use crate::ui::theme;
 
-    let meter_height = (ui.available_height() * 0.32).clamp(150.0, 280.0);
-    meter(ui, shown, meter_height, scale);
+    // Case interior, hardware and readout colours.
+    const CASE_DEEP: Color32 = Color32::from_rgb(0x0A, 0x16, 0x18);
+    const CASE_GLOW: Color32 = Color32::from_rgb(0x16, 0x30, 0x2F);
+    const FELT: Color32 = Color32::from_rgb(0x17, 0x38, 0x3A);
+    const FELT_EDGE: Color32 = Color32::from_rgb(0x21, 0x50, 0x4F);
+    const NICKEL: Color32 = Color32::from_rgb(0xC6, 0xD3, 0xD0);
+    const NICKEL_DIM: Color32 = Color32::from_rgb(0x7C, 0x91, 0x8E);
+    const NICKEL_FAINT: Color32 = Color32::from_rgb(0x4A, 0x5F, 0x5E);
+    const BRASS: Color32 = Color32::from_rgb(0xC9, 0xA2, 0x27);
+    const BRASS_BRIGHT: Color32 = Color32::from_rgb(0xE8, 0xC2, 0x4E);
+    const MINT: Color32 = Color32::from_rgb(0x7F, 0xE3, 0xC4);
+    const INK_ON_BRASS: Color32 = Color32::from_rgb(0x16, 0x12, 0x0A);
 
-    ui.add_space(10.0 * scale);
-    mic_banner(app, ui, scale);
-    ui.add_space(6.0 * scale);
+    /// Cents within which a string counts as in tune.
+    const IN_TUNE_CENTS: f32 = 5.0;
+    /// Full-scale deflection of the meter, in cents.
+    const METER_RANGE_CENTS: f32 = 50.0;
+    /// In pinned mode, being further off than this means another string.
+    const WRONG_STRING_CENTS: f32 = 150.0;
+    /// String gauges in inches (standard light set), low to high. They set the
+    /// drawn line weights so the six strings read as six different strings.
+    const GAUGES: [f32; 6] = [0.046, 0.036, 0.026, 0.017, 0.013, 0.010];
+    const TAU: f32 = std::f32::consts::TAU;
 
-    let notes = app.tuner.notes();
-    let lit = shown.map(|reading| reading.string).or(target);
-    let remaining = ui.available_height().max(150.0);
-    if let Some(index) = headstock(ui, notes, lit, remaining) {
-        app.tuner.target = Some(index);
-        // A tapped string sounds its reference pitch straight away.
-        crate::tone::play(frequencies(app.tuner.preset)[index]);
+    fn mono(size: f32) -> FontId {
+        FontId::new(size, FontFamily::Monospace)
     }
 
-    if app.tuner.menu_open {
-        let menu_width = (width - 40.0 * scale).clamp(240.0, 360.0);
-        preset_menu(
-            app,
-            ui,
+    fn alpha(color: Color32, alpha: u8) -> Color32 {
+        Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), alpha)
+    }
+
+    fn with_alpha(color: Color32, opacity: f32) -> Color32 {
+        let alpha = (color.a() as f32 * opacity.clamp(0.0, 1.0)).round() as u8;
+        Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), alpha)
+    }
+
+    /// Everything the screen draws for one frame.
+    #[derive(Clone, Copy)]
+    struct View {
+        scale: f32,
+        notes: [&'static str; 6],
+        active: usize,
+        pinned: Option<usize>,
+        has_signal: bool,
+        tuned: bool,
+        cents: f32,
+        detected: Option<f32>,
+        target_hz: f32,
+        marker: f32,
+        phase: f32,
+    }
+
+    /// Spring and wave state that survives between frames.
+    struct Anim {
+        marker: f32,
+        velocity: f32,
+        phase: f32,
+        at: f64,
+    }
+
+    impl Default for Anim {
+        fn default() -> Self {
+            Self {
+                marker: 0.0,
+                velocity: 0.0,
+                phase: 0.0,
+                at: 0.0,
+            }
+        }
+    }
+
+    pub fn show(app: &mut ChordaiApp, ui: &mut egui::Ui) {
+        let width = ui.available_width();
+        let scale = (width / 390.0).clamp(0.8, 1.2);
+        let frame = ui.max_rect();
+        paint_background(ui.painter(), frame);
+
+        let gutter = 20.0 * scale;
+        let top_pad = app.insets.top as f32 + 12.0 * scale;
+        let bottom_pad = 12.0 * scale;
+        let inner = Rect::from_min_max(
+            Pos2::new(frame.left() + gutter, frame.top() + top_pad),
+            Pos2::new(frame.right() - gutter, frame.bottom() - bottom_pad),
+        );
+
+        let header_h = 22.0 * scale;
+        let header = Rect::from_min_size(inner.min, Vec2::new(inner.width(), header_h));
+        header_row(app, ui, header, scale);
+
+        // Bottom blocks: string rows sit in the thumb zone, controls below.
+        let controls_h = (48.0 * scale).max(44.0);
+        let controls = Rect::from_min_size(
+            Pos2::new(inner.left(), inner.bottom() - controls_h),
+            Vec2::new(inner.width(), controls_h),
+        );
+        let row_h = (44.0 * scale).max(44.0);
+        let strings_h = row_h * 6.0;
+        let strings = Rect::from_min_size(
+            Pos2::new(inner.left(), controls.top() - 12.0 * scale - strings_h),
+            Vec2::new(inner.width(), strings_h),
+        );
+        let readout = Rect::from_min_max(
+            Pos2::new(inner.left(), header.bottom() + 8.0 * scale),
+            Pos2::new(inner.right(), strings.top()),
+        );
+
+        let reading = app.tuner.reading;
+        let target = app.tuner.target;
+        // A reading left over from another tuning would name the wrong note.
+        let shown = reading.filter(|reading| target.is_none_or(|target| reading.string == target));
+        let has_signal = shown.is_some();
+        let cents = shown.map(|reading| reading.cents).unwrap_or(0.0);
+        let tuned = has_signal && cents.abs() <= IN_TUNE_CENTS;
+        let active = shown
+            .map(|reading| reading.string)
+            .or(target)
+            .or(app.tuner.last_string)
+            .unwrap_or(0)
+            .min(5);
+        let notes = app.tuner.notes();
+        let target_hz = frequencies(app.tuner.preset)[active];
+
+        let animate = ui.style().animation_time > 0.0;
+        let now = ui.input(|input| input.time);
+        let state = anim_state(ui);
+        let mut anim = state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let dt = if anim.at > 0.0 {
+            (now - anim.at).clamp(0.0, 1.0 / 30.0) as f32
+        } else {
+            0.0
+        };
+        anim.at = now;
+        let marker_target = cents.clamp(-METER_RANGE_CENTS * 1.15, METER_RANGE_CENTS * 1.15);
+        if animate {
+            // Sub-stepping keeps the spring stable if a frame arrives late.
+            let steps = ((dt / 0.016).ceil() as usize).clamp(1, 3);
+            let step = dt / steps as f32;
+            for _ in 0..steps {
+                let accel = 180.0 * (marker_target - anim.marker) - 24.0 * anim.velocity;
+                anim.velocity += accel * step;
+                anim.marker += anim.velocity * step;
+            }
+            // The wave drifts sharp one way and flat the other, faster the
+            // further out the note is. In tune the drift is zero.
+            if has_signal {
+                let drift_hz = cents.clamp(-METER_RANGE_CENTS, METER_RANGE_CENTS) * 0.09;
+                anim.phase += drift_hz * dt * TAU;
+            }
+        } else {
+            // Previews and reduced motion show the settled position.
+            anim.marker = marker_target;
+            anim.velocity = 0.0;
+        }
+        let marker = anim.marker;
+        let phase = anim.phase;
+        let moving =
+            animate && ((marker_target - anim.marker).abs() > 0.05 || anim.velocity.abs() > 0.05);
+        drop(anim);
+        if animate && (has_signal || moving) {
+            ui.ctx().request_repaint_after(Duration::from_millis(16));
+        }
+
+        let view = View {
             scale,
-            Pos2::new(preset_rect.left(), preset_rect.bottom() + 8.0 * scale),
-            menu_width,
-        );
-    }
-}
+            notes,
+            active,
+            pinned: target,
+            has_signal,
+            tuned,
+            cents,
+            detected: shown.map(|reading| reading.frequency),
+            target_hz,
+            marker,
+            phase,
+        };
 
-/// The preset pill at the left and the AUTO switch at the right.
-#[cfg(not(feature = "revert-to-old-design"))]
-fn preset_row(app: &mut ChordaiApp, ui: &mut egui::Ui, scale: f32) -> Rect {
-    let (row, _) = ui.allocate_exact_size(
-        Vec2::new(ui.available_width(), 40.0 * scale),
-        Sense::hover(),
-    );
-    let gutter = 20.0 * scale;
-    let painter = ui.painter().clone();
-    let label = TUNINGS[app.tuner.preset].label;
-    let text = painter.layout_no_wrap(label.to_owned(), theme::medium(13.0), theme::CREAM);
-    let pill = Rect::from_min_size(
-        Pos2::new(row.left() + gutter, row.center().y - 19.0 * scale),
-        Vec2::new(text.size().x + 38.0, 38.0 * scale),
-    );
-    painter.rect_stroke(
-        pill,
-        CornerRadius::same((19.0 * scale) as u8),
-        Stroke::new(1.0, alpha(theme::CREAM, 110)),
-        StrokeKind::Inside,
-    );
-    painter.galley(
-        Pos2::new(
-            pill.left() + 15.0,
-            pill.center().y - text.size().y * 0.5,
-        ),
-        text.clone(),
-        theme::CREAM,
-    );
-    let chevron = Pos2::new(pill.right() - 17.0, pill.center().y);
-    let chevron_stroke = Stroke::new(1.4, alpha(theme::CREAM, 180));
-    painter.line_segment(
-        [chevron + Vec2::new(-4.0, -2.0), chevron + Vec2::new(0.0, 2.0)],
-        chevron_stroke,
-    );
-    painter.line_segment(
-        [chevron + Vec2::new(0.0, 2.0), chevron + Vec2::new(4.0, -2.0)],
-        chevron_stroke,
-    );
-    let pill_response = ui.interact(
-        pill,
-        ui.scope_id().with("tuner_preset"),
-        Sense::click(),
-    );
-    if pill_response.hovered() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
-    if pill_response.clicked() {
-        app.tuner.menu_open = !app.tuner.menu_open;
-    }
-
-    // AUTO label and switch, right aligned.
-    let auto = app.tuner.target.is_none();
-    let switch = Rect::from_min_size(
-        Pos2::new(
-            row.right() - gutter - 46.0 * scale,
-            row.center().y - 13.0 * scale,
-        ),
-        Vec2::new(46.0 * scale, 26.0 * scale),
-    );
-    let auto_text = painter.layout_no_wrap("AUTO".to_owned(), theme::semibold(10.5), theme::CREAM);
-    let auto_colour = if auto {
-        theme::CREAM
-    } else {
-        theme::MUTED
-    };
-    painter.galley(
-        Pos2::new(
-            switch.left() - 12.0 - auto_text.size().x,
-            row.center().y - auto_text.size().y * 0.5,
-        ),
-        auto_text,
-        auto_colour,
-    );
-    painter.rect_filled(
-        switch,
-        CornerRadius::same((13.0 * scale) as u8),
-        if auto {
-            theme::CREAM
-        } else {
-            theme::SURFACE_2
-        },
-    );
-    let knob = 20.0 * scale;
-    painter.circle_filled(
-        Pos2::new(
-            if auto {
-                switch.right() - 3.0 - knob * 0.5
+        readout_view(ui, readout, &view);
+        if let Some(index) = strings_view(ui, strings, &view) {
+            let pinned = app.tuner.target == Some(index);
+            if pinned {
+                app.tuner.select(None);
             } else {
-                switch.left() + 3.0 + knob * 0.5
-            },
-            switch.center().y,
-        ),
-        knob * 0.5,
-        if auto { theme::NAVY } else { theme::MUTED },
-    );
-    let switch_response = ui.interact(
-        switch,
-        ui.scope_id().with("tuner_auto"),
-        Sense::click(),
-    );
-    if switch_response.hovered() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
-    if switch_response.clicked() {
-        app.tuner.target = if auto {
-            Some(
-                app.tuner
-                    .reading
-                    .map(|reading| reading.string)
-                    .or(app.tuner.target)
-                    .unwrap_or(0),
-            )
-        } else {
-            None
-        };
-    }
-
-    pill
-}
-
-/// One sample of the craft's flight path, kept only long enough to draw the
-/// thin wake behind it.
-#[derive(Clone, Copy)]
-struct TrailPoint {
-    /// Horizontal offset from the centre, in [-1, 1].
-    x: f32,
-    at: f64,
-}
-
-/// The flight state that survives between frames: the craft's damped position
-/// and its wake. The grid is derived from the position every frame, so it can
-/// never drift out of sync with the pitch.
-struct Flight {
-    x: f32,
-    vx: f32,
-    at: f64,
-    trail: Vec<TrailPoint>,
-}
-
-impl Default for Flight {
-    fn default() -> Self {
-        Self {
-            x: 0.0,
-            vx: 0.0,
-            at: 0.0,
-            trail: Vec::with_capacity(TRAIL_POINTS),
+                app.tuner.select(Some(index));
+                // A tapped string sounds its reference pitch straight away.
+                crate::tone::play(frequencies(app.tuner.preset)[index]);
+            }
+        }
+        let pill = controls_view(app, ui, controls, scale);
+        if app.tuner.menu_open {
+            preset_menu(app, ui, scale, pill);
         }
     }
-}
 
-/// How long the wake takes to fade, and its hard cap. A short-lived trail
-/// keeps the flight feeling without ever becoming a line on a dial.
-const TRAIL_SECONDS: f64 = 0.34;
-const TRAIL_POINTS: usize = 48;
-/// Spring and damper for the craft: near-critical damping, so a new note
-/// glides to its place quickly and settles without bouncing.
-const FLIGHT_STIFFNESS: f32 = 120.0;
-const FLIGHT_DAMPING: f32 = 19.0;
-
-// The scene's own palette: a dark flight deck instead of the app's navy.
-const DECK: Color32 = Color32::from_rgb(0x07, 0x13, 0x0e);
-const GRID_LINE: Color32 = Color32::from_rgb(0x1b, 0x39, 0x2b);
-const GRID_EDGE: Color32 = Color32::from_rgb(0x24, 0x4c, 0x38);
-const FLIGHT_GREEN: Color32 = Color32::from_rgb(0x6e, 0xe7, 0xa4);
-
-/// The chromatic meter: a small craft flying horizontally over a dark green
-/// grid. Cents move the craft, and the grid shifts the opposite way by the
-/// same distance, so the world streams past while the craft changes pitch.
-/// There is no dial, scale or ruler here.
-#[cfg(not(feature = "revert-to-old-design"))]
-fn meter(ui: &mut egui::Ui, reading: Option<Reading>, height: f32, scale: f32) {
-    let (rect, _) = ui.allocate_exact_size(
-        Vec2::new(ui.available_width(), height),
-        Sense::hover(),
-    );
-    let painter = ui.painter().clone();
-    painter.rect_filled(rect, 0, DECK);
-
-    let now = ui.input(|input| input.time);
-    let animate = ui.style().animation_time > 0.0;
-    let target = match reading {
-        Some(reading) => (reading.cents / 50.0).clamp(-1.0, 1.0),
-        None => 0.0,
-    };
-
-    // The craft's position is a damped spring towards the measured cents. The
-    // detector already smooths its reading; this second stage gives the marker
-    // weight, so direction changes ease instead of snapping.
-    let id = ui.scope_id().with("flight");
-    // A shared handle keeps the per-frame lookup cheap: the state is created
-    // once and then borrowed, instead of cloning the wake every frame.
-    let state = ui.data_mut(|data| {
-        data.get_temp_mut_or_insert_with::<std::sync::Arc<std::sync::Mutex<Flight>>>(id, || {
-            std::sync::Arc::new(std::sync::Mutex::new(Flight::default()))
+    fn anim_state(ui: &egui::Ui) -> Arc<Mutex<Anim>> {
+        let id = ui.make_persistent_id("tuner_anim");
+        ui.data_mut(|data| {
+            data.get_temp_mut_or_insert_with::<Arc<Mutex<Anim>>>(id, || {
+                Arc::new(Mutex::new(Anim::default()))
+            })
+            .clone()
         })
-        .clone()
-    });
-    let mut flight = state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    let dt = if flight.at > 0.0 {
-        (now - flight.at).clamp(0.0, 0.05) as f32
-    } else {
-        0.0
-    };
-    flight.at = now;
-    if animate {
-        // Sub-stepping keeps the spring stable if a frame arrives late.
-        let steps = ((dt / 0.016).ceil() as usize).clamp(1, 3);
-        let step = dt / steps as f32;
-        for _ in 0..steps {
-            let accel = (target - flight.x) * FLIGHT_STIFFNESS - flight.vx * FLIGHT_DAMPING;
-            flight.vx += accel * step;
-            flight.x += flight.vx * step;
+    }
+
+    /// Deep green felt with a soft pool of light behind the readout, like a
+    /// case lid opened under a lamp.
+    fn paint_background(painter: &Painter, rect: Rect) {
+        painter.rect_filled(rect, 0.0, CASE_DEEP);
+        let glow_bottom = (rect.top() + rect.height() * 0.55).min(rect.bottom());
+        let mut mesh = egui::Mesh::default();
+        let base = mesh.vertices.len() as u32;
+        for (pos, color) in [
+            (rect.left_top(), CASE_GLOW),
+            (rect.right_top(), CASE_GLOW),
+            (Pos2::new(rect.right(), glow_bottom), CASE_DEEP),
+            (Pos2::new(rect.left(), glow_bottom), CASE_DEEP),
+        ] {
+            mesh.vertices.push(egui::epaint::Vertex {
+                pos,
+                uv: egui::epaint::WHITE_UV,
+                color,
+            });
         }
-        if target == 0.0 && flight.x.abs() < 0.0005 && flight.vx.abs() < 0.01 {
-            flight.x = 0.0;
-            flight.vx = 0.0;
-        }
-        if (target - flight.x).abs() > 0.0005 || flight.vx.abs() > 0.01 {
-            ui.ctx()
-                .request_repaint_after(std::time::Duration::from_millis(16));
-        }
-    } else {
-        // Previews and reduced motion show the settled position.
-        flight.x = target;
-        flight.vx = 0.0;
+        mesh.add_triangle(base, base + 1, base + 2);
+        mesh.add_triangle(base, base + 2, base + 3);
+        painter.add(Shape::mesh(mesh));
     }
 
-    let centre = rect.center().x;
-    let travel = rect.width() * 0.34;
-    let ship = Pos2::new(centre + flight.x * travel, rect.top() + rect.height() * 0.46);
-    let tuned = reading.is_some_and(|reading| reading.in_tune());
-
-    // The grid: square cells in a dark green deck. It is shifted by exactly the
-    // craft's displacement in the opposite direction (craft right, grid left),
-    // then wrapped on its own cell, so the motion cannot desynchronise.
-    let step = 42.0 * scale;
-    let shift = -flight.x * travel;
-    let mut x = rect.left() + shift.rem_euclid(step) - step;
-    while x <= rect.right() + 0.5 {
-        if x >= rect.left() - 0.5 {
-            painter.line_segment(
-                [Pos2::new(x, rect.top()), Pos2::new(x, rect.bottom())],
-                Stroke::new(1.0, GRID_LINE),
-            );
-        }
-        x += step;
-    }
-    let mut y = rect.top();
-    while y <= rect.bottom() + 0.5 {
-        painter.line_segment(
-            [Pos2::new(rect.left(), y), Pos2::new(rect.right(), y)],
-            Stroke::new(1.0, GRID_LINE),
-        );
-        y += step;
-    }
-    painter.line_segment(
-        [rect.left_top(), rect.right_top()],
-        Stroke::new(1.0, GRID_EDGE),
-    );
-    painter.line_segment(
-        [rect.left_bottom(), rect.right_bottom()],
-        Stroke::new(1.0, GRID_EDGE),
-    );
-
-    // A pair of fixed gates, not a dial line: the craft is home when it sits
-    // between them. They warm to green as the note comes into tune.
-    let gate = 9.0 * scale;
-    let gate_colour = if tuned {
-        alpha(FLIGHT_GREEN, 170)
-    } else {
-        alpha(theme::CREAM_DIM, 80)
-    };
-    painter.line_segment(
-        [
-            Pos2::new(centre, rect.top() + 10.0 * scale),
-            Pos2::new(centre, rect.top() + 10.0 * scale + gate),
-        ],
-        Stroke::new(1.5, gate_colour),
-    );
-
-    painter.text(
-        Pos2::new(rect.left() + 14.0 * scale, rect.top() + 11.0 * scale),
-        Align2::LEFT_TOP,
-        "FLAT",
-        theme::medium(9.5),
-        alpha(theme::CREAM_DIM, 90),
-    );
-    painter.text(
-        Pos2::new(rect.right() - 14.0 * scale, rect.top() + 11.0 * scale),
-        Align2::RIGHT_TOP,
-        "SHARP",
-        theme::medium(9.5),
-        alpha(theme::CREAM_DIM, 90),
-    );
-
-    // Wake: a short, thin line that fades with age. It follows the craft's
-    // recent positions, so it shows where the note has been rather than
-    // accumulating into a permanent line.
-    flight.trail.retain(|point| now - point.at < TRAIL_SECONDS);
-    if reading.is_some()
-        && flight
-            .trail
-            .last()
-            .is_none_or(|point| (point.x - flight.x).abs() * travel > 0.6)
-    {
-        if flight.trail.len() >= TRAIL_POINTS {
-            flight.trail.remove(0);
-        }
-        let x = flight.x;
-        flight.trail.push(TrailPoint { x, at: now });
-    }
-    if flight.trail.len() >= 2 {
-        let colour = if tuned { FLIGHT_GREEN } else { Color32::WHITE };
-        for pair in flight.trail.windows(2) {
-            let age = ((now - pair[0].at) / TRAIL_SECONDS).clamp(0.0, 1.0) as f32;
-            let strength = (1.0 - age).powf(1.6);
-            let from = Pos2::new(centre + pair[0].x * travel, ship.y);
-            let to = Pos2::new(centre + pair[1].x * travel, ship.y);
-            // A faint halo under a fine core: glow without a fat stroke.
-            painter.line_segment(
-                [from, to],
-                Stroke::new(2.8 * scale, alpha(colour, (34.0 * strength) as u8)),
-            );
-            painter.line_segment(
-                [from, to],
-                Stroke::new(1.15, alpha(colour, (150.0 * strength) as u8)),
-            );
-        }
-    }
-    if !flight.trail.is_empty() {
-        ui.ctx()
-            .request_repaint_after(std::time::Duration::from_millis(16));
-    }
-
-    // The craft: a clean white ring with a small core. It only turns green in
-    // tune, and its glow is deliberately restrained.
-    let colour = match reading {
-        Some(_) if tuned => FLIGHT_GREEN,
-        Some(_) => Color32::WHITE,
-        None => alpha(theme::CREAM_DIM, 120),
-    };
-    if reading.is_some() {
-        painter.circle_filled(ship, 15.0 * scale, alpha(colour, if tuned { 26 } else { 12 }));
-    }
-    if tuned && animate {
-        let pulse = ((now * 2.6).sin() as f32 * 0.5 + 0.5).clamp(0.0, 1.0);
-        painter.circle_stroke(
-            ship,
-            (11.0 + 3.0 * pulse) * scale,
-            Stroke::new(1.0, alpha(FLIGHT_GREEN, (46.0 * (1.0 - pulse)) as u8)),
-        );
-    }
-    painter.circle_stroke(ship, 8.0 * scale, Stroke::new(1.6, colour));
-    painter.circle_filled(ship, 2.2 * scale, colour);
-
-    if let Some(reading) = reading {
-        let (caption, colour) = if tuned {
-            ("IN TUNE", FLIGHT_GREEN)
-        } else if reading.cents < 0.0 {
-            ("TUNE UP", theme::INK)
-        } else {
-            ("TUNE DOWN", theme::DANGER)
-        };
+    fn header_row(app: &ChordaiApp, ui: &egui::Ui, rect: Rect, scale: f32) {
+        let painter = ui.painter();
         painter.text(
-            Pos2::new(centre, rect.bottom() - 12.0 * scale),
-            Align2::CENTER_BOTTOM,
-            caption,
-            theme::bold(15.0),
+            Pos2::new(rect.left(), rect.center().y),
+            Align2::LEFT_CENTER,
+            "GUITAR TUNER",
+            theme::semibold((13.5 * scale).max(12.0)),
+            NICKEL_DIM,
+        );
+
+        let paused = app.tuner.paused();
+        let (label, colour) = match app.tuner.mic {
+            MicPermission::Granted if paused => ("PAUSED", NICKEL_FAINT),
+            MicPermission::Granted => ("LISTENING", BRASS),
+            MicPermission::Unknown => ("READY", NICKEL_FAINT),
+            MicPermission::Denied => ("STOPPED", NICKEL_DIM),
+            MicPermission::Unavailable => ("READY", NICKEL_FAINT),
+        };
+        let now = ui.input(|input| input.time) as f32;
+        let text = painter.layout_no_wrap(label.to_owned(), mono((11.0 * scale).max(10.0)), colour);
+        let text_x = rect.right() - text.size().x;
+        painter.galley(
+            Pos2::new(text_x, rect.center().y - text.size().y * 0.5),
+            text,
             colour,
         );
+        let radius = 2.5 * scale;
+        let dot_x = text_x - 6.0 * scale - radius;
+        let dot_colour = if colour == BRASS {
+            // Two-second ease in and out between full and dim.
+            let pulse = ((now * std::f32::consts::PI).sin() * 0.5 + 0.5).clamp(0.0, 1.0);
+            alpha(colour, (255.0 * (0.25 + 0.75 * pulse)).round() as u8)
+        } else {
+            colour
+        };
+        painter.circle_filled(Pos2::new(dot_x, rect.center().y), radius, dot_colour);
     }
 
-}
+    fn readout_view(ui: &egui::Ui, rect: Rect, view: &View) {
+        let painter = ui.painter().clone();
+        let scale = view.scale;
 
-#[cfg(not(feature = "revert-to-old-design"))]
-fn mic_banner(app: &mut ChordaiApp, ui: &mut egui::Ui, scale: f32) {
-    let (text, filled) = match app.tuner.mic {
-        MicPermission::Granted | MicPermission::Unavailable => return,
-        MicPermission::Unknown => ("Enable microphone", true),
-        MicPermission::Denied => ("Microphone blocked · tap to retry", false),
-    };
-    let width = ui.available_width() - 40.0 * scale;
-    let (rect, response) = ui.allocate_exact_size(
-        Vec2::new(ui.available_width(), 46.0 * scale),
-        Sense::hover(),
-    );
-    let button = Rect::from_center_size(rect.center(), Vec2::new(width, 44.0 * scale));
-    let painter = ui.painter().clone();
-    if filled {
-        painter.rect_filled(button, CornerRadius::same(14), theme::CREAM);
-    } else {
-        painter.rect_filled(button, CornerRadius::same(14), theme::SURFACE_2);
-        painter.rect_stroke(
-            button,
-            CornerRadius::same(14),
-            Stroke::new(1.0, theme::LINE),
-            StrokeKind::Inside,
+        let note_size = (rect.width() * 0.27).clamp(72.0, 136.0);
+        let octave_size = (note_size * 0.24).clamp(14.0, 26.0);
+        let meter_h = (rect.height() * 0.16).clamp(56.0 * scale, 78.0 * scale);
+        let guidance_size = (rect.width() * 0.045).clamp(14.5, 18.0);
+        let data_label_size = (10.0 * scale).max(9.5);
+        let data_value_size = (rect.width() * 0.046).clamp(14.0, 18.0);
+
+        let note_colour = if !view.has_signal {
+            NICKEL_FAINT
+        } else if view.tuned {
+            MINT
+        } else {
+            NICKEL
+        };
+        let letter = painter.layout_no_wrap(
+            note_letter(view.notes[view.active]).to_owned(),
+            theme::bold(note_size),
+            note_colour,
         );
-    }
-    painter.text(
-        button.center(),
-        Align2::CENTER_CENTER,
-        text,
-        theme::semibold(14.0),
-        if filled { theme::NAVY } else { theme::INK },
-    );
-    if ui
-        .interact(button, ui.scope_id().with("tuner_mic"), Sense::click())
-        .clicked()
-    {
-        app.request_microphone();
-    }
-    let _ = response;
-}
+        let octave = painter.layout_no_wrap(
+            note_octave(view.notes[view.active]).to_owned(),
+            mono(octave_size),
+            NICKEL_FAINT,
+        );
+        let note_w = letter.size().x + octave_size * 0.15 + octave.size().x;
+        let note_h = letter.size().y;
 
-/* ------------------------------------------------------------------ */
-/* Headstock                                                           */
-/* ------------------------------------------------------------------ */
+        let guidance_text = guidance(view);
+        let guidance_colour = if !view.has_signal {
+            NICKEL_FAINT
+        } else if view.tuned {
+            MINT
+        } else {
+            BRASS
+        };
+        let guidance_galley = painter.layout_no_wrap(
+            guidance_text,
+            theme::semibold(guidance_size),
+            guidance_colour,
+        );
 
-// At the nut the strings run low to high, exactly as on the instrument:
-// E A D on the bass side, G B e on the treble side. The pegs above them are
-// E A D / G B e too, so each string leaves its own post for its own slot.
-#[cfg(not(feature = "revert-to-old-design"))]
-const NUT_ORDER: [usize; 6] = [0, 1, 2, 3, 4, 5];
-/// The three peg rows, as a fraction of the board's height.
-#[cfg(not(feature = "revert-to-old-design"))]
-const PEG_ROWS: [f32; 3] = [0.17, 0.485, 0.79];
-/// String thicknesses, low to high, at design scale.
-#[cfg(not(feature = "revert-to-old-design"))]
-const STRING_WIDTHS: [f32; 6] = [3.2, 2.6, 2.1, 1.7, 1.35, 1.05];
-
-/// The six-string acoustic headstock. Tapping a label, a tuning key or the
-/// board itself picks the nearest string and returns it.
-#[cfg(not(feature = "revert-to-old-design"))]
-fn headstock(
-    ui: &mut egui::Ui,
-    notes: [&'static str; 6],
-    lit: Option<usize>,
-    height: f32,
-) -> Option<usize> {
-    let (rect, _) = ui.allocate_exact_size(
-        Vec2::new(ui.available_width(), height),
-        Sense::hover(),
-    );
-    let painter = ui.painter().clone();
-
-    // The board is drawn in the design's own 320 x 460 coordinate space, then
-    // scaled to the room available. Labels get 330 units so they stay on screen.
-    let unit = headstock_unit(ui.available_width(), height);
-    let cx = rect.center().x;
-    let board_height = 460.0 * unit;
-    let top = rect.top() + (rect.height() - board_height) * 0.45;
-    let nut_y = top + board_height;
-    let half = |t: f32| {
-        let half = 0.26 + 0.11 * (std::f32::consts::PI * t).sin() - 0.055 * t;
-        half * 320.0 * unit
-    };
-    let row_y = |row: usize| top + PEG_ROWS[row] * board_height;
-    let post_x = |side_right: bool| cx + if side_right { 72.0 } else { -72.0 } * unit;
-    let key_x = |side_right: bool| cx + if side_right { 140.0 } else { -140.0 } * unit;
-    let label_x = |side_right: bool| cx + if side_right { 184.0 } else { -184.0 } * unit;
-    // Which of the three pegs a string uses. The outer strings (low E and high
-    // e) sit nearest the nut; D and G sit at the tip, so no string crosses
-    // another on its way from the nut to its post.
-    let peg_row = |index: usize| match index {
-        0 => 2,
-        2 => 0,
-        other => other % 3,
-    };
-    let slot_x = |slot: usize| {
-        let offsets = [-56.0, -34.0, -11.0, 11.0, 34.0, 56.0];
-        cx + offsets[slot] * unit
-    };
-
-    // The board outline: an elliptical top cap, then the tapered sides.
-    let mut outline = Vec::new();
-    let half_top = half(0.0);
-    let cap = 18.0 * unit;
-    for step in 0..=14 {
-        let angle = std::f32::consts::PI - step as f32 * std::f32::consts::PI / 14.0;
-        outline.push(Pos2::new(
-            cx + half_top * angle.cos(),
-            top + cap * (1.0 - angle.sin()),
-        ));
-    }
-    for step in 1..=24 {
-        let t = step as f32 / 24.0;
-        outline.push(Pos2::new(cx + half(t), top + t * board_height));
-    }
-    for step in (1..=24).rev() {
-        let t = step as f32 / 24.0;
-        outline.push(Pos2::new(cx - half(t), top + t * board_height));
-    }
-
-    let wood = Color32::from_rgb(0x3a, 0x1c, 0x10);
-    painter.add(egui::Shape::Path(egui::epaint::PathShape {
-        points: outline.clone(),
-        closed: true,
-        fill: wood,
-        stroke: Stroke::new(9.0 * unit, Color32::from_rgb(0x1a, 0x0c, 0x06)).into(),
-    }));
-    painter.add(egui::Shape::Path(egui::epaint::PathShape {
-        points: outline.clone(),
-        closed: true,
-        fill: Color32::TRANSPARENT,
-        stroke: Stroke::new(5.0 * unit, theme::CREAM_DIM).into(),
-    }));
-
-    // Grain: fine lines that follow the taper, so they stay inside the board.
-    let grain_dark = Color32::from_rgba_unmultiplied(0, 0, 0, 34);
-    let grain_light = Color32::from_rgba_unmultiplied(255, 214, 160, 14);
-    for index in 0..26 {
-        let u = -0.9 + 1.8 * (index as f32 / 25.0);
-        let wobble = (index as f32 * 1.7).sin() * 0.02;
-        let mut points = Vec::new();
-        for step in 0..=16 {
-            let t = step as f32 / 16.0;
-            points.push(Pos2::new(
-                cx + (u + wobble * (t * 6.0).sin()) * half(t),
-                top + t * board_height,
-            ));
-        }
-        painter.add(egui::Shape::line(
-            points,
-            Stroke::new(
-                if index % 3 == 0 { 1.1 } else { 0.7 },
-                if index % 4 == 0 { grain_light } else { grain_dark },
+        // Data row: measured value, deviation and target, in tabular figures.
+        let cells: [(&str, String, &str); 3] = [
+            (
+                "DETECTED",
+                view.detected
+                    .map(|hz| format!("{hz:.1}"))
+                    .unwrap_or_else(|| "—".to_owned()),
+                "Hz",
             ),
-        ));
-    }
-    // A soft highlight down the middle of the board.
-    painter.add(egui::Shape::line(
-        (0..=16)
-            .map(|step| {
-                let t = step as f32 / 16.0;
-                Pos2::new(cx - 0.18 * half(t), top + t * board_height)
-            })
-            .collect::<Vec<_>>(),
-        Stroke::new(10.0 * unit, Color32::from_rgba_unmultiplied(0, 0, 0, 30)),
-    ));
-
-    // Saddle dot and truss-rod cover.
-    painter.circle_filled(
-        Pos2::new(cx, top + 44.0 * unit),
-        7.0 * unit,
-        alpha(theme::CREAM_DIM, 150),
-    );
-    let cover = Rect::from_center_size(
-        Pos2::new(cx, top + 360.0 * unit),
-        Vec2::new(32.0 * unit, 52.0 * unit),
-    );
-    painter.rect_filled(cover, CornerRadius::same((9.0 * unit) as u8), Color32::from_rgb(0x13, 0x0e, 0x0a));
-    painter.rect_stroke(
-        cover,
-        CornerRadius::same((9.0 * unit) as u8),
-        Stroke::new(0.8, Color32::from_rgb(0x3a, 0x2a, 0x1c)),
-        StrokeKind::Inside,
-    );
-    for offset in [-12.0, 12.0] {
-        painter.circle_filled(
-            Pos2::new(cx, cover.center().y + offset * unit),
-            1.7 * unit,
-            Color32::from_rgb(0x8d, 0x7a, 0x5f),
-        );
-    }
-
-    // Tuning keys and posts: chrome buttons on chrome shafts, each post with
-    // a string hole, so the six keys read as a real 3 + 3 machine-head set.
-    for index in 0..6 {
-        let side_right = index >= 3;
-        let row = peg_row(index);
-        let y = row_y(row);
-        let post = Pos2::new(post_x(side_right), y);
-        let key = Pos2::new(key_x(side_right), y);
-
-        // Shaft: dark housing with a polished top edge and a collar.
-        painter.line_segment(
-            [key, post],
-            Stroke::new(8.0 * unit, Color32::from_rgb(0x32, 0x3b, 0x41)),
-        );
-        painter.line_segment(
-            [key, post],
-            Stroke::new(6.0 * unit, Color32::from_rgb(0x7d, 0x89, 0x91)),
-        );
-        painter.line_segment(
-            [
-                key + Vec2::new(0.0, -1.1 * unit),
-                post + Vec2::new(0.0, -1.1 * unit),
-            ],
-            Stroke::new(2.0 * unit, Color32::from_rgb(0xd8, 0xe0, 0xe5)),
-        );
-        painter.circle_filled(post, 6.5 * unit, Color32::from_rgb(0x55, 0x60, 0x67));
-
-        // The button: shadow, brushed chrome disc, rim, dome highlight and the
-        // screw at its centre.
-        painter.circle_filled(
-            key + Vec2::new(0.0, 3.5 * unit),
-            17.0 * unit,
-            Color32::from_rgba_unmultiplied(0, 0, 0, 105),
-        );
-        chrome_disc(&painter, key, 16.5 * unit);
-        painter.circle_stroke(
-            key,
-            16.5 * unit,
-            Stroke::new(1.2, Color32::from_rgb(0x2f, 0x38, 0x3e)),
-        );
-        painter.circle_stroke(
-            key,
-            13.5 * unit,
-            Stroke::new(0.8, alpha(theme::CREAM_DIM, 70)),
-        );
-        painter.circle_filled(
-            key + Vec2::new(-4.6 * unit, -5.0 * unit),
-            4.2 * unit,
-            Color32::from_rgba_unmultiplied(255, 255, 255, 55),
-        );
-        painter.circle_filled(
-            key + Vec2::new(-4.0 * unit, -5.4 * unit),
-            2.0 * unit,
-            Color32::from_rgba_unmultiplied(255, 255, 255, 120),
-        );
-        painter.circle_filled(key, 2.6 * unit, Color32::from_rgb(0x2f, 0x38, 0x3e));
-        painter.circle_filled(
-            key + Vec2::new(-0.7 * unit, -0.7 * unit),
-            0.9 * unit,
-            Color32::from_rgb(0xb5, 0xbf, 0xc6),
-        );
-
-        // The post: a chrome cylinder with the string hole through it.
-        painter.circle_filled(
-            post + Vec2::new(0.0, 1.5 * unit),
-            15.0 * unit,
-            Color32::from_rgba_unmultiplied(0, 0, 0, 85),
-        );
-        chrome_disc(&painter, post, 14.5 * unit);
-        painter.circle_stroke(
-            post,
-            14.5 * unit,
-            Stroke::new(1.0, Color32::from_rgb(0x4a, 0x55, 0x5c)),
-        );
-        painter.circle_stroke(
-            post,
-            11.5 * unit,
-            Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 60)),
-        );
-        painter.circle_filled(
-            post + Vec2::new(0.0, 1.2 * unit),
-            9.6 * unit,
-            Color32::from_rgb(0x8d, 0x99, 0xa1),
-        );
-        painter.circle_filled(
-            post + Vec2::new(0.0, 2.6 * unit),
-            2.6 * unit,
-            Color32::from_rgb(0x22, 0x2a, 0x2f),
-        );
-        if lit == Some(index) {
-            painter.circle_stroke(
-                post,
-                18.0 * unit,
-                Stroke::new(1.6, alpha(theme::CREAM, 220)),
-            );
-        }
-    }
-
-    // Nut, with the six slots the strings leave from.
-    let nut_half = 66.0 * unit;
-    let nut = Rect::from_min_max(
-        Pos2::new(cx - nut_half, nut_y - 14.0 * unit),
-        Pos2::new(cx + nut_half, nut_y + 2.0 * unit),
-    );
-    painter.rect_filled(nut, CornerRadius::same((3.0 * unit) as u8), theme::CREAM_DIM);
-    painter.rect_stroke(
-        nut,
-        CornerRadius::same((3.0 * unit) as u8),
-        Stroke::new(0.8, Color32::from_rgb(0x97, 0x84, 0x5f)),
-        StrokeKind::Inside,
-    );
-    for slot in 0..6 {
-        painter.line_segment(
-            [
-                Pos2::new(slot_x(slot), nut_y - 13.0 * unit),
-                Pos2::new(slot_x(slot), nut_y + 1.0 * unit),
-            ],
-            Stroke::new(1.0, Color32::from_rgba_unmultiplied(0x6b, 0x58, 0x38, 130)),
-        );
-    }
-
-    // Six strings, each from its nut slot to its own peg.
-    let string_colour = Color32::from_rgb(0xa9, 0xb3, 0xba);
-    for (slot, index) in NUT_ORDER.iter().enumerate() {
-        let peg = peg_row(*index);
-        let side_right = *index >= 3;
-        let post = Pos2::new(post_x(side_right), row_y(peg));
-        let start = Pos2::new(slot_x(slot), nut_y - 10.0 * unit);
-        let width = (STRING_WIDTHS[*index] * unit).max(0.7);
-        painter.line_segment(
-            [start + Vec2::new(1.5, 1.5), post + Vec2::new(1.5, 1.5)],
-            Stroke::new(width + 2.0, Color32::from_rgba_unmultiplied(20, 10, 5, 140)),
-        );
-        if lit == Some(*index) {
-            painter.line_segment(
-                [start, post],
-                Stroke::new(width + 7.0, Color32::from_rgba_unmultiplied(245, 236, 203, 46)),
-            );
-        }
-        painter.line_segment(
-            [start, post],
-            Stroke::new(width, if lit == Some(*index) { theme::CREAM } else { string_colour }),
-        );
-    }
-
-    // Labels beside the keys, one per string.
-    let mut picked = None;
-    for index in 0..6 {
-        let side_right = index >= 3;
-        let y = row_y(peg_row(index));
-        let centre = Pos2::new(label_x(side_right), y);
-        let active = lit == Some(index);
-        let radius = (22.0 * unit).clamp(16.0, 22.0);
-        painter.circle_filled(
-            centre,
-            radius,
-            if active {
-                Color32::from_rgba_unmultiplied(245, 236, 203, 30)
-            } else {
-                Color32::from_rgba_unmultiplied(9, 20, 31, 128)
-            },
-        );
-        painter.circle_stroke(
-            centre,
-            radius,
-            Stroke::new(
-                if active { 1.6 } else { 1.0 },
-                if active {
-                    theme::CREAM
+            (
+                "DEVIATION",
+                if view.has_signal {
+                    format_cents(view.cents)
                 } else {
-                    alpha(theme::CREAM, 72)
+                    "—".to_owned()
                 },
+                "¢",
             ),
-        );
-        let letter = note_letter(notes[index]);
-        painter.text(
-            centre,
-            Align2::CENTER_CENTER,
-            letter,
-            theme::medium(18.0),
-            if active { theme::CREAM } else { theme::CREAM },
-        );
-        let response = ui.interact(
-            Rect::from_center_size(centre, Vec2::splat(radius * 2.0 + 6.0)),
-            ui.scope_id().with(("tuner_label", index)),
-            Sense::click(),
-        );
-        if response.hovered() {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            ("TARGET", format!("{:.1}", view.target_hz), "Hz"),
+        ];
+        let label_font = theme::medium(data_label_size);
+        let value_font = mono(data_value_size);
+        let unit_font = mono(data_value_size * 0.75);
+        let cell_gap = (rect.width() * 0.07).clamp(18.0, 44.0);
+        let mut laid_out = Vec::with_capacity(3);
+        for (label, value, unit) in cells {
+            let label_galley =
+                painter.layout_no_wrap(label.to_owned(), label_font.clone(), NICKEL_FAINT);
+            let value_galley = painter.layout_no_wrap(value, value_font.clone(), NICKEL);
+            let unit_galley =
+                painter.layout_no_wrap(unit.to_owned(), unit_font.clone(), NICKEL_FAINT);
+            let width = label_galley
+                .size()
+                .x
+                .max(value_galley.size().x + 3.0 * scale + unit_galley.size().x);
+            laid_out.push((label_galley, value_galley, unit_galley, width));
         }
-        if response.clicked() {
-            picked = Some(index);
-        }
-    }
+        let data_w: f32 = laid_out.iter().map(|cell| cell.3).sum::<f32>()
+            + cell_gap * (laid_out.len() - 1) as f32;
+        let label_h = laid_out[0].0.size().y;
+        let value_h = laid_out[0].1.size().y;
+        let data_h = label_h + 4.0 * scale + value_h;
 
-    // Tuning keys are targets too.
-    for index in 0..6 {
-        let side_right = index >= 3;
-        let centre = Pos2::new(key_x(side_right), row_y(index % 3));
-        let response = ui.interact(
-            Rect::from_center_size(centre, Vec2::splat(40.0 * unit)),
-            ui.scope_id().with(("tuner_key", index)),
-            Sense::click(),
-        );
-        if response.clicked() {
-            picked = Some(index);
-        }
-    }
+        let gap = (rect.height() * 0.03).clamp(8.0, 20.0);
+        let total_h = note_h + gap + meter_h + gap + guidance_galley.size().y + gap + data_h;
+        let mut y = rect.top() + ((rect.height() - total_h) * 0.5).max(0.0);
 
-    // The board itself: the nearest string to the tap is the one picked.
-    let inner = Rect::from_min_max(
-        Pos2::new(cx - 80.0 * unit, top + 8.0 * unit),
-        Pos2::new(cx + 80.0 * unit, nut_y - 4.0 * unit),
-    );
-    let board_response = ui.interact(
-        inner,
-        ui.scope_id().with("tuner_board"),
-        Sense::click(),
-    );
-    if board_response.hovered() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
-    if board_response.clicked()
-        && let Some(pointer) = board_response.interact_pointer_pos()
-    {
-        let mut best = 0;
-        let mut best_distance = f32::INFINITY;
-        for (slot, index) in NUT_ORDER.iter().enumerate() {
-            let side_right = *index >= 3;
-            let start = Pos2::new(slot_x(slot), nut_y - 10.0 * unit);
-            let end = Pos2::new(post_x(side_right), row_y(peg_row(*index)));
-            let distance = distance_to_segment(pointer, start, end);
-            if distance < best_distance {
-                best_distance = distance;
-                best = *index;
+        // Note letter with a small octave beside it.
+        let note_left = rect.center().x - note_w * 0.5;
+        painter.galley(Pos2::new(note_left, y), letter.clone(), note_colour);
+        painter.galley(
+            Pos2::new(
+                note_left + letter.size().x + octave_size * 0.15,
+                y + octave_size * 0.35,
+            ),
+            octave,
+            NICKEL_FAINT,
+        );
+        y += note_h + gap;
+
+        // Meter: ticks every 5 cents, major every 25, a filled ±5 target band
+        // and the brass marker that springs toward the reading.
+        let meter_w = rect.width().min(416.0);
+        let meter = Rect::from_min_size(
+            Pos2::new(rect.center().x - meter_w * 0.5, y),
+            Vec2::new(meter_w, meter_h),
+        );
+        let sx = meter.width() / 400.0;
+        let sy = meter.height() / 78.0;
+        let centre_x = meter.center().x;
+        let mid_y = meter.top() + 35.0 * sy;
+        let px_per_cent = 180.0 * sx / METER_RANGE_CENTS;
+        for step in -10..=10 {
+            let cents = step as f32 * 5.0;
+            let x = centre_x + cents * px_per_cent;
+            let major = step % 5 == 0;
+            let half = if major { 21.0 } else { 11.0 } * sy;
+            painter.line_segment(
+                [Pos2::new(x, mid_y - half), Pos2::new(x, mid_y + half)],
+                Stroke::new(1.0, if major { NICKEL_DIM } else { NICKEL_FAINT }),
+            );
+            if major {
+                let label = if cents > 0.0 {
+                    format!("+{cents:.0}")
+                } else {
+                    format!("{cents:.0}")
+                };
+                painter.text(
+                    Pos2::new(x, mid_y + 27.0 * sy),
+                    Align2::CENTER_TOP,
+                    label,
+                    mono(9.0 * scale),
+                    NICKEL_FAINT,
+                );
             }
         }
-        picked = Some(best);
-    }
+        let zone = Rect::from_min_max(
+            Pos2::new(centre_x - IN_TUNE_CENTS * px_per_cent, mid_y - 15.0 * sy),
+            Pos2::new(centre_x + IN_TUNE_CENTS * px_per_cent, mid_y + 15.0 * sy),
+        );
+        painter.rect_filled(
+            zone,
+            CornerRadius::same(2),
+            if view.tuned {
+                alpha(MINT, 56)
+            } else {
+                alpha(NICKEL, 23)
+            },
+        );
+        painter.rect_stroke(
+            zone,
+            CornerRadius::same(2),
+            Stroke::new(1.0, if view.tuned { MINT } else { NICKEL_DIM }),
+            StrokeKind::Inside,
+        );
+        painter.line_segment(
+            [
+                Pos2::new(centre_x, mid_y - 21.0 * sy),
+                Pos2::new(centre_x, mid_y + 21.0 * sy),
+            ],
+            Stroke::new(1.5, NICKEL),
+        );
 
-    picked
-}
-
-/// A chrome disc, faked with a vertical light-dark-light gradient so the
-/// painted button reads as turned metal rather than a flat circle.
-#[cfg(not(feature = "revert-to-old-design"))]
-fn chrome_disc(painter: &Painter, centre: Pos2, radius: f32) {
-    const BANDS: usize = 18;
-    let top = Color32::from_rgb(0xef, 0xf4, 0xf7);
-    let middle = Color32::from_rgb(0x66, 0x72, 0x7a);
-    let bottom = Color32::from_rgb(0xd2, 0xda, 0xdf);
-    let thickness = 2.0 * radius / BANDS as f32 + 0.6;
-    for band in 0..BANDS {
-        let start = -1.0 + 2.0 * band as f32 / BANDS as f32;
-        let end = -1.0 + 2.0 * (band + 1) as f32 / BANDS as f32;
-        let offset = (start + end) * 0.5 * radius;
-        let half = (radius * radius - offset * offset).max(0.0).sqrt();
-        let t = (offset / radius + 1.0) * 0.5;
-        let colour = if t < 0.5 {
-            theme::blend(top, middle, t * 2.0)
+        let marker_x = centre_x
+            + view
+                .marker
+                .clamp(-METER_RANGE_CENTS * 1.15, METER_RANGE_CENTS * 1.15)
+                * px_per_cent;
+        let marker_colour = if !view.has_signal {
+            with_alpha(BRASS, 0.18)
+        } else if view.tuned {
+            MINT
         } else {
-            theme::blend(middle, bottom, (t - 0.5) * 2.0)
+            BRASS
         };
         painter.line_segment(
             [
-                Pos2::new(centre.x - half, centre.y + offset),
-                Pos2::new(centre.x + half, centre.y + offset),
+                Pos2::new(marker_x, mid_y - 21.0 * sy),
+                Pos2::new(marker_x, mid_y + 21.0 * sy),
             ],
-            Stroke::new(thickness, colour),
+            Stroke::new(2.0, marker_colour),
         );
-    }
-}
+        painter.add(Shape::convex_polygon(
+            vec![
+                Pos2::new(marker_x, mid_y - 22.0 * sy),
+                Pos2::new(marker_x + 6.0 * sx, mid_y - 31.0 * sy),
+                Pos2::new(marker_x - 6.0 * sx, mid_y - 31.0 * sy),
+            ],
+            marker_colour,
+            Stroke::new(2.0, marker_colour),
+        ));
+        y += meter_h + gap;
 
-/// How many points one design unit becomes, keeping the labels on screen.
-#[cfg(not(feature = "revert-to-old-design"))]
-fn headstock_unit(width: f32, height: f32) -> f32 {
-    (height * 0.98 / 460.0)
-        .min((width * 0.5 - 6.0) / 206.0)
-        .max(0.35)
-}
+        painter.galley(
+            Pos2::new(rect.center().x - guidance_galley.size().x * 0.5, y),
+            guidance_galley.clone(),
+            guidance_colour,
+        );
+        y += guidance_galley.size().y + gap;
 
-#[cfg(not(feature = "revert-to-old-design"))]
-fn distance_to_segment(point: Pos2, start: Pos2, end: Pos2) -> f32 {
-    let segment = end - start;
-    let length_sq = segment.length_sq();
-    if length_sq <= f32::EPSILON {
-        return point.distance(start);
-    }
-    let t = ((point - start).dot(segment) / length_sq).clamp(0.0, 1.0);
-    point.distance(start + segment * t)
-}
-
-/// The tuning menu, floating above the meter.
-#[cfg(not(feature = "revert-to-old-design"))]
-fn preset_menu(
-    app: &mut ChordaiApp,
-    ui: &mut egui::Ui,
-    scale: f32,
-    position: Pos2,
-    width: f32,
-) {
-    let ctx = ui.ctx().clone();
-    let screen = ctx.content_rect();
-    let current = app.tuner.preset;
-    let mut chosen = None;
-
-    let blocker_id = ui.make_persistent_id("tuner_menu_blocker");
-    let menu_id = ui.make_persistent_id("tuner_preset_menu");
-    let blocker = egui::Area::new(blocker_id)
-        .order(egui::Order::Middle)
-        .fixed_pos(screen.min)
-        .show(&ctx, |ui| {
-            ui.set_min_size(screen.size());
-            ui.allocate_rect(screen, Sense::click())
-        });
-    if blocker.inner.clicked() {
-        app.tuner.menu_open = false;
-    }
-
-    egui::Area::new(menu_id)
-        .order(egui::Order::Foreground)
-        .fixed_pos(position)
-        .show(&ctx, |ui| {
-            egui::Frame::default()
-                .fill(Color32::from_rgba_unmultiplied(16, 33, 48, 250))
-                .stroke(Stroke::new(1.0, theme::LINE))
-                .corner_radius(CornerRadius::same(16))
-                .inner_margin(egui::Margin::same(6))
-                .show(ui, |ui| {
-                    ui.set_width(width);
-                    ui.spacing_mut().item_spacing = Vec2::ZERO;
-                    for (index, tuning) in TUNINGS.iter().enumerate() {
-                        let (row, response) = ui.allocate_exact_size(
-                            Vec2::new(width, 44.0 * scale),
-                            Sense::click(),
-                        );
-                        if response.hovered() {
-                            ui.painter().rect_filled(
-                                row,
-                                CornerRadius::same(11),
-                                theme::SURFACE_2,
-                            );
-                        }
-                        let selected = index == current;
-                        ui.painter().text(
-                            Pos2::new(row.left() + 10.0, row.center().y),
-                            Align2::LEFT_CENTER,
-                            tuning.label,
-                            theme::medium(13.5),
-                            if selected { theme::CREAM } else { theme::CREAM_DIM },
-                        );
-                        let notes = tuning
-                            .notes
-                            .iter()
-                            .map(|note| note_letter(note))
-                            .collect::<Vec<_>>()
-                            .join(" ");
-                        ui.painter().text(
-                            Pos2::new(row.right() - 10.0, row.center().y),
-                            Align2::RIGHT_CENTER,
-                            notes,
-                            theme::regular(11.0),
-                            if selected { theme::CREAM_DIM } else { theme::MUTED },
-                        );
-                        if response.clicked() {
-                            chosen = Some(index);
-                        }
-                    }
-                });
-        });
-
-    if ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
-        app.tuner.menu_open = false;
-    }
-    if let Some(index) = chosen {
-        app.tuner.set_preset(index);
-    }
-}
-
-#[cfg(all(test, not(feature = "revert-to-old-design")))]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_headstock_labels_stay_on_screen() {
-        for width in [320.0, 360.0, 390.0, 411.0, 600.0] {
-            for height in [200.0, 300.0, 450.0, 700.0] {
-                let unit = headstock_unit(width, height);
-                // The label column sits 184 design units out, plus its radius.
-                let edge = 184.0 * unit + 22.0;
-                assert!(
-                    edge <= width * 0.5,
-                    "{width}x{height} pushes the labels {edge} from the centre"
-                );
-                assert!(unit >= 0.35);
-            }
+        let mut x = rect.center().x - data_w * 0.5;
+        for (label, value, unit, width) in laid_out {
+            let centre = x + width * 0.5;
+            painter.galley(
+                Pos2::new(centre - label.size().x * 0.5, y),
+                label.clone(),
+                NICKEL_FAINT,
+            );
+            let value_row_w = value.size().x + 3.0 * scale + unit.size().x;
+            let value_x = centre - value_row_w * 0.5;
+            let value_y = y + label_h + 4.0 * scale;
+            painter.galley(Pos2::new(value_x, value_y), value.clone(), NICKEL);
+            painter.galley(
+                Pos2::new(
+                    value_x + value.size().x + 3.0 * scale,
+                    value_y + value.size().y * 0.15,
+                ),
+                unit,
+                NICKEL_FAINT,
+            );
+            x += width + cell_gap;
         }
     }
-}
 
-#[cfg(not(feature = "revert-to-old-design"))]
-fn alpha(color: Color32, alpha: u8) -> Color32 {
-    Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), alpha)
+    fn guidance(view: &View) -> String {
+        if !view.has_signal {
+            return "PLAY A STRING".to_owned();
+        }
+        if view.pinned.is_some() && view.cents.abs() > WRONG_STRING_CENTS {
+            let letter = note_letter(view.notes[view.active]);
+            let label = match view.active {
+                0 => format!("LOW {letter}"),
+                5 => format!("HIGH {letter}"),
+                _ => letter.to_owned(),
+            };
+            return format!("PLAY THE {label} STRING");
+        }
+        if view.tuned {
+            "IN TUNE".to_owned()
+        } else if view.cents < 0.0 {
+            "TUNE UP".to_owned()
+        } else {
+            "TUNE DOWN".to_owned()
+        }
+    }
+
+    fn format_cents(cents: f32) -> String {
+        let rounded = cents.round() as i32;
+        if rounded == 0 {
+            "0".to_owned()
+        } else if rounded > 0 {
+            format!("+{rounded}")
+        } else {
+            // U+2212 minus aligns with digits; the ASCII hyphen does not.
+            format!("−{}", rounded.abs())
+        }
+    }
+
+    /// Six string rows, thinnest on top. Returns the row that was tapped.
+    fn strings_view(ui: &mut egui::Ui, rect: Rect, view: &View) -> Option<usize> {
+        let painter = ui.painter().clone();
+        let scale = view.scale;
+        let row_h = rect.height() / 6.0;
+        let gap = 12.0 * scale;
+        let name_w = 40.0 * scale;
+        let gauge_w = 44.0 * scale;
+        let active_shown = view.has_signal || view.pinned.is_some();
+        let mut tapped = None;
+
+        for slot in 0..6 {
+            let index = 5 - slot;
+            let row = Rect::from_min_size(
+                Pos2::new(rect.left(), rect.top() + slot as f32 * row_h),
+                Vec2::new(rect.width(), row_h),
+            );
+            let is_active = active_shown && view.active == index;
+            let is_pinned = view.pinned == Some(index);
+            let is_tuned = is_active && view.tuned;
+            let (name_colour, wire_colour) = if is_tuned {
+                (MINT, MINT)
+            } else if is_active {
+                (BRASS, BRASS)
+            } else {
+                (NICKEL_FAINT, NICKEL_FAINT)
+            };
+
+            // Note letter and a small raised octave, matching the readout.
+            let letter = painter.layout_no_wrap(
+                note_letter(view.notes[index]).to_owned(),
+                theme::semibold(17.0 * scale),
+                name_colour,
+            );
+            let octave = painter.layout_no_wrap(
+                note_octave(view.notes[index]).to_owned(),
+                mono(10.0 * scale),
+                with_alpha(name_colour, 0.65),
+            );
+            let name_x = row.left() + if is_pinned { 9.0 * scale } else { 0.0 };
+            painter.galley(
+                Pos2::new(name_x, row.center().y - letter.size().y * 0.5),
+                letter.clone(),
+                name_colour,
+            );
+            painter.galley(
+                Pos2::new(
+                    name_x + letter.size().x + 1.0 * scale,
+                    row.center().y - octave.size().y * 0.5 - 5.0 * scale,
+                ),
+                octave,
+                with_alpha(name_colour, 0.65),
+            );
+            if is_pinned {
+                // A dot marks the string the player pinned, still shown while
+                // the string is silent.
+                painter.circle_filled(
+                    Pos2::new(row.left() + 3.0 * scale, row.center().y),
+                    2.5 * scale,
+                    BRASS,
+                );
+            }
+
+            // The wire itself: a straight line when quiet or in tune, a wave
+            // when out of tune, pinned at both ends like the real thing.
+            let wire_left = row.left() + name_w + gap;
+            let wire_right = row.right() - gauge_w - gap;
+            let gauge = GAUGES[index];
+            let width = (1.0 + (gauge - 0.010) * 62.0) * scale;
+            let points = wire_points(wire_left, wire_right, row.center().y, is_active, view);
+            painter.add(Shape::line(points.clone(), Stroke::new(width, wire_colour)));
+            // The winding on the three wound strings: a fine dark overlay that
+            // turns six lines into six strings.
+            if index <= 2 {
+                let dashes = Shape::dashed_line(
+                    &points,
+                    Stroke::new((width * 0.85).max(1.0), alpha(CASE_DEEP, 140)),
+                    1.0,
+                    2.2,
+                );
+                for dash in dashes {
+                    painter.add(dash);
+                }
+            }
+
+            // Gauge stays visible on every row: it is what tells the two E
+            // strings apart.
+            let gauge_colour = if is_tuned { MINT } else { NICKEL_FAINT };
+            let gauge_alpha = if is_tuned || is_active { 1.0 } else { 0.45 };
+            let gauge_text = format!(".{:03}", (gauge * 1000.0).round() as u32);
+            painter.text(
+                Pos2::new(row.right(), row.center().y),
+                Align2::RIGHT_CENTER,
+                gauge_text,
+                mono(10.0 * scale),
+                with_alpha(gauge_colour, gauge_alpha),
+            );
+
+            let response = ui.interact(
+                row,
+                ui.make_persistent_id(("tuner_string", index)),
+                Sense::click(),
+            );
+            if response.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            if response.clicked() {
+                tapped = Some(index);
+            }
+        }
+        tapped
+    }
+
+    fn wire_points(left: f32, right: f32, mid_y: f32, is_active: bool, view: &View) -> Vec<Pos2> {
+        const CYCLES: f32 = 3.0;
+        const POINTS: usize = 48;
+        let amplitude = if is_active && view.has_signal {
+            let error = (view.cents.abs() / METER_RANGE_CENTS).clamp(0.0, 1.0);
+            // The power curve keeps small errors visible; linear would make
+            // ±5 cents look identical to perfect.
+            error.powf(0.7) * 5.5 * view.scale
+        } else {
+            0.0
+        };
+        (0..=POINTS)
+            .map(|i| {
+                let t = i as f32 / POINTS as f32;
+                let x = left + (right - left) * t;
+                // Fixed at nut and bridge, free in the middle.
+                let envelope = (std::f32::consts::PI * t).sin();
+                let y = mid_y + amplitude * envelope * (TAU * CYCLES * t - view.phase).sin();
+                Pos2::new(x, y)
+            })
+            .collect()
+    }
+
+    /// The controls row: preset pill, Auto button and the microphone button.
+    /// Returns the preset pill rect so the menu can open above it.
+    fn controls_view(app: &mut ChordaiApp, ui: &mut egui::Ui, rect: Rect, scale: f32) -> Rect {
+        let painter = ui.painter().clone();
+        let radius = (10.0 * scale).round() as u8;
+        let gap = 10.0 * scale;
+
+        let preset_label = TUNINGS[app.tuner.preset].label;
+        let preset_font = theme::medium((13.0 * scale).max(11.5));
+        let preset_text = painter.layout_no_wrap(preset_label.to_owned(), preset_font, NICKEL_DIM);
+        let preset_w = (preset_text.size().x + 34.0 * scale)
+            .min(rect.width() * 0.36)
+            .max(72.0 * scale);
+        let auto_w = (74.0 * scale).max(64.0);
+        let preset = Rect::from_min_size(rect.min, Vec2::new(preset_w, rect.height()));
+        let auto = Rect::from_min_size(
+            Pos2::new(preset.right() + gap, rect.top()),
+            Vec2::new(auto_w, rect.height()),
+        );
+        let primary = Rect::from_min_size(
+            Pos2::new(auto.right() + gap, rect.top()),
+            Vec2::new((rect.right() - auto.right() - gap).max(0.0), rect.height()),
+        );
+
+        // Preset pill: a chip that opens the tuning menu.
+        painter.rect_filled(preset, CornerRadius::same(radius), FELT);
+        painter.rect_stroke(
+            preset,
+            CornerRadius::same(radius),
+            Stroke::new(1.0, FELT_EDGE),
+            StrokeKind::Inside,
+        );
+        let clipped = painter.with_clip_rect(preset.shrink2(Vec2::new(8.0 * scale, 0.0)));
+        clipped.galley(
+            Pos2::new(
+                preset.left() + 13.0 * scale,
+                preset.center().y - preset_text.size().y * 0.5,
+            ),
+            preset_text.clone(),
+            NICKEL_DIM,
+        );
+        let chevron = Pos2::new(preset.right() - 14.0 * scale, preset.center().y);
+        let chevron_stroke = Stroke::new(1.5, NICKEL_DIM);
+        painter.line_segment(
+            [
+                chevron + Vec2::new(-4.0, -2.0),
+                chevron + Vec2::new(0.0, 2.0),
+            ],
+            chevron_stroke,
+        );
+        painter.line_segment(
+            [
+                chevron + Vec2::new(0.0, 2.0),
+                chevron + Vec2::new(4.0, -2.0),
+            ],
+            chevron_stroke,
+        );
+        let preset_response = ui.interact(
+            preset,
+            ui.make_persistent_id("tuner_preset"),
+            Sense::click(),
+        );
+        if preset_response.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        if preset_response.clicked() {
+            app.tuner.menu_open = !app.tuner.menu_open;
+        }
+
+        // Auto button: pressed styling when the tuner is not pinned.
+        let auto_on = app.tuner.target.is_none();
+        let (auto_fill, auto_border, auto_text) = if auto_on {
+            (theme::blend(FELT, BRASS, 0.10), alpha(BRASS, 115), BRASS)
+        } else {
+            (FELT, FELT_EDGE, NICKEL_DIM)
+        };
+        painter.rect_filled(auto, CornerRadius::same(radius), auto_fill);
+        painter.rect_stroke(
+            auto,
+            CornerRadius::same(radius),
+            Stroke::new(1.0, auto_border),
+            StrokeKind::Inside,
+        );
+        painter.text(
+            auto.center(),
+            Align2::CENTER_CENTER,
+            "Auto",
+            theme::semibold((15.0 * scale).max(13.0)),
+            auto_text,
+        );
+        let auto_response = ui.interact(auto, ui.make_persistent_id("tuner_auto"), Sense::click());
+        if auto_response.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        if auto_response.clicked() && !auto_on {
+            app.tuner.select(None);
+        }
+
+        // Primary button follows the microphone state: Enable or Try again
+        // when permission is missing, Stop while listening, Start when paused.
+        enum Primary {
+            Enable,
+            Retry,
+            Stop,
+            Start,
+            Unavailable,
+        }
+        let (primary_action, label) = match app.tuner.mic {
+            MicPermission::Granted if app.tuner.paused() => (Primary::Start, "Start tuning"),
+            MicPermission::Granted => (Primary::Stop, "Stop"),
+            MicPermission::Unknown => (Primary::Enable, "Enable microphone"),
+            MicPermission::Denied => (Primary::Retry, "Try again"),
+            MicPermission::Unavailable => (Primary::Unavailable, "No microphone"),
+        };
+        let (fill, border, ink) = match primary_action {
+            Primary::Stop => (Color32::TRANSPARENT, Some(FELT_EDGE), NICKEL_DIM),
+            Primary::Unavailable => (FELT, Some(FELT_EDGE), NICKEL_DIM),
+            _ => (BRASS, None, INK_ON_BRASS),
+        };
+        painter.rect_filled(primary, CornerRadius::same(radius), fill);
+        if let Some(border) = border {
+            painter.rect_stroke(
+                primary,
+                CornerRadius::same(radius),
+                Stroke::new(1.0, border),
+                StrokeKind::Inside,
+            );
+        }
+        let label_galley = painter.layout_no_wrap(
+            label.to_owned(),
+            theme::semibold((15.0 * scale).max(13.0)),
+            ink,
+        );
+        let clipped = painter.with_clip_rect(primary);
+        clipped.galley(
+            Pos2::new(
+                primary.center().x - label_galley.size().x * 0.5,
+                primary.center().y - label_galley.size().y * 0.5,
+            ),
+            label_galley,
+            ink,
+        );
+        if !matches!(primary_action, Primary::Unavailable) {
+            let primary_response = ui.interact(
+                primary,
+                ui.make_persistent_id("tuner_primary"),
+                Sense::click(),
+            );
+            if primary_response.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            if primary_response.clicked() {
+                match primary_action {
+                    Primary::Stop => app.tuner.set_paused(true),
+                    Primary::Start => app.tuner.set_paused(false),
+                    Primary::Enable | Primary::Retry => app.request_microphone(),
+                    Primary::Unavailable => {}
+                }
+            }
+        }
+        preset
+    }
+
+    /// The tuning menu, floating above the controls.
+    fn preset_menu(app: &mut ChordaiApp, ui: &mut egui::Ui, scale: f32, pill: Rect) {
+        let ctx = ui.ctx().clone();
+        let screen = ctx.content_rect();
+        let current = app.tuner.preset;
+        let mut chosen = None;
+
+        let blocker_id = ui.make_persistent_id("tuner_menu_blocker");
+        let menu_id = ui.make_persistent_id("tuner_preset_menu");
+        let blocker = egui::Area::new(blocker_id)
+            .order(egui::Order::Middle)
+            .fixed_pos(screen.min)
+            .show(&ctx, |ui| {
+                ui.set_min_size(screen.size());
+                ui.allocate_rect(screen, Sense::click())
+            });
+        if blocker.inner.clicked() {
+            app.tuner.menu_open = false;
+        }
+
+        let row_h = 44.0 * scale;
+        let width = (300.0 * scale)
+            .min(screen.width() - 24.0 * scale)
+            .max(pill.width());
+        let height = 12.0 * scale + row_h * 7.0;
+        let x = pill
+            .left()
+            .min(screen.right() - width - 12.0 * scale)
+            .max(12.0 * scale);
+        let min_y = app.insets.top as f32 + 8.0 * scale;
+        let mut y = pill.top() - 8.0 * scale - height;
+        if y < min_y {
+            y = pill.bottom() + 8.0 * scale;
+        }
+
+        egui::Area::new(menu_id)
+            .order(egui::Order::Foreground)
+            .fixed_pos(Pos2::new(x, y))
+            .show(&ctx, |ui| {
+                egui::Frame::default()
+                    .fill(CASE_DEEP)
+                    .stroke(Stroke::new(1.0, FELT_EDGE))
+                    .corner_radius(CornerRadius::same(14))
+                    .inner_margin(egui::Margin::same(6))
+                    .show(ui, |ui| {
+                        ui.set_width(width - 12.0);
+                        ui.spacing_mut().item_spacing = Vec2::ZERO;
+                        for (index, tuning) in TUNINGS.iter().enumerate() {
+                            let (row, response) = ui.allocate_exact_size(
+                                Vec2::new(width - 12.0, row_h),
+                                Sense::click(),
+                            );
+                            if response.hovered() {
+                                ui.painter().rect_filled(row, CornerRadius::same(10), FELT);
+                            }
+                            let selected = index == current;
+                            ui.painter().text(
+                                Pos2::new(row.left() + 10.0, row.center().y),
+                                Align2::LEFT_CENTER,
+                                tuning.label,
+                                theme::medium(13.5),
+                                if selected { BRASS_BRIGHT } else { NICKEL },
+                            );
+                            let notes = tuning
+                                .notes
+                                .iter()
+                                .map(|note| note_letter(note))
+                                .collect::<Vec<_>>()
+                                .join(" ");
+                            ui.painter().text(
+                                Pos2::new(row.right() - 10.0, row.center().y),
+                                Align2::RIGHT_CENTER,
+                                notes,
+                                mono(10.5),
+                                NICKEL_FAINT,
+                            );
+                            if response.clicked() {
+                                chosen = Some(index);
+                            }
+                        }
+                    });
+            });
+
+        if ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
+            app.tuner.menu_open = false;
+        }
+        if let Some(index) = chosen {
+            app.tuner.set_preset(index);
+        }
+    }
 }
 
 #[cfg(feature = "revert-to-old-design")]
 mod old_design {
-    use chordai_core::tuner::STRINGS;
-    use eframe::egui::{self, Align2, CornerRadius, Pos2, Sense, Stroke, StrokeKind, Vec2};
     use crate::app::ChordaiApp;
     use crate::ui::theme;
+    use chordai_core::tuner::STRINGS;
+    use eframe::egui::{self, Align2, CornerRadius, Pos2, Sense, Stroke, StrokeKind, Vec2};
 
     /// Simple tuner without mic permission cards - the old design
     pub fn show_tuner(app: &ChordaiApp, ui: &mut egui::Ui) {

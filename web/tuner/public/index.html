@@ -1,0 +1,108 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<!-- viewport-fit=cover lets the layout reach under the notch and home indicator;
+     the safe-area insets in style.css put the content back inside them. -->
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+<meta name="description" content="A guitar tuner that runs entirely in your browser.">
+<meta name="theme-color" content="#0B1A1C">
+<meta name="color-scheme" content="dark">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Tuner">
+<title>Guitar Tuner</title>
+<link rel="manifest" href="./manifest.webmanifest">
+<!-- iOS ignores the manifest's icons for the Home Screen and uses this one. -->
+<link rel="apple-touch-icon" href="./apple-touch-icon.png">
+<link rel="stylesheet" href="./style.css">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='7' fill='%230B1A1C'/><g stroke='%23C9A227' stroke-linecap='round'><path d='M7 11h18' stroke-width='3.4'/><path d='M7 16h18' stroke-width='2'/><path d='M7 21h18' stroke-width='1'/></g></svg>">
+</head>
+<body>
+
+<div class="app" id="app" data-state="idle">
+
+  <header class="topbar">
+    <h1 class="wordmark">Guitar Tuner</h1>
+    <p class="status" id="status" role="status" aria-live="polite">Ready</p>
+  </header>
+
+  <!-- ── Readout ─────────────────────────────────────────────────────── -->
+  <main class="readout">
+    <div class="note" aria-hidden="true">
+      <span class="note-letter" id="noteLetter">—</span><span class="note-octave" id="noteOctave"></span>
+    </div>
+
+    <!-- The visual meter is decorative; this line is the accessible reading. -->
+    <p class="sr-only" id="reading" role="status" aria-live="polite"></p>
+
+    <svg class="meter" id="meter" viewBox="0 0 400 78" preserveAspectRatio="none" aria-hidden="true">
+      <g class="meter-ticks" id="meterTicks"></g>
+      <!-- The ±5 cent window: the target you are actually aiming for. -->
+      <rect class="meter-zone" id="meterZone" x="180" y="20" width="40" height="30" rx="2"/>
+      <line class="meter-centre" x1="200" y1="14" x2="200" y2="56"/>
+      <!-- Drawn around a local origin; tuner.js translates the group to the
+           deviation. The stem spans exactly the tick height so it reads as part
+           of the scale rather than a line pointing off it. -->
+      <g class="meter-marker" id="meterMarker">
+        <line x1="0" y1="-21" x2="0" y2="21"/>
+        <path d="M0 -22 L6 -31 L-6 -31 Z"/>
+      </g>
+    </svg>
+
+    <p class="guidance" id="guidance">Play a string</p>
+
+    <dl class="data">
+      <div class="data-cell">
+        <dt>Detected</dt>
+        <dd><span id="hz">—</span> <i>Hz</i></dd>
+      </div>
+      <div class="data-cell">
+        <dt>Deviation</dt>
+        <dd><span id="cents">—</span> <i>¢</i></dd>
+      </div>
+      <div class="data-cell">
+        <dt>Target</dt>
+        <dd><span id="targetHz">—</span> <i>Hz</i></dd>
+      </div>
+    </dl>
+  </main>
+
+  <!-- ── Strings ─────────────────────────────────────────────────────── -->
+  <!-- Six real buttons rather than a dropdown: bigger targets, one tap instead
+       of three, and the whole row doubles as the tuning display. -->
+  <nav class="strings" id="strings" aria-label="String">
+    <!-- populated by tuner.js -->
+  </nav>
+
+  <!-- ── Controls ────────────────────────────────────────────────────── -->
+  <footer class="controls">
+    <button class="btn btn-ghost" id="autoBtn" type="button" aria-pressed="true">
+      Auto
+    </button>
+    <button class="btn btn-primary" id="powerBtn" type="button">
+      Start tuning
+    </button>
+  </footer>
+
+  <!-- ── Blocking messages ───────────────────────────────────────────── -->
+  <div class="notice" id="notice" hidden>
+    <h2 class="notice-title" id="noticeTitle"></h2>
+    <p class="notice-body" id="noticeBody"></p>
+    <button class="btn btn-primary" id="noticeAction" type="button" hidden></button>
+    <!-- Facts that identify a failure, for when there is no console to read. -->
+    <p class="notice-diagnostics" id="noticeDiagnostics" hidden></p>
+  </div>
+
+</div>
+
+<noscript>
+  <div class="notice notice-static">
+    <h2 class="notice-title">JavaScript is switched off</h2>
+    <p class="notice-body">This tuner analyses microphone audio in the browser, so it needs JavaScript to run.</p>
+  </div>
+</noscript>
+
+<script type="module" src="./tuner.js"></script>
+</body>
+</html>

@@ -220,6 +220,10 @@ impl ChordaiApp {
         // A permission granted in an earlier session should not need a tap.
         crate::android::refresh_mic_permission();
         app.tuner.mic = crate::android::mic_permission();
+        // Unpack the tuner web app for the WebView that replaces the native
+        // tuner page on Android.
+        #[cfg(all(target_os = "android", not(feature = "revert-to-old-design")))]
+        crate::android::install_tuner_web(&app.root);
         #[cfg(target_os = "android")]
         {
             // Check only on Android: the installer is an Android component and
@@ -946,7 +950,10 @@ impl ChordaiApp {
         #[cfg(target_os = "android")]
         {
             let navigable = self.back_navigable();
-            if navigable && crate::android::take_back_press() {
+            // Gesture back arrives through `nativeBack`; the 3-button back key
+            // reaches the native input queue as BrowserBack instead.
+            let back_key = ui.input(|input| input.key_pressed(egui::Key::BrowserBack));
+            if navigable && (crate::android::take_back_press() || back_key) {
                 if self.history_open || self.link_open {
                     self.history_open = false;
                     self.link_open = false;
@@ -961,6 +968,21 @@ impl ChordaiApp {
             }
         }
         self.refresh_insets();
+        // Keep the WebView in step with the current screen and page geometry.
+        #[cfg(all(target_os = "android", not(feature = "revert-to-old-design")))]
+        {
+            let visible = self.screen == Screen::Tuner;
+            let ppp = ui.ctx().pixels_per_point();
+            let viewport = ui.ctx().input(|input| input.viewport_rect());
+            let top_px = (self.insets.top * ppp).round() as i32;
+            let height_pts = (viewport.height()
+                - self.insets.top
+                - theme::NAV_HEIGHT
+                - self.insets.bottom)
+                .max(0.0);
+            let height_px = (height_pts * ppp).round() as i32;
+            crate::android::sync_tuner_web(visible, top_px, height_px);
+        }
         self.poll_jobs();
         #[cfg(target_os = "android")]
         self.poll_install();
@@ -985,10 +1007,18 @@ impl ChordaiApp {
             ui.ctx().request_repaint_after(Duration::from_millis(250));
         }
         // The tuner listens only while its page is open, so the microphone is
-        // released the moment the player leaves the tab.
-        if self.screen == Screen::Tuner {
+        // released the moment the player leaves the tab. On Android the page
+        // is the web app in a WebView, so the native microphone path stays off.
+        let native_tuner = !cfg!(all(
+            target_os = "android",
+            not(feature = "revert-to-old-design")
+        ));
+        if native_tuner && self.screen == Screen::Tuner {
             self.tuner.tick(ui.ctx());
         } else {
+            #[cfg(not(feature = "revert-to-old-design"))]
+            self.tuner.leave();
+            #[cfg(feature = "revert-to-old-design")]
             self.tuner.stop();
         }
         // One platform-clock read per frame at most; the rest is extrapolated.
@@ -1038,7 +1068,7 @@ impl ChordaiApp {
                 0.0
             }
             + self.insets.top;
-        // The tuner is a full-bleed page of its own: it draws its preset row
+        // The tuner is a full-bleed page of its own: it draws its own header
         // where the app bar would sit, so the bar would only duplicate it.
         if self.screen != Screen::Tuner {
             egui::Panel::top("app_bar")

@@ -1,23 +1,37 @@
 //! Live tuner state: keeps a window of microphone samples, runs the pitch
 //! detector and smooths the reading so the needle settles instead of twitching.
+//!
+//! The smoothing pipeline follows open-guitar-tuner: a clarity gate, a median
+//! of five frequency estimates, then an adaptive cents smoother that damps
+//! small wobbles hard and lets real jumps through.
 
+use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
-use chordai_core::tuner::{self, Reading};
+use chordai_core::tuner::{self, Pitch, Reading};
 use eframe::egui;
 
 use crate::android::MicPermission;
 
 /// Capture rate the Android recorder is opened at.
 pub(crate) const SAMPLE_RATE: f32 = 44_100.0;
-/// Samples the detector looks at: about 93 ms, long enough for the low E and
-/// short enough that the note follows the hand.
-const WINDOW: usize = 4096;
-/// Detect a few times a second rather than on every frame; the difference
-/// function is the most expensive thing on this screen.
-const DETECT_EVERY: Duration = Duration::from_millis(90);
-/// Let the needle fall once the string has stopped ringing.
-const FALL_AFTER: Duration = Duration::from_millis(900);
+/// Samples the detector looks at: about 46 ms, enough for the low E and short
+/// enough that the note follows the hand.
+const WINDOW: usize = 2048;
+/// Detect at least this often; the difference function is the most expensive
+/// thing on this screen.
+const DETECT_EVERY: Duration = Duration::from_millis(50);
+/// Let the readout go idle once the string has stopped ringing.
+const FALL_AFTER: Duration = Duration::from_millis(400);
+/// Estimates below this clarity are discarded rather than displayed.
+const CLARITY_GATE: f32 = 0.85;
+/// Frequency estimates kept by the median filter.
+const MEDIAN_SAMPLES: usize = 5;
+/// Adaptive cents smoother: heavy damping for small moves, fast tracking for
+/// real jumps, with `knee` the deviation where it reaches full speed.
+const SMOOTH_SLOW: f32 = 0.08;
+const SMOOTH_FAST: f32 = 0.55;
+const SMOOTH_KNEE: f32 = 15.0;
 
 /// One of the tunings the player can pick from, low string first.
 pub(crate) struct TuningPreset {
@@ -63,12 +77,21 @@ pub(crate) fn frequencies(preset: usize) -> [f32; 6] {
     preset.notes.map(frequency)
 }
 
-/// The note name without its octave, as the headstock labels show it.
+/// The note name without its octave, as the string labels show it.
 pub(crate) fn note_letter(note: &str) -> &str {
     let end = note
         .find(|character: char| character.is_ascii_digit() || character == '-')
         .unwrap_or(note.len());
     &note[..end]
+}
+
+/// The octave of a note name such as `A2` or `F#3`.
+#[cfg(not(feature = "revert-to-old-design"))]
+pub(crate) fn note_octave(note: &str) -> &str {
+    let split = note
+        .find(|character: char| character.is_ascii_digit() || character == '-')
+        .unwrap_or(note.len());
+    &note[split..]
 }
 
 /// Equal-tempered frequency of a note such as `A2` or `F#3`, A4 = 440 Hz.
@@ -96,21 +119,92 @@ pub(crate) fn frequency(note: &str) -> f32 {
     440.0 * 2f32.powf((midi - 69) as f32 / 12.0)
 }
 
+/// Median of the last few frequency estimates. It runs on frequency, before
+/// any string is chosen, so one octave-out frame at a pluck's attack cannot
+/// drag the reading onto the wrong string.
+struct MedianFilter {
+    values: VecDeque<f32>,
+}
+
+impl MedianFilter {
+    fn new() -> Self {
+        Self {
+            values: VecDeque::with_capacity(MEDIAN_SAMPLES),
+        }
+    }
+
+    /// Push one estimate; returns the median once the window is full.
+    fn push(&mut self, value: f32) -> Option<f32> {
+        if self.values.len() == MEDIAN_SAMPLES {
+            self.values.pop_front();
+        }
+        self.values.push_back(value);
+        if self.values.len() < MEDIAN_SAMPLES {
+            return None;
+        }
+        let mut sorted: [f32; MEDIAN_SAMPLES] = std::array::from_fn(|i| self.values[i]);
+        sorted.sort_by(f32::total_cmp);
+        Some(sorted[MEDIAN_SAMPLES / 2])
+    }
+
+    fn reset(&mut self) {
+        self.values.clear();
+    }
+}
+
+/// Adaptive smoothing on cents: small wobbles are damped hard, real jumps pass
+/// through almost immediately. Cents, not hertz, so `knee` means the same
+/// thing on every string.
+struct CentsSmoother {
+    value: Option<f32>,
+}
+
+impl CentsSmoother {
+    fn new() -> Self {
+        Self { value: None }
+    }
+
+    fn push(&mut self, value: f32) -> f32 {
+        let Some(current) = self.value else {
+            self.value = Some(value);
+            return value;
+        };
+        let deviation = (value - current).abs();
+        let blend = (deviation / SMOOTH_KNEE).clamp(0.0, 1.0);
+        let alpha = SMOOTH_SLOW + (SMOOTH_FAST - SMOOTH_SLOW) * blend;
+        let next = current + alpha * (value - current);
+        self.value = Some(next);
+        next
+    }
+
+    fn reset(&mut self) {
+        self.value = None;
+    }
+}
+
 pub(crate) struct Tuner {
     pub(crate) mic: MicPermission,
     pub(crate) reading: Option<Reading>,
     /// The string the player picked to tune, or `None` for Auto.
     #[cfg(not(feature = "revert-to-old-design"))]
     pub(crate) target: Option<usize>,
+    /// The string shown last, so the readout stays on it while silent.
+    #[cfg(not(feature = "revert-to-old-design"))]
+    pub(crate) last_string: Option<usize>,
     /// Which tuning in [`TUNINGS`] is being used.
     #[cfg(not(feature = "revert-to-old-design"))]
     pub(crate) preset: usize,
     /// Whether the preset menu is open.
     #[cfg(not(feature = "revert-to-old-design"))]
     pub(crate) menu_open: bool,
+    /// The player pressed Stop; the microphone stays closed until Start.
+    #[cfg(not(feature = "revert-to-old-design"))]
+    paused: bool,
     samples: Vec<f32>,
     /// When a note was last heard, so silence can clear the display.
     heard_at: Option<Instant>,
+    median: MedianFilter,
+    smoother: CentsSmoother,
     /// Smoothed cents, so a slightly noisy reading does not shake the needle.
     cents: f32,
     /// Whether the reading was already in tune, so the haptic tick fires once
@@ -132,11 +226,17 @@ impl Tuner {
             #[cfg(not(feature = "revert-to-old-design"))]
             target: None,
             #[cfg(not(feature = "revert-to-old-design"))]
+            last_string: None,
+            #[cfg(not(feature = "revert-to-old-design"))]
             preset: 0,
             #[cfg(not(feature = "revert-to-old-design"))]
             menu_open: false,
+            #[cfg(not(feature = "revert-to-old-design"))]
+            paused: false,
             samples: Vec::with_capacity(WINDOW),
             heard_at: None,
+            median: MedianFilter::new(),
+            smoother: CentsSmoother::new(),
             cents: 0.0,
             #[cfg(not(feature = "revert-to-old-design"))]
             tuned: false,
@@ -158,9 +258,57 @@ impl Tuner {
         }
         self.preset = preset;
         self.reading = None;
+        self.last_string = None;
         self.heard_at = None;
         self.cents = 0.0;
         self.tuned = false;
+        self.median.reset();
+        self.smoother.reset();
+    }
+
+    /// Pin a string, or pass `None` to return to Auto. The filters restart so
+    /// the new string starts from a clean reading instead of the old one.
+    #[cfg(not(feature = "revert-to-old-design"))]
+    pub(crate) fn select(&mut self, target: Option<usize>) {
+        self.target = target.map(|index| index.min(5));
+        self.reading = None;
+        self.heard_at = None;
+        self.cents = 0.0;
+        self.tuned = false;
+        self.median.reset();
+        self.smoother.reset();
+    }
+
+    /// Close the microphone on request, keeping the page open.
+    #[cfg(not(feature = "revert-to-old-design"))]
+    pub(crate) fn set_paused(&mut self, paused: bool) {
+        if self.paused == paused {
+            return;
+        }
+        self.paused = paused;
+        self.reading = None;
+        self.heard_at = None;
+        self.cents = 0.0;
+        self.tuned = false;
+        self.median.reset();
+        self.smoother.reset();
+        self.last_detect = None;
+        if paused {
+            self.stop();
+        }
+    }
+
+    #[cfg(not(feature = "revert-to-old-design"))]
+    pub(crate) fn paused(&self) -> bool {
+        self.paused
+    }
+
+    /// Reset the stopped state when the page is left, so the next visit
+    /// listens again as before.
+    #[cfg(not(feature = "revert-to-old-design"))]
+    pub(crate) fn leave(&mut self) {
+        self.paused = false;
+        self.stop();
     }
 
     /// The open-string note names of the current tuning, low to high.
@@ -177,6 +325,11 @@ impl Tuner {
         }
         self.mic = crate::android::mic_permission();
         if self.mic != MicPermission::Granted {
+            self.stop();
+            return;
+        }
+        #[cfg(not(feature = "revert-to-old-design"))]
+        if self.paused {
             self.stop();
             return;
         }
@@ -202,7 +355,7 @@ impl Tuner {
         let due = self
             .last_detect
             .is_none_or(|last| last.elapsed() >= DETECT_EVERY);
-        if due && self.samples.len() >= WINDOW / 2 {
+        if due && self.samples.len() >= WINDOW {
             self.last_detect = Some(Instant::now());
             self.detect();
         }
@@ -218,7 +371,7 @@ impl Tuner {
                 self.tuned = false;
             }
         }
-        ctx.request_repaint_after(Duration::from_millis(60));
+        ctx.request_repaint_after(Duration::from_millis(30));
     }
 
     fn detect(&mut self) {
@@ -227,36 +380,45 @@ impl Tuner {
         };
         // A barely periodic signal is usually a hand on the strings or the
         // room, not a note.
-        if pitch.clarity < 0.35 {
+        if pitch.clarity < CLARITY_GATE {
             return;
         }
+        // Reject isolated octave-out frames before they can pick a string.
+        let Some(frequency) = self.median.push(pitch.frequency) else {
+            return;
+        };
+        let pitch = Pitch {
+            frequency,
+            clarity: pitch.clarity,
+        };
         #[cfg(not(feature = "revert-to-old-design"))]
-        let frequencies = frequencies(self.preset);
+        let targets = frequencies(self.preset);
         #[cfg(not(feature = "revert-to-old-design"))]
         let mut reading = match self.target {
-            Some(index) => tuner::read_for_string_against(pitch, &frequencies, index),
-            None => tuner::read_against(pitch, &frequencies),
+            Some(index) => tuner::read_for_string_against(pitch, &targets, index),
+            None => tuner::read_against(pitch, &targets),
         };
         #[cfg(feature = "revert-to-old-design")]
         let mut reading = tuner::read(pitch);
-        if let Some(previous) = self.reading
-            && previous.string == reading.string
-        {
-            // Heavier smoothing keeps the needle from twitching on a plucked
-            // string; a new string still snaps straight to its reading.
-            const NEEDLE_SMOOTHING: f32 = 0.8;
-            self.cents =
-                self.cents * NEEDLE_SMOOTHING + reading.cents * (1.0 - NEEDLE_SMOOTHING);
-            reading.cents = self.cents;
-        } else {
-            self.cents = reading.cents;
+
+        // Switching strings is a jump, not a drift; carrying the old smoothing
+        // state across would make the marker sweep between them.
+        let switched = self
+            .reading
+            .is_some_and(|previous| previous.string != reading.string);
+        if switched {
+            self.smoother.reset();
         }
+        self.cents = self.smoother.push(reading.cents);
+        reading.cents = self.cents;
+
         #[cfg(not(feature = "revert-to-old-design"))]
         {
             let fresh = self
                 .reading
                 .is_none_or(|previous| previous.string != reading.string);
             self.settle(fresh, &reading);
+            self.last_string = Some(reading.string);
         }
         self.reading = Some(reading);
         self.heard_at = Some(Instant::now());
@@ -287,10 +449,10 @@ impl Tuner {
         }
         self.samples.clear();
         // Nothing is being heard once the page closes, so do not leave the
-        // last string lit when it reopens.
+        // last reading lit when it reopens.
         self.reading = None;
         self.heard_at = None;
-                #[cfg(not(feature = "revert-to-old-design"))]
+        #[cfg(not(feature = "revert-to-old-design"))]
         {
             self.tuned = false;
         }
@@ -317,6 +479,7 @@ mod tests {
         assert!((frequency("F#3") - 185.0).abs() < 0.05);
         assert_eq!(note_letter("F#3"), "F#");
         assert_eq!(note_letter("Eb2"), "Eb");
+        assert_eq!(note_octave("F#3"), "3");
 
         let standard = frequencies(0);
         for (index, string) in chordai_core::tuner::STRINGS.iter().enumerate() {
@@ -343,5 +506,13 @@ mod tests {
         tuner.settle(true, &reading(2, 0.0));
         assert!(tuner.tuned);
     }
-}
 
+    #[test]
+    fn the_median_ignores_one_octave_out_frame() {
+        let mut median = MedianFilter::new();
+        for value in [110.0, 109.9, 220.0, 110.1, 110.0] {
+            let _ = median.push(value);
+        }
+        assert_eq!(median.push(110.0), Some(110.0));
+    }
+}

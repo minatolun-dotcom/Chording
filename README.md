@@ -23,9 +23,10 @@ behaviour. Nothing from it is loaded at runtime.
 - URL import: direct audio URLs, YouTube, and SoundCloud
 - Local and downloaded audio in MP3, M4A/AAC, WAV, FLAC, OGG and AIFF
 - Android file picker (SAF) and a desktop file picker
-- A guitar tuner: the microphone hears the string and the headstock lights it
-  up. Leave it on Auto or tap a string to tune that one, and the screen says
-  plainly whether to tune up or down
+- A guitar tuner: the complete [open-guitar-tuner](https://github.com/brings-me-my-scarves-and-water/open-guitar-tuner)
+  web app (UI, design, functions and YIN pitch detector) runs in the tuner
+  page. On Android it is hosted in a WebView; in a browser it runs from
+  `web/tuner/` with `python3 scripts/serve-tuner-web.py`
 - A persistent library (`library.json`, `audio/`, `analyses/`)
 - A dark navy / cream mobile UI modelled on Chordai: bottom tabs, a waveform
   timeline with cream chord pills, and a tuner headstock. Figtree is
@@ -47,11 +48,12 @@ The app is designed as a phone app first:
   playback; tapping a beat opens the chord correction sheet. Three compact
   guitar diagrams below the timeline share one baseline and show the previous,
   current and next chord as playback moves.
-- **Tuner** - the tip of the neck with all six strings. Auto follows whatever
-  is played, or tap a string to hear its pitch and hold the reading on it; the
-  note sits above a plain Tune up / Tune down / In tune answer. The microphone
-  is opened only while the page is visible, and Android's RECORD_AUDIO
-  permission is requested the first time it is needed.
+- **Tuner** - the open-guitar-tuner web app: a case-green readout, a ±50 cent
+  meter with a ±5 cent target band, six string rows and Auto / Start tuning
+  controls. On Android it runs in a WebView over the tuner page area, above
+  the native bottom navigation. The microphone is opened only while tuning,
+  and Android's RECORD_AUDIO permission is requested the first time it is
+  needed.
 
 Navigation is a bottom bar with an active pill. The bar is hidden on the song
 screen, which uses a back arrow and a Re-analyse action instead. The Android
@@ -73,7 +75,8 @@ for tempo. There are no ML models in this version.
 ## Repository layout
 
 ```
-scripts/             Fetch helpers for the real-recording benchmark
+scripts/             Fetch helpers for the real-recording benchmark and the tuner web server
+web/tuner/           open-guitar-tuner web app (MIT), used as the tuner page
 crates/core/         Pure Rust engine (no Android dependencies)
   src/audio.rs      Symphonia decoding to mono 44.1 kHz PCM
   src/analysis/     Chroma, chords, key, tempo, top-level analyze()
@@ -90,7 +93,7 @@ crates/app/         eframe UI and Android entry point
   src/preview.rs    Test-only CPU renderer that writes phone-layout screenshots
   assets/           Figtree TTFs and the OFL licence
   res/              Android theme colours/styles and launcher icon
-  java/             File picker, audio player and microphone helpers
+  java/             File picker, audio player, microphone and tuner WebView helpers
 docs/               Design, plan, and verification notes
 ```
 

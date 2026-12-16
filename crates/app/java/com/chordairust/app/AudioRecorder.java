@@ -70,37 +70,59 @@ public final class AudioRecorder {
         // between blocks.
         int buffer = Math.max(minimum, sampleRate / 8);
 
-        AudioRecord created;
-        try {
-            created = new AudioRecord(
-                    MediaRecorder.AudioSource.MIC,
-                    sampleRate,
-                    AudioFormat.CHANNEL_IN_MONO,
-                    AudioFormat.ENCODING_PCM_16BIT,
-                    buffer);
-        } catch (RuntimeException error) {
-            throw new IllegalStateException(error.getMessage(), error);
-        }
-        if (created.getState() != AudioRecord.STATE_INITIALIZED) {
-            created.release();
-            throw new IllegalStateException("the microphone is not available");
-        }
-
-        record = created;
+        record = open(sampleRate, buffer);
         running = true;
-        try {
-            record.startRecording();
-        } catch (RuntimeException error) {
-            running = false;
-            record.release();
-            record = null;
-            throw new IllegalStateException(error.getMessage(), error);
-        }
 
         Thread reader = new Thread(AudioRecorder::readLoop, "chordai-mic");
         reader.setDaemon(true);
         worker = reader;
         reader.start();
+    }
+
+    /**
+     * Open the microphone, preferring a source with no speech processing.
+     *
+     * Echo cancellation, noise suppression and automatic gain are tuned for
+     * speech: they gate a sustained guitar note or pump its level as it decays.
+     * UNPROCESSED is the raw source; VOICE_RECOGNITION keeps gain fixed on many
+     * devices; MIC is the last resort. A source that fails to open falls
+     * through to the next one instead of leaving the tuner without audio.
+     */
+    private static AudioRecord open(int sampleRate, int buffer) {
+        int[] sources = new int[] {
+            MediaRecorder.AudioSource.UNPROCESSED,
+            MediaRecorder.AudioSource.VOICE_RECOGNITION,
+            MediaRecorder.AudioSource.MIC,
+        };
+        RuntimeException lastError = null;
+        for (int source : sources) {
+            AudioRecord created;
+            try {
+                created = new AudioRecord(
+                        source,
+                        sampleRate,
+                        AudioFormat.CHANNEL_IN_MONO,
+                        AudioFormat.ENCODING_PCM_16BIT,
+                        buffer);
+            } catch (RuntimeException error) {
+                lastError = error;
+                continue;
+            }
+            if (created.getState() != AudioRecord.STATE_INITIALIZED) {
+                created.release();
+                continue;
+            }
+            try {
+                created.startRecording();
+                return created;
+            } catch (RuntimeException error) {
+                lastError = error;
+                created.release();
+            }
+        }
+        throw new IllegalStateException(
+                lastError != null ? lastError.getMessage() : "the microphone is not available",
+                lastError);
     }
 
     private static void readLoop() {

@@ -1,0 +1,12 @@
+{
+  "name": "guitar-tuner",
+  "version": "1.0.0",
+  "description": "Browser guitar tuner — AudioWorklet + YIN pitch detection, deployed on Cloudflare Pages",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node functions/detectPitch.js",
+    "dev": "wrangler pages dev",
+    "deploy": "./deploy.sh"
+  }
+}

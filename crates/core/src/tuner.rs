@@ -5,20 +5,17 @@
 //! does not need a model file, which keeps the tuner in the same plain-DSP
 //! world as the chord analysis.
 
-/// Lowest frequency the detector will look for.
-/// Guitar fundamentals range from ~82Hz (low E) to ~880Hz (high E).
-const MIN_HZ: f32 = 82.0;
-/// Highest frequency the detector will look for. Nothing on a guitar is above
-/// the high E's octave, so this keeps harmonics out of the search.
-const MAX_HZ: f32 = 880.0;
+/// Lowest frequency the detector will look for: a slack low E sits above it.
+const MIN_HZ: f32 = 70.0;
+/// Highest frequency the detector will look for: a sharp high E sits below it.
+const MAX_HZ: f32 = 500.0;
 /// YIN's absolute threshold: the first dip below this wins, which avoids the
 /// octave-down errors a plain global minimum makes on a plucked string.
-/// Increased from 0.15 to require a clearer signal peak, reducing false detections
-/// from room noise and harmonic-rich transients.
-const THRESHOLD: f32 = 0.25;
+const THRESHOLD: f32 = 0.15;
 /// Below this RMS the input is treated as room noise rather than a note.
-/// Increased from 0.004 to avoid detecting quiet room ambience as notes.
-const SILENCE_RMS: f32 = 0.01;
+const SILENCE_RMS: f32 = 0.005;
+/// Highpass corner in Hz: removes DC offset and handling rumble before YIN.
+const HIGHPASS_HZ: f32 = 50.0;
 
 /// One open string, in standard tuning.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -86,7 +83,7 @@ pub struct Reading {
 impl Reading {
     /// Close enough to call the string in tune.
     pub fn in_tune(&self) -> bool {
-        self.cents.abs() <= 4.0
+        self.cents.abs() <= 5.0
     }
 }
 
@@ -101,7 +98,22 @@ pub fn detect(samples: &[f32], sample_rate: f32) -> Option<Pitch> {
     // A window of this many samples is plenty for the low E and keeps the
     // difference function to a few million operations at 44.1 kHz.
     let window = samples.len().min(8192);
-    let samples = &samples[..window];
+    let raw = &samples[..window];
+
+    // One-pole DC blocker, like the reference worklet: `y[n] = a * (y[n-1] +
+    // x[n] - x[n-1])`. It removes DC offset and handling rumble, which would
+    // otherwise bias the difference function.
+    let highpass = (-std::f32::consts::TAU * HIGHPASS_HZ / sample_rate).exp();
+    let mut filtered = Vec::with_capacity(raw.len());
+    let mut last_in = 0.0f32;
+    let mut last_out = 0.0f32;
+    for &sample in raw {
+        let out = highpass * (last_out + sample - last_in);
+        last_in = sample;
+        last_out = out;
+        filtered.push(out);
+    }
+    let samples = &filtered[..];
 
     let mean = samples.iter().sum::<f32>() / samples.len() as f32;
     let rms = (samples
