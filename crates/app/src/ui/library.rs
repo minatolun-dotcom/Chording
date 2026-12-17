@@ -1,5 +1,6 @@
 #[cfg(not(target_os = "android"))]
 use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use chordai_core::library::LibraryEntry;
 use chordai_core::source::YoutubeResult;
@@ -35,93 +36,133 @@ pub fn show(app: &mut ChordaiApp, ui: &mut egui::Ui) {
 /// Seconds the landing page takes to bring its pieces in.
 const HOME_INTRO: f32 = 0.72;
 
-/// The landing page. One layout serves both the idle page and the search
-/// results: typing eases the lockup and the actions away, slides the search
-/// pill up to the top and lets the results rise into the space. The pill is
-/// never rebuilt elsewhere, so focus (and the soft keyboard) stay put while
-/// the first letter is typed.
+/// The landing page, Recent First: a compact headline, the search pill and
+/// the newest songs in the library. Typing eases the headline and the recent
+/// list away, slides the search pill up and lets the results rise into the
+/// space. The pill is never rebuilt elsewhere, so focus (and the soft
+/// keyboard) stay put while the first letter is typed.
 fn landing(app: &mut ChordaiApp, ui: &mut egui::Ui, entries: &[LibraryEntry]) {
-    const MARK: f32 = 78.0;
-    // Mark, wordmark and tagline, measured so the block centres exactly.
-    const BRAND: f32 = MARK + 16.0 + 40.0 + 6.0 + 18.0;
-    const FIELD: f32 = 56.0;
-    // The lockup sits a little above optical centre, so the page feels open
-    // above the navigation instead of heavy at the bottom.
-    const RAISE: f32 = 62.0;
+    const HEADLINE: f32 = 64.0;
+    const ROW_HEIGHT: f32 = 72.0;
+    const ROW_GAP: f32 = 8.0;
 
     let t = crate::ui::search_morph(ui, !app.song_query.trim().is_empty());
     // `home` is what is left of the landing page. Everything except the search
-    // field rides on this one number, so the page moves as a single object.
+    // pill rides on this one number, so the page moves as a single object.
     let home = 1.0 - t;
     let intro = home_intro(ui);
     // The whole block rises the last few points as it fades in.
-    let rise = (1.0 - ease_out(intro)) * 14.0 * home;
+    let rise = (1.0 - ease_out(intro)) * 12.0 * home;
+    let width = ui.available_width();
 
-    let block = (BRAND + 26.0) * home + FIELD;
-    // `available_height` here reflects the shrink-wrapped wrapper row, not the
-    // page, so measure the space left inside the central panel instead.
-    let available = (ui.clip_rect().bottom() - ui.cursor().top()).max(0.0);
-    let centre = if available > block + 16.0 {
-        ((available - block) * 0.5 - RAISE).max(8.0)
-    } else {
-        8.0
-    };
-    // Centred on the page until search begins, then a short, fixed inset.
-    let top = centre * home + 12.0 * t + rise;
-
-    ui.vertical_centered(|ui| {
-        // All vertical gaps are explicit below, so the height estimate used to
-        // centre the block matches the layout.
+    ui.vertical(|ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
-        ui.add_space(top);
+        ui.add_space(8.0 * home + 10.0 * t + rise);
 
-        // The lockup shrinks into the top of the page and fades as the results
-        // come forward, instead of vanishing between two layouts.
-        ui.scope(|ui| {
-            ui.multiply_opacity(home * stage(intro, 0.0));
-            let (rect, _) = ui.allocate_exact_size(
-                Vec2::new(ui.available_width(), BRAND * home),
-                Sense::hover(),
+        // The headline shrinks away as search results take over.
+        let (head, _) = ui.allocate_exact_size(Vec2::new(width, HEADLINE * home), Sense::hover());
+        if home > 0.02 {
+            let opacity = home * stage(intro, 0.0);
+            let painter = ui.painter().with_clip_rect(head);
+            painter.text(
+                Pos2::new(head.left(), head.top() + 14.0),
+                Align2::LEFT_CENTER,
+                "Pick up where",
+                theme::semibold(29.0),
+                with_alpha(theme::INK, opacity),
             );
-            if home > 0.02 {
-                // The mark settles the last few per cent as it lands.
-                let mark = MARK * home * (0.92 + 0.08 * stage(intro, 0.0));
-                let center = Pos2::new(rect.center().x, rect.top() + mark * 0.5);
-                // A warm halo behind the lockup gives the page depth without a
-                // single hard edge.
-                paint_glow(ui, center, mark * 2.6, home * 0.9);
-                theme::draw_mark(
-                    ui.painter(),
-                    Rect::from_center_size(center, Vec2::splat(mark)),
-                    theme::CREAM,
-                );
-                ui.painter().text(
-                    Pos2::new(rect.center().x, rect.top() + (MARK + 16.0 + 20.0) * home),
-                    Align2::CENTER_CENTER,
-                    "Chording",
-                    theme::semibold(32.0 * home),
-                    theme::CREAM,
-                );
-                ui.painter().text(
-                    Pos2::new(
-                        rect.center().x,
-                        rect.top() + (MARK + 16.0 + 40.0 + 6.0 + 9.0) * home,
-                    ),
-                    Align2::CENTER_CENTER,
-                    "Upload a song. See its chords.",
-                    theme::regular(13.5 * home),
-                    theme::MUTED,
-                );
-            }
-        });
+            painter.text(
+                Pos2::new(head.left(), head.top() + 44.0),
+                Align2::LEFT_CENTER,
+                "you left off.",
+                theme::semibold(29.0),
+                with_alpha(theme::INK, opacity),
+            );
+        }
+        ui.add_space(12.0 * home);
 
-        ui.add_space(26.0 * home);
         // The pill is drawn in every state and keeps its own id, which is what
         // keeps focus and the soft keyboard alive through the morph. The
         // upload action lives inside its right end.
-        let (_, upload) = theme::search_field(ui, &mut app.song_query, ui.available_width());
-        if upload.clicked() {
-            pick_file(app);
+        ui.scope(|ui| {
+            ui.multiply_opacity(stage(intro, 0.06));
+            let (_, upload) = theme::search_field(ui, &mut app.song_query, width);
+            if upload.clicked() {
+                pick_file(app);
+            }
+        });
+
+        // Recent songs, newest first. No "Start something new" block: the
+        // upload action already sits in the search pill and History holds the
+        // rest of the library.
+        if home > 0.001 {
+            let recent: Vec<LibraryEntry> = entries.iter().rev().take(3).cloned().collect();
+            let rows = if recent.is_empty() {
+                48.0
+            } else {
+                recent.len() as f32 * (ROW_HEIGHT + ROW_GAP)
+            };
+            let full = 18.0 + 26.0 + rows;
+            let (block, _) = ui.allocate_exact_size(Vec2::new(width, full * home), Sense::hover());
+            let child = Rect::from_min_size(block.min, Vec2::new(width, full));
+            ui.scope_builder(egui::UiBuilder::new().max_rect(child), |ui| {
+                ui.set_clip_rect(block);
+                ui.multiply_opacity(home * stage(intro, 0.12));
+                ui.spacing_mut().item_spacing.y = 0.0;
+                ui.add_space(18.0);
+
+                let (head, _) = ui.allocate_exact_size(Vec2::new(width, 26.0), Sense::hover());
+                let painter = ui.painter().clone();
+                painter.text(
+                    Pos2::new(head.left(), head.center().y),
+                    Align2::LEFT_CENTER,
+                    "Recent",
+                    theme::semibold(13.0),
+                    theme::INK,
+                );
+                if !recent.is_empty() {
+                    let link_galley =
+                        painter.layout_no_wrap("See all".to_owned(), theme::medium(12.0), theme::CREAM);
+                    let link_rect = Rect::from_center_size(
+                        Pos2::new(
+                            head.right() - link_galley.size().x * 0.5,
+                            head.center().y,
+                        ),
+                        Vec2::new(link_galley.size().x + 16.0, 32.0),
+                    );
+                    let link = ui
+                        .interact(link_rect, ui.make_persistent_id("home_see_all"), Sense::click())
+                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                    painter.galley(
+                        Pos2::new(
+                            head.right() - link_galley.size().x,
+                            head.center().y - link_galley.size().y * 0.5,
+                        ),
+                        link_galley,
+                        if link.hovered() { theme::INK } else { theme::CREAM },
+                    );
+                    if link.clicked() {
+                        app.screen = Screen::History;
+                        app.confirm_delete = None;
+                    }
+                }
+                ui.add_space(8.0);
+
+                if recent.is_empty() {
+                    painter.text(
+                        Pos2::new(head.left(), head.bottom() + 32.0),
+                        Align2::LEFT_CENTER,
+                        "No songs yet. Search a song or paste a link.",
+                        theme::regular(12.5),
+                        theme::MUTED,
+                    );
+                } else {
+                    for entry in &recent {
+                        song_row_with(app, ui, entry, false);
+                        ui.add_space(ROW_GAP);
+                    }
+                }
+            });
         }
 
         // Once the page has made room, the results rise into it.
@@ -133,19 +174,6 @@ fn landing(app: &mut ChordaiApp, ui: &mut egui::Ui, entries: &[LibraryEntry]) {
             });
         }
     });
-
-    // The build number lives quietly at the foot of the page now that the
-    // Settings tab is gone.
-    if home > 0.02 {
-        let page = ui.clip_rect();
-        ui.painter().text(
-            Pos2::new(page.center().x, page.bottom() - 6.0),
-            Align2::CENTER_BOTTOM,
-            concat!("Chording ", env!("CARGO_PKG_VERSION")),
-            theme::regular(10.5),
-            theme::MUTED.gamma_multiply(0.5 * home),
-        );
-    }
 }
 
 /// Normalised entrance progress, restarted each time the page is opened. With
@@ -179,22 +207,13 @@ fn ease_out(t: f32) -> f32 {
     1.0 - (1.0 - t) * (1.0 - t) * (1.0 - t)
 }
 
-/// A soft warm halo, built from a few translucent circles so it has no edge.
-fn paint_glow(ui: &egui::Ui, center: Pos2, radius: f32, strength: f32) {
-    let painter = ui.painter();
-    const STEPS: usize = 16;
-    for step in (1..=STEPS).rev() {
-        let t = step as f32 / STEPS as f32;
-        let alpha = (strength * 3.0 * (1.0 - t) * (1.0 - t)).round() as u8;
-        if alpha == 0 {
-            continue;
-        }
-        painter.circle_filled(
-            center,
-            radius * t,
-            Color32::from_rgba_unmultiplied(0xF5, 0xEC, 0xCB, alpha),
-        );
-    }
+fn with_alpha(color: Color32, opacity: f32) -> Color32 {
+    Color32::from_rgba_unmultiplied(
+        color.r(),
+        color.g(),
+        color.b(),
+        (opacity.clamp(0.0, 1.0) * 255.0).round() as u8,
+    )
 }
 
 /// Results for the home search box: songs already on this device first, then
@@ -433,38 +452,263 @@ fn overlay_frame() -> egui::Frame {
         .stroke(Stroke::new(1.0, theme::LINE))
 }
 
-/// The song list on the History tab, newest first. The list is cloned so rows
-/// can open or delete entries while it is drawn.
+/// The History tab, Time Rail: songs newest first, grouped under date labels
+/// along a vertical rail. The list is cloned so rows can open or delete
+/// entries while it is drawn.
 pub fn history_page(app: &mut ChordaiApp, ui: &mut egui::Ui) {
     let entries: Vec<LibraryEntry> = app
         .library
         .as_ref()
         .map(|library| library.entries().to_vec())
         .unwrap_or_default();
+    let width = ui.available_width();
     ui.add_space(4.0);
-    ui.horizontal(|ui| {
-        ui.label(
-            RichText::new("History")
-                .font(theme::semibold(22.0))
-                .color(theme::CREAM),
-        );
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.label(
-                RichText::new(format!("{} songs", entries.len()))
-                    .font(theme::regular(12.0))
-                    .color(theme::MUTED),
-            );
-        });
-    });
-    ui.add_space(10.0);
+    let (head, _) = ui.allocate_exact_size(Vec2::new(width, 54.0), Sense::hover());
+    let painter = ui.painter();
+    painter.text(
+        Pos2::new(head.left(), head.top() + 10.0),
+        Align2::LEFT_CENTER,
+        "Your songs",
+        theme::medium(11.0),
+        theme::MUTED,
+    );
+    painter.text(
+        Pos2::new(head.left(), head.top() + 34.0),
+        Align2::LEFT_CENTER,
+        "History",
+        theme::semibold(28.0),
+        theme::INK,
+    );
+    let count = if entries.len() == 1 {
+        "1 song".to_string()
+    } else {
+        format!("{} songs", entries.len())
+    };
+    painter.text(
+        Pos2::new(head.right(), head.top() + 34.0),
+        Align2::RIGHT_CENTER,
+        count,
+        theme::regular(11.5),
+        theme::MUTED,
+    );
+    ui.add_space(4.0);
     if entries.is_empty() {
         theme::caption(ui, "No songs yet. Upload a song from Songs.");
         return;
     }
+
+    let rail_left = ui.cursor().min.x;
+    let rail_start = ui.cursor().top();
+    let mut last_day: Option<i64> = None;
+    let mut first_group = true;
     for entry in entries.iter().rev() {
-        song_row(app, ui, entry);
-        ui.add_space(6.0);
+        let day = day_number(entry.created);
+        if last_day != Some(day) {
+            if !first_group {
+                ui.add_space(18.0);
+            }
+            let (row, _) = ui.allocate_exact_size(Vec2::new(width, 22.0), Sense::hover());
+            let painter = ui.painter();
+            painter.text(
+                Pos2::new(rail_left + 22.0, row.center().y),
+                Align2::LEFT_CENTER,
+                day_label(entry.created),
+                theme::semibold(12.0),
+                theme::CREAM,
+            );
+            let dot = Pos2::new(rail_left + 5.5, row.center().y);
+            painter.circle_filled(dot, 4.5, theme::BG);
+            painter.circle_stroke(dot, 3.5, Stroke::new(2.0, theme::CREAM));
+            ui.add_space(8.0);
+            last_day = Some(day);
+            first_group = false;
+        }
+        rail_item(app, ui, entry, rail_left);
+        ui.add_space(10.0);
+        if app.confirm_delete.as_deref() == Some(entry.id.as_str()) {
+            ui.horizontal(|ui| {
+                ui.add_space(22.0);
+                ui.vertical(|ui| {
+                    ui.set_width((width - 22.0).max(80.0));
+                    delete_confirm(app, ui, entry);
+                });
+            });
+            ui.add_space(4.0);
+        }
     }
+    let rail_end = ui.cursor().top();
+    ui.painter().line_segment(
+        [
+            Pos2::new(rail_left + 5.5, rail_start + 6.0),
+            Pos2::new(rail_left + 5.5, rail_end - 8.0),
+        ],
+        Stroke::new(1.0, with_alpha(theme::MUTED, 0.24)),
+    );
+    ui.add_space(8.0);
+    theme::caption(ui, "Songs stay here until you delete them from the row.");
+}
+
+/// One Time Rail card: cover, title, source and a state chip, with the delete
+/// action at the end of the row.
+fn rail_item(app: &mut ChordaiApp, ui: &mut egui::Ui, entry: &LibraryEntry, rail_left: f32) {
+    let total = ui.available_width();
+    let card_width = (total - 22.0).max(120.0);
+    let height = 64.0;
+    let (outer, _) = ui.allocate_exact_size(Vec2::new(total, height), Sense::hover());
+    let card = Rect::from_min_size(
+        Pos2::new(outer.left() + 22.0, outer.top()),
+        Vec2::new(card_width, height),
+    );
+    let trash_rect = Rect::from_center_size(
+        Pos2::new(card.right() - 20.0, card.center().y),
+        Vec2::splat(36.0),
+    );
+    let id = ui.scope_id().with(("rail_song", &entry.id));
+    let open_rect = Rect::from_min_max(card.min, Pos2::new(trash_rect.left() - 2.0, card.max.y));
+    let open = ui.interact(open_rect, id.with("open"), Sense::click());
+    let trash = ui.interact(trash_rect, id.with("trash"), Sense::click());
+
+    let selected = app.selected_id.as_deref() == Some(entry.id.as_str());
+    let painter = ui.painter();
+    let fill = if selected || open.hovered() {
+        theme::SURFACE_2
+    } else {
+        theme::SURFACE
+    };
+    painter.rect_filled(card, CornerRadius::same(16), fill);
+    painter.rect_stroke(
+        card,
+        CornerRadius::same(16),
+        Stroke::new(1.0, with_alpha(theme::MUTED, 0.12)),
+        StrokeKind::Inside,
+    );
+    painter.circle_filled(
+        Pos2::new(rail_left + 5.5, card.top() + 24.0),
+        2.5,
+        theme::MUTED,
+    );
+
+    let cover = Rect::from_min_size(
+        Pos2::new(card.left() + 10.0, card.center().y - 20.0),
+        Vec2::splat(40.0),
+    );
+    theme::paint_cover(painter, cover, &entry.title);
+
+    let analysed = entry.analysis_file.is_some();
+    let (label, chip_bg, chip_fg) = if analysed {
+        (
+            "Analysed",
+            with_alpha(theme::INK, 0.06),
+            theme::MUTED,
+        )
+    } else {
+        (
+            "No chords",
+            with_alpha(theme::DANGER, 0.12),
+            Color32::from_rgb(0xF0, 0xA6, 0x96),
+        )
+    };
+    let chip_galley = painter.layout_no_wrap(label.to_owned(), theme::medium(10.5), chip_fg);
+    let chip = Rect::from_min_size(
+        Pos2::new(
+            trash_rect.left() - 6.0 - chip_galley.size().x - 16.0,
+            card.center().y - 11.0,
+        ),
+        Vec2::new(chip_galley.size().x + 16.0, 22.0),
+    );
+    painter.rect_filled(chip, CornerRadius::same(8), chip_bg);
+    painter.galley(chip.center() - chip_galley.size() * 0.5, chip_galley, chip_fg);
+
+    let text_left = cover.right() + 10.0;
+    let text_right = chip.left() - 8.0;
+    let title = elide(
+        ui,
+        &entry.title,
+        theme::medium(14.0),
+        (text_right - text_left).max(40.0),
+    );
+    painter.text(
+        Pos2::new(text_left, card.top() + 24.0),
+        Align2::LEFT_CENTER,
+        title,
+        theme::medium(14.0),
+        theme::INK,
+    );
+    let meta = elide(
+        ui,
+        &source_label(&entry.origin),
+        theme::regular(11.5),
+        (text_right - text_left).max(40.0),
+    );
+    painter.text(
+        Pos2::new(text_left, card.top() + 43.0),
+        Align2::LEFT_CENTER,
+        meta,
+        theme::regular(11.5),
+        theme::MUTED,
+    );
+
+    if trash.hovered() {
+        painter.rect_filled(trash_rect, CornerRadius::same(10), theme::SURFACE_3);
+    }
+    theme::draw_icon(
+        ui.painter(),
+        theme::Icon::Trash,
+        Rect::from_center_size(trash_rect.center(), Vec2::splat(19.0)),
+        if trash.hovered() {
+            theme::DANGER
+        } else {
+            theme::MUTED
+        },
+    );
+
+    if open.clicked() {
+        app.select_entry(&entry.id);
+        app.screen = Screen::Analysis;
+        app.link_open = false;
+    }
+    if trash.clicked() {
+        app.confirm_delete = if app.confirm_delete.as_deref() == Some(entry.id.as_str()) {
+            None
+        } else {
+            Some(entry.id.clone())
+        };
+    }
+}
+
+fn day_number(unix_secs: u64) -> i64 {
+    (unix_secs / 86_400) as i64
+}
+
+fn day_label(created: u64) -> String {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(created);
+    let days = day_number(created);
+    match day_number(now) - days {
+        0 => "Today".to_string(),
+        1 => "Yesterday".to_string(),
+        _ => civil_date(days),
+    }
+}
+
+/// `17 Dec 2026` from days since the Unix epoch.
+fn civil_date(days: i64) -> String {
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let year = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if month <= 2 { year + 1 } else { year };
+    format!("{day} {} {year}", MONTHS[(month - 1) as usize])
 }
 
 /// Adding a track by URL lives behind the small link action, so the file
@@ -684,17 +928,29 @@ fn megabytes(bytes: u64) -> String {
 }
 
 fn song_row(app: &mut ChordaiApp, ui: &mut egui::Ui, entry: &LibraryEntry) {
+    song_row_with(app, ui, entry, true);
+}
+
+fn song_row_with(
+    app: &mut ChordaiApp,
+    ui: &mut egui::Ui,
+    entry: &LibraryEntry,
+    trashable: bool,
+) {
     let width = ui.available_width();
     let height = 72.0;
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
-    let trash_rect = Rect::from_center_size(
-        Pos2::new(rect.right() - 24.0, rect.center().y),
-        Vec2::splat(40.0),
-    );
-    let open_rect = Rect::from_min_max(rect.min, Pos2::new(trash_rect.left() - 4.0, rect.max.y));
+    let trash_rect = trashable.then(|| {
+        Rect::from_center_size(
+            Pos2::new(rect.right() - 24.0, rect.center().y),
+            Vec2::splat(40.0),
+        )
+    });
+    let open_right = trash_rect.map_or(rect.right(), |trash| trash.left() - 4.0);
+    let open_rect = Rect::from_min_max(rect.min, Pos2::new(open_right, rect.max.y));
     let id = ui.scope_id().with(("song", &entry.id));
     let open = ui.interact(open_rect, id.with("open"), Sense::click());
-    let trash = ui.interact(trash_rect, id.with("trash"), Sense::click());
+    let trash = trash_rect.map(|rect| ui.interact(rect, id.with("trash"), Sense::click()));
 
     let selected = app.selected_id.as_deref() == Some(entry.id.as_str());
     let painter = ui.painter();
@@ -719,8 +975,12 @@ fn song_row(app: &mut ChordaiApp, ui: &mut egui::Ui, entry: &LibraryEntry) {
     );
     theme::paint_cover(painter, cover_rect, &entry.title);
 
+    let chevron_x = match trash_rect {
+        Some(trash) => trash.left() - 12.0,
+        None => rect.right() - 20.0,
+    };
     let text_left = cover_rect.right() + 12.0;
-    let text_right = trash_rect.left() - 6.0;
+    let text_right = chevron_x - 16.0;
     let title = elide(
         ui,
         &entry.title,
@@ -748,7 +1008,7 @@ fn song_row(app: &mut ChordaiApp, ui: &mut egui::Ui, entry: &LibraryEntry) {
     );
 
     let chevron = Rect::from_center_size(
-        Pos2::new(trash_rect.left() - 12.0, rect.center().y),
+        Pos2::new(chevron_x, rect.center().y),
         Vec2::splat(18.0),
     );
     theme::draw_icon(
@@ -757,26 +1017,28 @@ fn song_row(app: &mut ChordaiApp, ui: &mut egui::Ui, entry: &LibraryEntry) {
         chevron,
         theme::MUTED.gamma_multiply(0.8),
     );
-    if trash.hovered() {
-        painter.rect_filled(trash_rect, CornerRadius::same(12), theme::SURFACE_3);
-    }
-    theme::draw_icon(
-        ui.painter(),
-        theme::Icon::Trash,
-        Rect::from_center_size(trash_rect.center(), Vec2::splat(21.0)),
+    if let (Some(trash_rect), Some(trash)) = (trash_rect, trash.as_ref()) {
         if trash.hovered() {
-            theme::DANGER
-        } else {
-            theme::MUTED
-        },
-    );
+            painter.rect_filled(trash_rect, CornerRadius::same(12), theme::SURFACE_3);
+        }
+        theme::draw_icon(
+            ui.painter(),
+            theme::Icon::Trash,
+            Rect::from_center_size(trash_rect.center(), Vec2::splat(21.0)),
+            if trash.hovered() {
+                theme::DANGER
+            } else {
+                theme::MUTED
+            },
+        );
+    }
 
     if open.clicked() {
         app.select_entry(&entry.id);
         app.screen = Screen::Analysis;
         app.link_open = false;
     }
-    if trash.clicked() {
+    if trash.is_some_and(|trash| trash.clicked()) {
         app.confirm_delete = if app.confirm_delete.as_deref() == Some(entry.id.as_str()) {
             None
         } else {
@@ -784,7 +1046,7 @@ fn song_row(app: &mut ChordaiApp, ui: &mut egui::Ui, entry: &LibraryEntry) {
         };
     }
 
-    if app.confirm_delete.as_deref() == Some(entry.id.as_str()) {
+    if trashable && app.confirm_delete.as_deref() == Some(entry.id.as_str()) {
         ui.add_space(4.0);
         delete_confirm(app, ui, entry);
         ui.add_space(4.0);

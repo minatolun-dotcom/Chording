@@ -379,6 +379,11 @@ impl ChordaiApp {
     pub(crate) fn toggle_play(&mut self) {
         if self.player.is_playing() {
             self.player.pause();
+            // Keep the playhead exactly where the clock stopped so the next
+            // play does not seek backwards by a frame or two.
+            if let Some(position) = self.player.position() {
+                self.cursor_time = Some(position);
+            }
             self.set_status("Paused.");
             return;
         }
@@ -390,7 +395,13 @@ impl ChordaiApp {
         // Pausing keeps the file open, so resuming is immediate. Reopening it
         // each time made the button feel like it had lagged behind the tap.
         let started = if self.player.is_loaded() {
-            self.player.seek(from);
+            // Seek only when the cursor moved while paused. Seeking right
+            // before resume restarted the platform player and made the
+            // playhead stutter on every play tap.
+            let current = self.player.position().unwrap_or(from);
+            if (from - current).abs() > 0.02 {
+                self.player.seek(from);
+            }
             self.player.resume()
         } else {
             self.player.play(&path, from)
@@ -1004,7 +1015,7 @@ impl ChordaiApp {
         // egui only redraws on input, so a playing song has to ask for frames
         // of its own or the playhead and the timeline sit still.
         if self.player.is_playing() {
-            ui.ctx().request_repaint_after(Duration::from_millis(33));
+            ui.ctx().request_repaint_after(Duration::from_millis(16));
         } else if self.is_busy() || self.waveform_pending() {
             ui.ctx().request_repaint_after(Duration::from_millis(120));
         }

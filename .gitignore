@@ -1,3 +1,5 @@
 /target/
 /.superpowers/
 *.apk
+/crates/app/release.keystore
+/crates/app/release-signing.env

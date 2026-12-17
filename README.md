@@ -196,9 +196,19 @@ cargo apk2 build --release -p chordai-app --lib
 adb install -r target/release/apk/Chording.apk
 ```
 
-The checked-in `crates/app/debug.keystore` (password `android`) only makes local
-release builds installable. Replace the signing configuration in
-`crates/app/Cargo.toml` before publishing.
+Release builds use a private signing key that is not in git. `cargo-apk2` reads
+the key path and password from two environment variables:
+
+```bash
+source crates/app/release-signing.env   # local secrets, gitignored
+cargo apk2 build --release -p chordai-app --lib
+```
+
+For CI, set `CARGO_APK_RELEASE_KEYSTORE` and
+`CARGO_APK_RELEASE_KEYSTORE_PASSWORD` as repository secrets. Back up the
+keystore and password: every release must use the same key, or Android will not
+install it as an update. The checked-in `crates/app/debug.keystore` (password
+`android`) is for local testing only and is not used to sign releases.
 
 ## Where to fork
 

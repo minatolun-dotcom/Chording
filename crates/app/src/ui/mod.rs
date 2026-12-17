@@ -41,17 +41,16 @@ fn ease_in_out(t: f32) -> f32 {
 
 pub fn app_bar(app: &mut ChordaiApp, ui: &mut egui::Ui) {
     if app.screen == Screen::Library {
-        // The idle page carries its own, larger lockup in the middle of the
-        // page; the bar's compact brand only eases in as the results take
-        // over, so nothing appears on a single frame.
-        let t = search_morph(ui, !app.song_query.trim().is_empty());
-        if t <= 0.001 {
-            return;
-        }
+        // Recent First keeps a compact brand row at the top of the page, with
+        // the build number at the far right. The row stays put through search.
         theme::centered_row(ui, |ui| {
-            ui.scope(|ui| {
-                ui.multiply_opacity(t);
-                theme::brand(ui, 28.0, 16.0);
+            theme::brand(ui, 28.0, 16.0);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(
+                    RichText::new(format!("v{}", env!("CARGO_PKG_VERSION")))
+                        .font(theme::regular(10.5))
+                        .color(theme::MUTED),
+                );
             });
         });
         return;
@@ -81,9 +80,10 @@ fn song_bar(app: &mut ChordaiApp, ui: &mut egui::Ui) {
             app.go_back();
         }
         ui.add_space(2.0);
-        // Re-analyse lives with the progression below, so the title gets the
-        // whole header to itself and a long name has room to scroll.
-        let title_width = ui.available_width().max(80.0);
+        // Re-analyse sits at the right edge, as in the Stage Light design, so
+        // the title gets the rest of the header and a long name has room to
+        // scroll.
+        let title_width = (ui.available_width() - 44.0 - 10.0).max(80.0);
         ui.vertical(|ui| {
             ui.set_max_width(title_width);
             ui.spacing_mut().item_spacing.y = 0.0;
@@ -96,6 +96,17 @@ fn song_bar(app: &mut ChordaiApp, ui: &mut egui::Ui) {
                 );
             }
         });
+        if app.is_busy() {
+            ui.allocate_ui_with_layout(
+                Vec2::splat(44.0),
+                egui::Layout::centered_and_justified(egui::Direction::LeftToRight),
+                |ui| {
+                    ui.spinner();
+                },
+            );
+        } else if theme::icon_button(ui, Icon::Refresh, theme::INK).clicked() {
+            app.reanalyse();
+        }
     });
 }
 

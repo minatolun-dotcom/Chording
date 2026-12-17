@@ -15,6 +15,13 @@ const SAMPLE_INTERVAL: Duration = Duration::from_millis(100);
 /// freshly opened file. Cold devices can take several seconds.
 const PREPARE_GRACE: Duration = Duration::from_secs(5);
 
+/// How long readings right after a seek may still describe the old position.
+const SEEK_GUARD: Duration = Duration::from_millis(1500);
+
+/// Error between the clock and a platform sample that is treated as a real
+/// jump instead of a small correction.
+const SNAP_ERROR: f32 = 0.75;
+
 #[cfg(target_os = "android")]
 mod android {
     use std::path::Path;
@@ -409,6 +416,12 @@ struct Clock {
     requested_at: Option<Instant>,
     /// Timestamp of the last sample folded into the clock.
     last_poll: Option<Instant>,
+    /// Extra playback rate used to ease small clock errors out instead of
+    /// snapping the playhead on every platform sample.
+    drift: f32,
+    /// Target of the last seek and when it was requested. Samples still
+    /// reporting the old position are ignored until a matching one arrives.
+    seek_guard: Option<(f32, Instant)>,
 }
 
 impl Clock {
@@ -424,19 +437,52 @@ impl Clock {
             speed: 1.0,
             requested_at: None,
             last_poll: None,
+            drift: 0.0,
+            seek_guard: None,
         }
     }
 
     fn advance(&self) -> f32 {
+        self.advance_at(Instant::now())
+    }
+
+    fn advance_at(&self, now: Instant) -> f32 {
         if !self.loaded {
             return 0.0;
         }
         let elapsed = if self.playing && self.started {
-            self.anchor.elapsed().as_secs_f32() * self.speed
+            let rate = (self.speed + self.drift).max(0.05);
+            now.saturating_duration_since(self.anchor).as_secs_f32() * rate
         } else {
             0.0
         };
         (self.position + elapsed).max(0.0)
+    }
+
+    /// Fold one platform sample into the clock. The first sample after play
+    /// anchors the clock at the real audio position. Later samples only ease
+    /// out small errors through `drift`, so the playhead never steps back on
+    /// the coarser platform position readings.
+    fn follow(&mut self, target: f32, now: Instant) {
+        if !self.started {
+            self.position = target;
+            self.anchor = now;
+            self.started = true;
+            self.drift = 0.0;
+            return;
+        }
+        let predicted = self.advance_at(now);
+        let error = target - predicted;
+        if error.abs() > SNAP_ERROR {
+            self.position = target;
+            self.anchor = now;
+            self.drift = 0.0;
+        } else {
+            let bound = 0.2 * self.speed.max(0.1);
+            self.position = predicted;
+            self.anchor = now;
+            self.drift = (error / 0.4).clamp(-bound, bound);
+        }
     }
 }
 
@@ -503,14 +549,34 @@ impl Player {
         if preparing {
             return;
         }
-        self.clock.position = position;
-        self.clock.anchor = at;
         self.clock.requested_at = None;
-        self.clock.playing = playing;
-        // Wall-clock extrapolation starts with the first real playback sample,
-        // not with the tap: otherwise the playhead runs during preparation and
-        // jumps back when the audio clock catches up.
-        self.clock.started = playing;
+        let now = Instant::now();
+        if !playing {
+            self.clock.position = position;
+            self.clock.anchor = now;
+            self.clock.playing = false;
+            self.clock.started = false;
+            self.clock.drift = 0.0;
+            self.clock.seek_guard = None;
+            return;
+        }
+        // A platform player can still report the pre-seek position for a few
+        // frames after a seek. Ignore those readings instead of snapping back.
+        if let Some((target, since)) = self.clock.seek_guard {
+            if now.saturating_duration_since(since) >= SEEK_GUARD
+                || (position - target).abs() <= 0.6
+            {
+                self.clock.seek_guard = None;
+            } else {
+                return;
+            }
+        }
+        // Samples arrive a little after they are taken; advance the reported
+        // position by that delay so it lines up with the frame's clock.
+        let transit = now.saturating_duration_since(at).as_secs_f32().min(0.25);
+        let target = position + transit * self.clock.speed;
+        self.clock.playing = true;
+        self.clock.follow(target, now);
     }
 
     /// Load a file and start playing from `from` seconds.
@@ -538,6 +604,8 @@ impl Player {
                 speed: 1.0,
                 requested_at: Some(Instant::now()),
                 last_poll: None,
+                drift: 0.0,
+                seek_guard: (from > 0.0).then_some((from, Instant::now())),
             };
             Ok(())
         }
@@ -556,6 +624,8 @@ impl Player {
                     speed: 1.0,
                     requested_at: Some(Instant::now()),
                     last_poll: None,
+                    drift: 0.0,
+                    seek_guard: (from > 0.0).then_some((from, Instant::now())),
                 };
             })
         }
@@ -565,17 +635,22 @@ impl Player {
         self.inner.pause();
         self.clock.position = self.clock.advance();
         self.clock.playing = false;
-        self.clock.started = false;
         self.clock.requested_at = None;
         self.clock.anchor = Instant::now();
+        self.clock.drift = 0.0;
     }
 
     pub fn resume(&mut self) -> Result<(), String> {
         let resumed = self.inner.resume();
         if resumed.is_ok() {
             self.clock.playing = true;
-            self.clock.started = false;
-            self.clock.anchor = Instant::now();
+            // If playback had already begun before the pause, keep advancing
+            // from where it stopped so the playhead never freezes or jumps on
+            // resume. The next platform sample only eases out any error.
+            if self.clock.started {
+                self.clock.anchor = Instant::now();
+                self.clock.drift = 0.0;
+            }
             self.clock.requested_at = Some(Instant::now());
             self.clock.requested_sample_at = Instant::now()
                 .checked_sub(SAMPLE_INTERVAL)
@@ -588,8 +663,13 @@ impl Player {
     pub fn seek(&mut self, seconds: f32) {
         self.inner.seek(seconds);
         let now = Instant::now();
-        self.clock.position = seconds.max(0.0);
+        let target = seconds.max(0.0);
+        self.clock.position = target;
         self.clock.anchor = now;
+        self.clock.drift = 0.0;
+        if self.clock.loaded {
+            self.clock.seek_guard = Some((target, now));
+        }
         if self.clock.playing {
             // Ignore samples that still describe the pre-seek position.
             self.clock.requested_at = Some(now);
@@ -601,6 +681,7 @@ impl Player {
         let position = self.clock.advance();
         self.clock.position = position;
         self.clock.anchor = Instant::now();
+        self.clock.drift = 0.0;
         self.clock.speed = speed.max(0.01);
         self.inner.set_speed(speed);
     }
@@ -653,6 +734,35 @@ mod tests {
         clock.anchor = Instant::now() - Duration::from_millis(100);
         let position = clock.advance();
         assert!((0.11..=0.13).contains(&position), "position was {position}");
+    }
+
+    #[test]
+    fn clock_smooths_small_corrections_without_stepping_back() {
+        use std::time::{Duration, Instant};
+
+        let mut clock = super::Clock::idle();
+        clock.loaded = true;
+        clock.playing = true;
+        clock.started = true;
+        clock.position = 1.0;
+        clock.anchor = Instant::now() - Duration::from_millis(100);
+        let before = clock.advance();
+        assert!((1.095..=1.105).contains(&before), "position was {before}");
+
+        // A sample 50 ms behind the extrapolated clock slows the clock down a
+        // little but does not move the playhead backwards.
+        let now = Instant::now();
+        clock.follow(before - 0.05, now);
+        let after = clock.advance_at(now);
+        assert!(
+            (after - before).abs() < 0.001,
+            "jumped from {before} to {after}"
+        );
+        assert!(clock.drift < 0.0);
+
+        // A real jump still snaps to the new position.
+        clock.follow(5.0, now);
+        assert!((clock.advance_at(now) - 5.0).abs() < 0.001);
     }
 
     #[cfg(not(target_os = "android"))]

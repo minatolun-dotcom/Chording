@@ -1098,9 +1098,9 @@ pub fn search_field(ui: &mut Ui, text: &mut String, width: f32) -> (Response, Re
             // morphs from the landing lockup into search results.
             .id(ui.make_persistent_id("song_search_text"))
             .hint_text(
-                RichText::new("Search a song or an artist")
+                RichText::new("Song, artist or YouTube link")
                     .color(MUTED.gamma_multiply(0.9))
-                    .font(regular(15.0)),
+                    .font(regular(14.0)),
             )
             .font(regular(15.0))
             .text_color(INK)

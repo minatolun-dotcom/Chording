@@ -1,6 +1,6 @@
 [package]
 name = "chordai-app"
-version = "0.4.38"
+version = "0.4.39"
 edition = "2024"
 publish = false
 
@@ -41,9 +41,9 @@ winit = { version = "0.30.13", default-features = false, features = ["x11"] }
 rfd = "0.18"
 rodio = "0.21"
 
-[package.metadata.android.signing.release]
-path = "debug.keystore"
-keystore_password = "android"
+# Release signing keys come from CARGO_APK_RELEASE_KEYSTORE and
+# CARGO_APK_RELEASE_KEYSTORE_PASSWORD (see README.md). Never use the
+# checked-in debug.keystore for a release.
 
 [package.metadata.android]
 package = "com.chordairust.app"
