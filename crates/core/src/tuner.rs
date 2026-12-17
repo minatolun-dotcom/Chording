@@ -5,10 +5,10 @@
 //! does not need a model file, which keeps the tuner in the same plain-DSP
 //! world as the chord analysis.
 
-/// Lowest frequency the detector will look for: a slack low E sits above it.
-const MIN_HZ: f32 = 70.0;
-/// Highest frequency the detector will look for: a sharp high E sits below it.
-const MAX_HZ: f32 = 500.0;
+/// Lowest frequency the detector will look for: a slack bass low E sits above it.
+const MIN_HZ: f32 = 30.0;
+/// Highest frequency the detector will look for: a sharp violin high E sits below it.
+const MAX_HZ: f32 = 800.0;
 /// YIN's absolute threshold: the first dip below this wins, which avoids the
 /// octave-down errors a plain global minimum makes on a plucked string.
 const THRESHOLD: f32 = 0.15;

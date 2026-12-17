@@ -15,9 +15,9 @@ use crate::android::MicPermission;
 
 /// Capture rate the Android recorder is opened at.
 pub(crate) const SAMPLE_RATE: f32 = 44_100.0;
-/// Samples the detector looks at: about 46 ms, enough for the low E and short
-/// enough that the note follows the hand.
-const WINDOW: usize = 2048;
+/// Samples the detector looks at: about 93 ms, enough for the low bass E and
+/// short enough that the note still follows the hand.
+const WINDOW: usize = 4096;
 /// Detect at least this often; the difference function is the most expensive
 /// thing on this screen.
 const DETECT_EVERY: Duration = Duration::from_millis(50);
@@ -36,45 +36,105 @@ const SMOOTH_KNEE: f32 = 15.0;
 /// One of the tunings the player can pick from, low string first.
 pub(crate) struct TuningPreset {
     pub(crate) label: &'static str,
-    pub(crate) notes: [&'static str; 6],
+    pub(crate) notes: &'static [&'static str],
 }
 
-/// The tunings offered in the preset menu, matching the design lab.
-pub(crate) const TUNINGS: [TuningPreset; 7] = [
-    TuningPreset {
-        label: "Standard",
-        notes: ["E2", "A2", "D3", "G3", "B3", "E4"],
+/// Which picker menu is open above the controls.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TunerMenu {
+    Instruments,
+    Tunings,
+}
+
+/// One instrument and the tunings it offers.
+pub(crate) struct Instrument {
+    pub(crate) label: &'static str,
+    pub(crate) tunings: &'static [TuningPreset],
+}
+
+/// The instruments offered in the picker, guitar first.
+pub(crate) const INSTRUMENTS: [Instrument; 4] = [
+    Instrument {
+        label: "Guitar",
+        tunings: &[
+            TuningPreset {
+                label: "Standard",
+                notes: &["E2", "A2", "D3", "G3", "B3", "E4"],
+            },
+            TuningPreset {
+                label: "Drop D",
+                notes: &["D2", "A2", "D3", "G3", "B3", "E4"],
+            },
+            TuningPreset {
+                label: "Half Step Down",
+                notes: &["Eb2", "Ab2", "Db3", "Gb3", "Bb3", "Eb4"],
+            },
+            TuningPreset {
+                label: "Whole Step Down",
+                notes: &["D2", "G2", "C3", "F3", "A3", "D4"],
+            },
+            TuningPreset {
+                label: "Open G",
+                notes: &["D2", "G2", "D3", "G3", "B3", "D4"],
+            },
+            TuningPreset {
+                label: "Open D",
+                notes: &["D2", "A2", "D3", "F#3", "A3", "D4"],
+            },
+            TuningPreset {
+                label: "DADGAD",
+                notes: &["D2", "A2", "D3", "G3", "A3", "D4"],
+            },
+        ],
     },
-    TuningPreset {
-        label: "Drop D",
-        notes: ["D2", "A2", "D3", "G3", "B3", "E4"],
+    Instrument {
+        label: "Bass",
+        tunings: &[
+            TuningPreset {
+                label: "Standard",
+                notes: &["E1", "A1", "D2", "G2"],
+            },
+            TuningPreset {
+                label: "Drop D",
+                notes: &["D1", "A1", "D2", "G2"],
+            },
+            TuningPreset {
+                label: "Half Step Down",
+                notes: &["Eb1", "Ab1", "Db2", "Gb2"],
+            },
+        ],
     },
-    TuningPreset {
-        label: "Half Step Down",
-        notes: ["Eb2", "Ab2", "Db3", "Gb3", "Bb3", "Eb4"],
+    Instrument {
+        label: "Ukulele",
+        tunings: &[
+            TuningPreset {
+                label: "Standard",
+                notes: &["G4", "C4", "E4", "A4"],
+            },
+            TuningPreset {
+                label: "Low G",
+                notes: &["G3", "C4", "E4", "A4"],
+            },
+            TuningPreset {
+                label: "D Tuning",
+                notes: &["A4", "D4", "F#4", "B4"],
+            },
+        ],
     },
-    TuningPreset {
-        label: "Whole Step Down",
-        notes: ["D2", "G2", "C3", "F3", "A3", "D4"],
-    },
-    TuningPreset {
-        label: "Open G",
-        notes: ["D2", "G2", "D3", "G3", "B3", "D4"],
-    },
-    TuningPreset {
-        label: "Open D",
-        notes: ["D2", "A2", "D3", "F#3", "A3", "D4"],
-    },
-    TuningPreset {
-        label: "DADGAD",
-        notes: ["D2", "A2", "D3", "G3", "A3", "D4"],
+    Instrument {
+        label: "Violin",
+        tunings: &[TuningPreset {
+            label: "Standard",
+            notes: &["G3", "D4", "A4", "E5"],
+        }],
     },
 ];
 
-/// A preset's open-string fundamentals, low to high.
-pub(crate) fn frequencies(preset: usize) -> [f32; 6] {
-    let preset = &TUNINGS[preset.min(TUNINGS.len() - 1)];
-    preset.notes.map(frequency)
+/// The open-string fundamentals of one instrument's tuning, low to high.
+pub(crate) fn frequencies(instrument: usize, preset: usize) -> Vec<f32> {
+    let instrument = &INSTRUMENTS[instrument.min(INSTRUMENTS.len() - 1)];
+    let tuning = &instrument.tunings[preset.min(instrument.tunings.len() - 1)];
+    tuning.notes.iter().map(|note| frequency(note)).collect()
 }
 
 /// The note name without its octave, as the string labels show it.
@@ -191,15 +251,15 @@ pub(crate) struct Tuner {
     /// The string shown last, so the readout stays on it while silent.
     #[cfg(not(feature = "revert-to-old-design"))]
     pub(crate) last_string: Option<usize>,
-    /// Which tuning in [`TUNINGS`] is being used.
+    /// Which instrument in [`INSTRUMENTS`] is being used.
+    #[cfg(not(feature = "revert-to-old-design"))]
+    pub(crate) instrument: usize,
+    /// Which tuning of that instrument is being used.
     #[cfg(not(feature = "revert-to-old-design"))]
     pub(crate) preset: usize,
-    /// Whether the preset menu is open.
+    /// Which picker menu is open, if any.
     #[cfg(not(feature = "revert-to-old-design"))]
-    pub(crate) menu_open: bool,
-    /// The player pressed Stop; the microphone stays closed until Start.
-    #[cfg(not(feature = "revert-to-old-design"))]
-    paused: bool,
+    pub(crate) menu: Option<TunerMenu>,
     samples: Vec<f32>,
     /// When a note was last heard, so silence can clear the display.
     heard_at: Option<Instant>,
@@ -228,11 +288,11 @@ impl Tuner {
             #[cfg(not(feature = "revert-to-old-design"))]
             last_string: None,
             #[cfg(not(feature = "revert-to-old-design"))]
+            instrument: 0,
+            #[cfg(not(feature = "revert-to-old-design"))]
             preset: 0,
             #[cfg(not(feature = "revert-to-old-design"))]
-            menu_open: false,
-            #[cfg(not(feature = "revert-to-old-design"))]
-            paused: false,
+            menu: None,
             samples: Vec::with_capacity(WINDOW),
             heard_at: None,
             median: MedianFilter::new(),
@@ -247,16 +307,38 @@ impl Tuner {
         }
     }
 
+    /// Switch instrument. Its first tuning is selected and the old reading is
+    /// cleared, since strings from another instrument mean nothing here.
+    #[cfg(not(feature = "revert-to-old-design"))]
+    pub(crate) fn set_instrument(&mut self, instrument: usize) {
+        self.menu = None;
+        let instrument = instrument.min(INSTRUMENTS.len() - 1);
+        if instrument == self.instrument {
+            return;
+        }
+        self.instrument = instrument;
+        self.preset = 0;
+        self.reset_reading();
+    }
+
     /// Switch tuning. Any reading from the old strings no longer means
     /// anything, so it is cleared rather than mislabelled.
     #[cfg(not(feature = "revert-to-old-design"))]
     pub(crate) fn set_preset(&mut self, preset: usize) {
-        self.menu_open = false;
-        let preset = preset.min(TUNINGS.len() - 1);
+        self.menu = None;
+        let count = self.tunings().len();
+        let preset = preset.min(count - 1);
         if preset == self.preset {
             return;
         }
         self.preset = preset;
+        self.reset_reading();
+    }
+
+    /// Clear the readout and filters after the strings change.
+    #[cfg(not(feature = "revert-to-old-design"))]
+    fn reset_reading(&mut self) {
+        self.target = None;
         self.reading = None;
         self.last_string = None;
         self.heard_at = None;
@@ -270,7 +352,8 @@ impl Tuner {
     /// the new string starts from a clean reading instead of the old one.
     #[cfg(not(feature = "revert-to-old-design"))]
     pub(crate) fn select(&mut self, target: Option<usize>) {
-        self.target = target.map(|index| index.min(5));
+        let last = self.notes().len().saturating_sub(1);
+        self.target = target.map(|index| index.min(last));
         self.reading = None;
         self.heard_at = None;
         self.cents = 0.0;
@@ -279,42 +362,25 @@ impl Tuner {
         self.smoother.reset();
     }
 
-    /// Close the microphone on request, keeping the page open.
-    #[cfg(not(feature = "revert-to-old-design"))]
-    pub(crate) fn set_paused(&mut self, paused: bool) {
-        if self.paused == paused {
-            return;
-        }
-        self.paused = paused;
-        self.reading = None;
-        self.heard_at = None;
-        self.cents = 0.0;
-        self.tuned = false;
-        self.median.reset();
-        self.smoother.reset();
-        self.last_detect = None;
-        if paused {
-            self.stop();
-        }
-    }
-
-    #[cfg(not(feature = "revert-to-old-design"))]
-    pub(crate) fn paused(&self) -> bool {
-        self.paused
-    }
-
-    /// Reset the stopped state when the page is left, so the next visit
-    /// listens again as before.
+    /// Reset the page state when the tab is left, so the next visit listens
+    /// again as before.
     #[cfg(not(feature = "revert-to-old-design"))]
     pub(crate) fn leave(&mut self) {
-        self.paused = false;
+        self.menu = None;
         self.stop();
+    }
+
+    /// The tunings of the current instrument.
+    #[cfg(not(feature = "revert-to-old-design"))]
+    pub(crate) fn tunings(&self) -> &'static [TuningPreset] {
+        INSTRUMENTS[self.instrument.min(INSTRUMENTS.len() - 1)].tunings
     }
 
     /// The open-string note names of the current tuning, low to high.
     #[cfg(not(feature = "revert-to-old-design"))]
-    pub(crate) fn notes(&self) -> [&'static str; 6] {
-        TUNINGS[self.preset.min(TUNINGS.len() - 1)].notes
+    pub(crate) fn notes(&self) -> &'static [&'static str] {
+        let tunings = self.tunings();
+        tunings[self.preset.min(tunings.len() - 1)].notes
     }
 
     /// Keep the microphone and the reading in step with the open page.
@@ -325,11 +391,6 @@ impl Tuner {
         }
         self.mic = crate::android::mic_permission();
         if self.mic != MicPermission::Granted {
-            self.stop();
-            return;
-        }
-        #[cfg(not(feature = "revert-to-old-design"))]
-        if self.paused {
             self.stop();
             return;
         }
@@ -392,7 +453,7 @@ impl Tuner {
             clarity: pitch.clarity,
         };
         #[cfg(not(feature = "revert-to-old-design"))]
-        let targets = frequencies(self.preset);
+        let targets = frequencies(self.instrument, self.preset);
         #[cfg(not(feature = "revert-to-old-design"))]
         let mut reading = match self.target {
             Some(index) => tuner::read_for_string_against(pitch, &targets, index),
@@ -481,14 +542,34 @@ mod tests {
         assert_eq!(note_letter("Eb2"), "Eb");
         assert_eq!(note_octave("F#3"), "3");
 
-        let standard = frequencies(0);
+        let standard = frequencies(0, 0);
         for (index, string) in chordai_core::tuner::STRINGS.iter().enumerate() {
             assert!((standard[index] - string.frequency).abs() < 0.01);
         }
         // Drop D drops only the low string.
-        let drop_d = frequencies(1);
+        let drop_d = frequencies(0, 1);
         assert!((drop_d[0] - 73.416).abs() < 0.05);
         assert!((drop_d[1] - standard[1]).abs() < 0.01);
+
+        // Bass standard starts at E1; violin standard tops out at E5.
+        let bass = frequencies(1, 0);
+        assert_eq!(bass.len(), 4);
+        assert!((bass[0] - 41.203).abs() < 0.05);
+        let violin = frequencies(3, 0);
+        assert_eq!(violin.len(), 4);
+        assert!((violin[3] - 659.255).abs() < 0.05);
+    }
+
+    #[test]
+    fn switching_instrument_resets_preset_and_pin() {
+        let mut tuner = Tuner::new();
+        tuner.set_preset(1);
+        tuner.select(Some(5));
+        tuner.set_instrument(2);
+        assert_eq!(tuner.instrument, 2);
+        assert_eq!(tuner.preset, 0);
+        assert_eq!(tuner.target, None);
+        assert_eq!(tuner.notes().len(), 4);
     }
 
     #[test]

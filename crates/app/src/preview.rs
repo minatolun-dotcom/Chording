@@ -546,6 +546,28 @@ mod tests {
             clarity: 0.9,
         });
         preview.capture(&mut app, phone, &directory.join("tuner-pick.ppm"));
+
+        app.tuner.set_instrument(1);
+        app.tuner.reading = Some(chordai_core::tuner::Reading {
+            string: 0,
+            cents: -4.0,
+            frequency: 41.2,
+            clarity: 0.9,
+        });
+        preview.capture(&mut app, phone, &directory.join("tuner-bass.ppm"));
+        app.tuner.set_instrument(2);
+        app.tuner.reading = Some(chordai_core::tuner::Reading {
+            string: 3,
+            cents: 2.0,
+            frequency: 440.0,
+            clarity: 0.95,
+        });
+        preview.capture(&mut app, phone, &directory.join("tuner-ukulele.ppm"));
+        app.tuner.menu = Some(crate::tuner::TunerMenu::Instruments);
+        preview.capture(&mut app, phone, &directory.join("tuner-instruments.ppm"));
+        app.tuner.menu = None;
+        app.tuner.set_instrument(0);
+
         app.tuner.target = None;
         app.tuner.mic = crate::android::MicPermission::Unknown;
         app.tuner.reading = None;

@@ -1054,18 +1054,28 @@ pub fn text_field(ui: &mut Ui, text: &mut String, hint: &str, width: f32) -> Res
 /// The full-width song search field: a soft pill recessed into the page with
 /// the magnifier on the left. The fill lifts under the pointer and the cream
 /// edge eases in on focus, so the field answers before a key is pressed.
-pub fn search_field(ui: &mut Ui, text: &mut String, width: f32) -> Response {
+/// The home search pill. Its upload action sits inside the pill on the right,
+/// so the file picker stays one tap without a separate button row. Returns the
+/// text response and the upload response.
+pub fn search_field(ui: &mut Ui, text: &mut String, width: f32) -> (Response, Response) {
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 56.0), Sense::hover());
     let radius = CornerRadius::same(26);
     let id = ui.scope_id().with("search_field");
-    let hover =
-        ui.ctx()
-            .animate_bool_with_time(id.with("hover"), ui.rect_contains_pointer(rect), 0.16);
-    let painter = ui.painter();
+    let upload_size = 44.0;
+    let upload_rect = Rect::from_center_size(
+        Pos2::new(rect.right() - 6.0 - upload_size * 0.5, rect.center().y),
+        Vec2::splat(upload_size),
+    );
+    let hover = ui.ctx().animate_bool_with_time(
+        id.with("hover"),
+        ui.rect_contains_pointer(rect) && !ui.rect_contains_pointer(upload_rect),
+        0.16,
+    );
+    let painter = ui.painter().clone();
     painter.rect_filled(rect, radius, blend(SURFACE, SURFACE_2, hover * 0.6));
     painter.rect_stroke(rect, radius, Stroke::new(1.0, LINE), StrokeKind::Inside);
     draw_icon(
-        painter,
+        &painter,
         Icon::Search,
         Rect::from_center_size(
             Pos2::new(rect.left() + 25.0, rect.center().y),
@@ -1075,12 +1085,11 @@ pub fn search_field(ui: &mut Ui, text: &mut String, width: f32) -> Response {
     );
     // A fixed-height inner rect with centre alignment keeps the typed text and
     // the magnifier on the same optical line, with or without a hint.
+    let text_left = rect.left() + 46.0;
+    let text_right = upload_rect.left() - 8.0;
     let inner = Rect::from_center_size(
-        Pos2::new(
-            (rect.left() + 46.0 + rect.right() - 18.0) * 0.5,
-            rect.center().y,
-        ),
-        Vec2::new(rect.width() - 64.0, 40.0),
+        Pos2::new((text_left + text_right) * 0.5, rect.center().y),
+        Vec2::new((text_right - text_left).max(40.0), 40.0),
     );
     let response = ui.put(
         inner,
@@ -1113,11 +1122,42 @@ pub fn search_field(ui: &mut Ui, text: &mut String, width: f32) -> Response {
             StrokeKind::Inside,
         );
     }
+
+    // Upload action inside the pill: a cream disc that softly lifts on hover
+    // and sinks on press, with the arrow shifting up a hair with the lift.
+    let upload_id = id.with("upload");
+    let upload = ui.interact(upload_rect, upload_id, Sense::click());
+    let upload_hover =
+        ui.ctx()
+            .animate_bool_with_time(upload_id.with("hover"), upload.hovered(), 0.14);
+    let upload_press = ui.ctx().animate_bool_with_time(
+        upload_id.with("press"),
+        upload.is_pointer_button_down_on(),
+        0.08,
+    );
+    let fill = if upload_press > 0.0 {
+        blend(CREAM, CREAM.gamma_multiply(0.86), upload_press)
+    } else {
+        blend(CREAM, CREAM.gamma_multiply(0.94), upload_hover)
+    };
+    painter.rect_filled(upload_rect, CornerRadius::same(22), fill);
+    let glyph = 20.0 - upload_press * 1.5;
+    draw_icon(
+        &painter,
+        Icon::Upload,
+        Rect::from_center_size(
+            upload_rect.center() - Vec2::new(0.0, upload_press * 1.2),
+            Vec2::splat(glyph),
+        ),
+        NAVY,
+    );
+    let upload = upload.on_hover_cursor(egui::CursorIcon::PointingHand);
+
     // Laying the text out inside the field leaves the cursor a few points
     // above the pill's bottom edge. Claim the rest, so the space that follows
     // the field is the space the caller asked for.
     ui.add_space((rect.bottom() - ui.cursor().top()).max(0.0));
-    response
+    (response, upload)
 }
 
 /// `m:ss`

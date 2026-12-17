@@ -45,8 +45,9 @@ fn landing(app: &mut ChordaiApp, ui: &mut egui::Ui, entries: &[LibraryEntry]) {
     // Mark, wordmark and tagline, measured so the block centres exactly.
     const BRAND: f32 = MARK + 16.0 + 40.0 + 6.0 + 18.0;
     const FIELD: f32 = 56.0;
-    // Gap under the pill and the row of action buttons.
-    const BELOW: f32 = 10.0 + 58.0;
+    // The lockup sits a little above optical centre, so the page feels open
+    // above the navigation instead of heavy at the bottom.
+    const RAISE: f32 = 62.0;
 
     let t = crate::ui::search_morph(ui, !app.song_query.trim().is_empty());
     // `home` is what is left of the landing page. Everything except the search
@@ -56,12 +57,12 @@ fn landing(app: &mut ChordaiApp, ui: &mut egui::Ui, entries: &[LibraryEntry]) {
     // The whole block rises the last few points as it fades in.
     let rise = (1.0 - ease_out(intro)) * 14.0 * home;
 
-    let block = (BRAND + 26.0 + BELOW) * home + FIELD;
+    let block = (BRAND + 26.0) * home + FIELD;
     // `available_height` here reflects the shrink-wrapped wrapper row, not the
     // page, so measure the space left inside the central panel instead.
     let available = (ui.clip_rect().bottom() - ui.cursor().top()).max(0.0);
     let centre = if available > block + 16.0 {
-        (available - block) * 0.5
+        ((available - block) * 0.5 - RAISE).max(8.0)
     } else {
         8.0
     };
@@ -116,24 +117,12 @@ fn landing(app: &mut ChordaiApp, ui: &mut egui::Ui, entries: &[LibraryEntry]) {
 
         ui.add_space(26.0 * home);
         // The pill is drawn in every state and keeps its own id, which is what
-        // keeps focus and the soft keyboard alive through the morph.
-        theme::search_field(ui, &mut app.song_query, ui.available_width());
-
-        ui.add_space(10.0 * home);
-        ui.scope(|ui| {
-            ui.multiply_opacity(home * stage(intro, 0.22));
-            let gap = 10.0 * home;
-            let width = (ui.available_width() - gap) * 0.5;
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = gap;
-                if upload_button(ui, width, home).clicked() {
-                    pick_file(app);
-                }
-                if link_button(ui, width, home).clicked() {
-                    app.link_open = true;
-                }
-            });
-        });
+        // keeps focus and the soft keyboard alive through the morph. The
+        // upload action lives inside its right end.
+        let (_, upload) = theme::search_field(ui, &mut app.song_query, ui.available_width());
+        if upload.clicked() {
+            pick_file(app);
+        }
 
         // Once the page has made room, the results rise into it.
         if t > 0.001 {
@@ -434,69 +423,6 @@ fn video_row(
         // way now that typing is done.
         ui.ctx().memory_mut(|memory| memory.stop_text_input());
     }
-}
-
-/// The bright upload control on the page: icon only, with the fill easing down
-/// as the pointer arrives.
-fn upload_button(ui: &mut egui::Ui, width: f32, scale: f32) -> egui::Response {
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 58.0 * scale), Sense::click());
-    if scale < 0.03 {
-        return response;
-    }
-    let hover = ui.ctx().animate_bool_with_time(
-        ui.scope_id().with("upload_hover"),
-        response.hovered(),
-        0.16,
-    );
-    let fill = if response.is_pointer_button_down_on() {
-        theme::CREAM.gamma_multiply(0.86)
-    } else {
-        theme::blend(theme::CREAM, theme::CREAM.gamma_multiply(0.93), hover)
-    };
-    let painter = ui.painter();
-    painter.rect_filled(rect, CornerRadius::same((18.0 * scale) as u8), fill);
-    theme::draw_icon(
-        painter,
-        theme::Icon::Upload,
-        Rect::from_center_size(rect.center(), Vec2::splat(24.0 * scale)),
-        theme::NAVY,
-    );
-    response.on_hover_cursor(egui::CursorIcon::PointingHand)
-}
-
-/// A quiet companion to Upload: outline only, the link icon centred alone.
-fn link_button(ui: &mut egui::Ui, width: f32, scale: f32) -> egui::Response {
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 58.0 * scale), Sense::click());
-    if scale < 0.03 {
-        return response;
-    }
-    let hover = ui
-        .ctx()
-        .animate_bool_with_time(ui.scope_id().with("link_hover"), response.hovered(), 0.16);
-    let ink = theme::blend(theme::CREAM_DIM, theme::CREAM, hover);
-    let fill = if response.is_pointer_button_down_on() {
-        theme::SURFACE_2
-    } else {
-        theme::blend(theme::BG_DEEP, theme::SURFACE_2, hover)
-    };
-    let painter = ui.painter();
-    painter.rect_filled(rect, CornerRadius::same((18.0 * scale) as u8), fill);
-    painter.rect_stroke(
-        rect,
-        CornerRadius::same((18.0 * scale) as u8),
-        Stroke::new(
-            1.0,
-            theme::blend(theme::LINE.gamma_multiply(0.7), theme::LINE, hover),
-        ),
-        StrokeKind::Inside,
-    );
-    theme::draw_icon(
-        painter,
-        theme::Icon::Link,
-        Rect::from_center_size(rect.center(), Vec2::splat(24.0 * scale)),
-        ink,
-    );
-    response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 fn overlay_frame() -> egui::Frame {
