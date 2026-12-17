@@ -20,6 +20,7 @@ pub(crate) enum Screen {
     Library,
     Analysis,
     Tuner,
+    History,
 }
 
 /// Chord vocabulary every analysis uses. The old Basic/Precise switch lived in
@@ -111,8 +112,6 @@ pub struct ChordaiApp {
     /// The song being brought in right now, drawn as one overlay above the
     /// search results across both its download and its analysis.
     pub(crate) import: Option<ImportFlow>,
-    /// The song list overlay, closed by default so the home page stays calm.
-    pub(crate) history_open: bool,
     /// The add-from-a-link overlay; the file picker is opened directly.
     pub(crate) link_open: bool,
     /// Segment being corrected in the chord editor, if the editor is open.
@@ -220,10 +219,6 @@ impl ChordaiApp {
         // A permission granted in an earlier session should not need a tap.
         crate::android::refresh_mic_permission();
         app.tuner.mic = crate::android::mic_permission();
-        // Unpack the tuner web app for the WebView that replaces the native
-        // tuner page on Android.
-        #[cfg(all(target_os = "android", not(feature = "revert-to-old-design")))]
-        crate::android::install_tuner_web(&app.root);
         #[cfg(target_os = "android")]
         {
             // Check only on Android: the installer is an Android component and
@@ -287,7 +282,6 @@ impl ChordaiApp {
             song_query: String::new(),
             search: crate::search::Search::new(),
             import: None,
-            history_open: false,
             link_open: false,
             editing_segment: None,
             edit_text: String::new(),
@@ -954,8 +948,7 @@ impl ChordaiApp {
             // reaches the native input queue as BrowserBack instead.
             let back_key = ui.input(|input| input.key_pressed(egui::Key::BrowserBack));
             if navigable && (crate::android::take_back_press() || back_key) {
-                if self.history_open || self.link_open {
-                    self.history_open = false;
+                if self.link_open {
                     self.link_open = false;
                 } else if self.editing_segment.is_some() {
                     self.editing_segment = None;
@@ -968,21 +961,6 @@ impl ChordaiApp {
             }
         }
         self.refresh_insets();
-        // Keep the WebView in step with the current screen and page geometry.
-        #[cfg(all(target_os = "android", not(feature = "revert-to-old-design")))]
-        {
-            let visible = self.screen == Screen::Tuner;
-            let ppp = ui.ctx().pixels_per_point();
-            let viewport = ui.ctx().input(|input| input.viewport_rect());
-            let top_px = (self.insets.top * ppp).round() as i32;
-            let height_pts = (viewport.height()
-                - self.insets.top
-                - theme::NAV_HEIGHT
-                - self.insets.bottom)
-                .max(0.0);
-            let height_px = (height_pts * ppp).round() as i32;
-            crate::android::sync_tuner_web(visible, top_px, height_px);
-        }
         self.poll_jobs();
         #[cfg(target_os = "android")]
         self.poll_install();
@@ -1007,13 +985,8 @@ impl ChordaiApp {
             ui.ctx().request_repaint_after(Duration::from_millis(250));
         }
         // The tuner listens only while its page is open, so the microphone is
-        // released the moment the player leaves the tab. On Android the page
-        // is the web app in a WebView, so the native microphone path stays off.
-        let native_tuner = !cfg!(all(
-            target_os = "android",
-            not(feature = "revert-to-old-design")
-        ));
-        if native_tuner && self.screen == Screen::Tuner {
+        // released the moment the player leaves the tab.
+        if self.screen == Screen::Tuner {
             self.tuner.tick(ui.ctx());
         } else {
             #[cfg(not(feature = "revert-to-old-design"))]
@@ -1035,7 +1008,10 @@ impl ChordaiApp {
         } else if self.is_busy() || self.waveform_pending() {
             ui.ctx().request_repaint_after(Duration::from_millis(120));
         }
-        let show_nav = matches!(self.screen, Screen::Library | Screen::Tuner);
+        let show_nav = matches!(
+            self.screen,
+            Screen::Library | Screen::Tuner | Screen::History
+        );
         let left_margin = theme::edge_margin(self.insets.left);
         let right_margin = theme::edge_margin(self.insets.right);
 
@@ -1106,6 +1082,7 @@ impl ChordaiApp {
                     Screen::Library => "library_scroll",
                     Screen::Analysis => "analysis_scroll",
                     Screen::Tuner => "tuner_scroll",
+                    Screen::History => "history_scroll",
                 };
                 // The home page is one fixed page: it never scrolls as a
                 // whole, so the title and import card stay put and the song
@@ -1137,6 +1114,7 @@ impl ChordaiApp {
                         theme::centered(ui, |ui| match self.screen {
                             Screen::Analysis => ui::analysis::show(self, ui),
                             Screen::Tuner => ui::tuner::show(self, ui),
+                            Screen::History => ui::library::history_page(self, ui),
                             Screen::Library => {}
                         });
                         // The song page is designed to end inside one screen;
@@ -1224,8 +1202,7 @@ impl ChordaiApp {
     /// Whether a back press can leave something inside the app.
     #[cfg(target_os = "android")]
     fn back_navigable(&self) -> bool {
-        self.history_open
-            || self.link_open
+        self.link_open
             || self.editing_segment.is_some()
             || self.screen != Screen::Library
     }
@@ -1587,6 +1564,9 @@ mod tests {
         assert_eq!(app.library.as_ref().unwrap().entries().len(), 1);
 
         app.screen = Screen::Tuner;
+        draw(&mut app);
+
+        app.screen = Screen::History;
         draw(&mut app);
 
         app.selected_id = Some(id);

@@ -141,8 +141,9 @@ pub fn bottom_nav(app: &mut ChordaiApp, ui: &mut egui::Ui) {
         for (screen, icon, label) in [
             (Screen::Library, Icon::Waveform, "Songs"),
             (Screen::Tuner, Icon::Note, "Tuner"),
+            (Screen::History, Icon::History, "History"),
         ] {
-            let response = nav_item(ui, icon, label, app.screen == screen, width / 2.0);
+            let response = nav_item(ui, icon, label, app.screen == screen, width / 3.0);
             if response.clicked() {
                 app.screen = screen;
                 app.confirm_delete = None;
@@ -265,7 +266,7 @@ pub(crate) fn update_popup(app: &mut ChordaiApp, ui: &mut egui::Ui) {
     let mut resume = false;
     let mut toggle = false;
 
-    let nav = matches!(app.screen, Screen::Library | Screen::Tuner);
+    let nav = matches!(app.screen, Screen::Library | Screen::Tuner | Screen::History);
     let bottom = app.insets.bottom + if nav { theme::NAV_HEIGHT } else { 0.0 } + 14.0;
     let available = ui.ctx().content_rect().width() - app.insets.left - app.insets.right;
     let max_width = (available - 32.0).clamp(180.0, 320.0);

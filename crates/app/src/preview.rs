@@ -438,9 +438,9 @@ mod tests {
             Vec2::new(820.0, 600.0),
             &directory.join("songs-wide.ppm"),
         );
-        app.history_open = true;
-        preview.capture(&mut app, phone, &directory.join("songs-history.ppm"));
-        app.history_open = false;
+        app.screen = Screen::History;
+        preview.capture(&mut app, phone, &directory.join("history.ppm"));
+        app.screen = Screen::Library;
         app.link_open = true;
         preview.capture(&mut app, phone, &directory.join("songs-link.ppm"));
         app.link_open = false;

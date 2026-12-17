@@ -23,11 +23,11 @@ behaviour. Nothing from it is loaded at runtime.
 - URL import: direct audio URLs, YouTube, and SoundCloud
 - Local and downloaded audio in MP3, M4A/AAC, WAV, FLAC, OGG and AIFF
 - Android file picker (SAF) and a desktop file picker
-- A tuner: the complete [open-guitar-tuner](https://github.com/brings-me-my-scarves-and-water/open-guitar-tuner)
-  web app (UI, design, functions and YIN pitch detector) runs in the tuner
-  page, with added instrument and tuning choices for guitar, bass, ukulele and
-  violin. On Android it is hosted in a WebView; in a browser it runs from
-  `web/tuner/` with `python3 scripts/serve-tuner-web.py`
+- A native tuner with the look of
+  [open-guitar-tuner](https://github.com/brings-me-my-scarves-and-water/open-guitar-tuner):
+  a case-green readout, a ±50 cent meter and seven guitar tunings. A separate
+  browser copy of the open-guitar-tuner web app (with bass, ukulele and violin
+  choices) runs from `web/tuner/` with `python3 scripts/serve-tuner-web.py`
 - A persistent library (`library.json`, `audio/`, `analyses/`)
 - A dark navy / cream mobile UI modelled on Chordai: bottom tabs, a waveform
   timeline with cream chord pills, and a tuner headstock. Figtree is
@@ -49,13 +49,12 @@ The app is designed as a phone app first:
   playback; tapping a beat opens the chord correction sheet. Three compact
   guitar diagrams below the timeline share one baseline and show the previous,
   current and next chord as playback moves.
-- **Tuner** - the open-guitar-tuner web app: a case-green readout, a ±50 cent
-  meter with a ±5 cent target band, string rows and Auto / Start tuning
-  controls. A pill in the top bar opens the instrument and tuning sheet with
-  Guitar, Bass, Ukulele and Violin presets, and the last choice is remembered.
-  On Android it runs in a WebView over the tuner page area, above the native
-  bottom navigation. The microphone is opened only while tuning, and Android's
-  RECORD_AUDIO permission is requested the first time it is needed.
+- **Tuner** - the native tuner: a case-green readout, a ±50 cent meter with a
+  ±5 cent target band, string rows and Auto / Start tuning controls. A pill in
+  the top bar opens the tuning menu (Standard, Drop D, Half Step Down, Whole
+  Step Down, Open G, Open D, DADGAD). Tapping a string plays its reference
+  pitch. The microphone is opened only while tuning, and Android's RECORD_AUDIO
+  permission is requested the first time it is needed.
 
 Navigation is a bottom bar with an active pill. The bar is hidden on the song
 screen, which uses a back arrow and a Re-analyse action instead. The Android
@@ -78,7 +77,7 @@ for tempo. There are no ML models in this version.
 
 ```
 scripts/             Fetch helpers for the real-recording benchmark and the tuner web server
-web/tuner/           open-guitar-tuner web app (MIT), used as the tuner page
+web/tuner/           open-guitar-tuner web app (MIT), separate browser copy
 crates/core/         Pure Rust engine (no Android dependencies)
   src/audio.rs      Symphonia decoding to mono 44.1 kHz PCM
   src/analysis/     Chroma, chords, key, tempo, top-level analyze()
@@ -95,7 +94,7 @@ crates/app/         eframe UI and Android entry point
   src/preview.rs    Test-only CPU renderer that writes phone-layout screenshots
   assets/           Figtree TTFs and the OFL licence
   res/              Android theme colours/styles and launcher icon
-  java/             File picker, audio player, microphone and tuner WebView helpers
+  java/             File picker, audio player, microphone, tone and haptic helpers
 docs/               Design, plan, and verification notes
 ```
 
@@ -160,12 +159,27 @@ cargo test -p chordai-core --test real_world -- --ignored --nocapture
 The audio is not checked in. Tempo passes at half or double time; key must
 match. Set `CHORDAI_REAL_DIR` to use recordings from another folder.
 
-Cross-genre, cross-era catalog (124 real recordings from 1942 to 2024,
+Cross-genre, cross-era catalog (490 real recordings from 1942 to 2024,
 including Christmas and Gospel; key is advisory, chord coverage is gated):
 
 ```bash
 cargo test -p chordai-core --release --test genres -- --ignored --nocapture
 ```
+
+Unattended overnight tuning (runs locally, no AI or network needed after the
+recordings are present):
+
+```bash
+scripts/overnight-optimize.sh --hours 8 --apply
+```
+
+It caches the audio features once under `target/overnight-cache`, then searches
+key, tempo and chord settings against the 490-song catalog and the 10 strict
+worship tracks. The score combines key hits, tempo hits, chord coverage, strict
+worship passes and chord-change timing on synthetic mixes. A held-out group of
+songs guards against overfitting. It writes a report to
+`target/overnight/report.md`; with `--apply`, better defaults are written into
+`crates/core/src/analysis/tuning.rs` only after the core tests pass.
 
 To render the phone layout without a display server (the test writes PPM files):
 

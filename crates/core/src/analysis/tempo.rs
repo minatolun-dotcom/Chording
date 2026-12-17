@@ -1,6 +1,7 @@
 //! Tempo estimation from an onset-strength envelope.
 
 use crate::analysis::chroma::Chroma;
+use crate::analysis::tuning::{self, Tunables};
 use crate::audio::Audio;
 
 const HOP_SIZE: usize = 512;
@@ -9,31 +10,15 @@ const MIN_BPM: f32 = 60.0;
 /// Tempos above this are almost always a subdivision (eighth notes, a busy
 /// hi-hat) rather than the beat a player would tap.
 const MAX_BPM: f32 = 150.0;
-/// Centre of the tempo prior, in BPM. Popular music clusters around 100, and
-/// the earlier 120 centre pulled slow songs up an octave.
-const PREFERRED_BPM: f32 = 100.0;
-const PRIOR_SIGMA: f32 = 0.75;
 /// Energy frames averaged before the onset difference. A dense mix (cymbals,
 /// noise, a pad sustaining under the beat) leaves a floor of small energy
 /// changes between real attacks; averaging three frames (~35 ms at 44.1 kHz)
 /// keeps the attacks and drops the floor.
 const ENERGY_SMOOTHING: usize = 3;
-/// Anything faster than this is re-checked against half time: a 140 BPM read
-/// of a 70 BPM song is the same pulse, but the finger taps 70.
-const HALF_TIME_ABOVE_BPM: f32 = 135.0;
-/// How much of the best peak's strength the half-time lag must keep before the
-/// slower reading wins. The pulse repeats at both, so this is usually ~1.
-const HALF_TIME_RATIO: f32 = 0.7;
 /// Below this tempo the scored winner can be a triplet subdivision: a 63 BPM
 /// pulse also repeats every 4/3 of a beat, near 84 BPM, and the prior centred
 /// at 100 can lift that reading above the real one.
 const SLOW_CHECK_BELOW_BPM: f32 = 100.0;
-/// A slower candidate must be at least this much slower than the winner.
-const SLOWER_PEAK_RATIO: f32 = 0.85;
-/// And this much stronger in raw correlation before it replaces the winner.
-/// A 4:3 subdivision can tie the true pulse rather than beat it outright, so a
-/// near tie is enough when it is clearly slower.
-const SLOWER_PEAK_STRENGTH: f32 = 0.9;
 /// A slow pulse can also lose to a half-note triplet at 3/2 its rate. This is
 /// the range where that reading is plausible (a 79 BPM ballad is not a 53 BPM
 /// one); the faster candidate must still carry most of the raw periodicity.
@@ -43,7 +28,6 @@ const FAST_CHECK_BELOW_BPM: f32 = 90.0;
 /// excluded exactly that correction (Kill Bill).
 const FAST_CANDIDATE_MIN_BPM: f32 = 85.0;
 const FAST_CANDIDATE_MAX_BPM: f32 = 140.0;
-const FAST_PEAK_STRENGTH: f32 = 0.75;
 /// A 6/8 pulse can be read a fourth too fast: the felt beat is three eighths,
 /// and a four-against-three cross-rhythm puts its strongest period at 4/3 of
 /// that beat (a 78 BPM song reads 104). When the winner sits in this range and
@@ -56,7 +40,6 @@ const CROSS_RHYTHM_RATIO: f32 = 0.75;
 /// so the true period is found by averaging the lags around it rather than
 /// trusting one quantised frame.
 const CROSS_RHYTHM_TOLERANCE: f32 = 0.05;
-const CROSS_RHYTHM_PEAK_STRENGTH: f32 = 0.7;
 
 /// Positive energy increases, one spike per note or beat onset, plus the
 /// envelope's frame rate.
@@ -94,9 +77,36 @@ fn onset_envelope(audio: &Audio, smoothing: usize) -> Option<(Vec<f32>, f32)> {
     Some((onset, frame_rate))
 }
 
+/// Cached inputs for tempo and beat-phase detection.
+#[derive(Clone, Debug)]
+pub struct TempoFeatures {
+    pub onset_coarse: Vec<f32>,
+    pub onset_fine: Vec<f32>,
+    pub frame_rate: f32,
+}
+
+/// Extract the onset envelopes once, so repeated tuning passes do not scan the
+/// audio again.
+pub fn features(audio: &Audio) -> Option<TempoFeatures> {
+    let (onset_coarse, frame_rate) = onset_envelope(audio, ENERGY_SMOOTHING)?;
+    let (onset_fine, _) = onset_envelope(audio, 1)?;
+    Some(TempoFeatures {
+        onset_coarse,
+        onset_fine,
+        frame_rate,
+    })
+}
+
 /// Estimate BPM by autocorrelating a spectral-flux-like onset envelope.
 pub fn detect_bpm(audio: &Audio) -> Option<f32> {
-    let (onset, frame_rate) = onset_envelope(audio, ENERGY_SMOOTHING)?;
+    let features = features(audio)?;
+    detect_bpm_from_features(&features, &tuning::current())
+}
+
+/// Estimate BPM from cached onset features.
+pub fn detect_bpm_from_features(features: &TempoFeatures, tune: &Tunables) -> Option<f32> {
+    let onset = &features.onset_coarse;
+    let frame_rate = features.frame_rate;
     let min_lag = (60.0 * frame_rate / MAX_BPM).floor().max(1.0) as usize;
     let max_lag = ((60.0 * frame_rate / MIN_BPM).ceil() as usize).min(onset.len() - 1);
     if min_lag >= max_lag {
@@ -139,7 +149,7 @@ pub fn detect_bpm(audio: &Audio) -> Option<f32> {
             continue;
         }
         let bpm = 60.0 * frame_rate / lag as f32;
-        let prior = (-0.5 * ((bpm / PREFERRED_BPM).log2() / PRIOR_SIGMA).powi(2)).exp();
+        let prior = (-0.5 * ((bpm / tune.preferred_bpm).log2() / tune.prior_sigma).powi(2)).exp();
         let score = strength * prior;
         if best.is_none_or(|(_, _, best_score)| score > best_score) {
             best = Some((lag, strength, score));
@@ -151,7 +161,7 @@ pub fn detect_bpm(audio: &Audio) -> Option<f32> {
     // A slow pulse can lose to its own triplet subdivision on the prior alone.
     // When raw periodicity says a clearly slower peak is stronger, trust it.
     if bpm < SLOW_CHECK_BELOW_BPM {
-        let ceiling = bpm * SLOWER_PEAK_RATIO;
+        let ceiling = bpm * tune.slower_peak_ratio;
         let mut slower: Option<(usize, f32)> = None;
         for candidate in min_lag..=max_lag {
             let candidate_bpm = 60.0 * frame_rate / candidate as f32;
@@ -176,7 +186,7 @@ pub fn detect_bpm(audio: &Audio) -> Option<f32> {
             }
         }
         if let Some((candidate, value)) = slower
-            && value >= strength * SLOWER_PEAK_STRENGTH
+            && value >= strength * tune.slower_peak_strength
         {
             lag = candidate;
             strength = value;
@@ -191,7 +201,7 @@ pub fn detect_bpm(audio: &Audio) -> Option<f32> {
         if (FAST_CANDIDATE_MIN_BPM..=FAST_CANDIDATE_MAX_BPM).contains(&candidate_bpm) {
             let candidate = (60.0 * frame_rate / candidate_bpm).round() as usize;
             let value = strengths.get(candidate).copied().unwrap_or(0.0);
-            if value >= strength * FAST_PEAK_STRENGTH {
+            if value >= strength * tune.fast_peak_strength {
                 lag = candidate;
                 strength = value;
                 bpm = candidate_bpm;
@@ -222,7 +232,7 @@ pub fn detect_bpm(audio: &Audio) -> Option<f32> {
             weighted_lag += distance * value;
             total += value;
         }
-        if total > 0.0 && peak >= strength * CROSS_RHYTHM_PEAK_STRENGTH {
+        if total > 0.0 && peak >= strength * tune.cross_rhythm_peak_strength {
             let refined = weighted_lag / total;
             lag = refined.round() as usize;
             strength = strengths[lag];
@@ -230,7 +240,7 @@ pub fn detect_bpm(audio: &Audio) -> Option<f32> {
         }
     }
 
-    if bpm <= HALF_TIME_ABOVE_BPM {
+    if bpm <= tune.half_time_above_bpm {
         return Some(bpm);
     }
 
@@ -247,7 +257,7 @@ pub fn detect_bpm(audio: &Audio) -> Option<f32> {
     } else {
         0.0
     };
-    Some(if ratio >= HALF_TIME_RATIO && half_bpm >= 65.0 {
+    Some(if ratio >= tune.half_time_ratio && half_bpm >= 65.0 {
         half_bpm
     } else {
         bpm
@@ -261,10 +271,19 @@ pub fn detect_bpm(audio: &Audio) -> Option<f32> {
 /// a click track aligns well, while real music with syncopation may be off by
 /// one beat — but it gives the timeline a stable grid to snap chords to.
 pub fn detect_beat_phase(audio: &Audio, bpm: f32) -> Option<f32> {
+    let (onset, frame_rate) = onset_envelope(audio, 1)?;
+    beat_phase_from_onset(&onset, frame_rate, bpm)
+}
+
+/// Time of the first beat from cached onset features.
+pub fn detect_beat_phase_from_features(features: &TempoFeatures, bpm: f32) -> Option<f32> {
+    beat_phase_from_onset(&features.onset_fine, features.frame_rate, bpm)
+}
+
+fn beat_phase_from_onset(onset: &[f32], frame_rate: f32, bpm: f32) -> Option<f32> {
     if !bpm.is_finite() || bpm <= 0.0 {
         return None;
     }
-    let (onset, frame_rate) = onset_envelope(audio, 1)?;
     let period = (60.0 * frame_rate / bpm).round() as usize;
     if period < 2 || period >= onset.len() {
         return None;

@@ -1,10 +1,11 @@
 //! The tuner.
 //!
-//! The visual direction copies open-guitar-tuner: the inside of a guitar case
-//! with deep green felt, aged nickel for the wire and the type, and brass for
-//! anything active. The six strings along the bottom are drawn at true relative
-//! gauges in the thumb zone. The active string is the meter: it ripples at a
-//! speed that follows the deviation, and it stands straight when in tune.
+//! The layout follows open-guitar-tuner, dressed in the Chording palette:
+//! deep navy ground, slate panels, cream for anything active and cyan when a
+//! string is in tune. The six strings along the bottom are drawn at true
+//! relative gauges in the thumb zone. The active string is the meter: it
+//! ripples at a speed that follows the deviation, and it stands straight when
+//! in tune.
 
 use crate::app::ChordaiApp;
 use eframe::egui;
@@ -33,18 +34,18 @@ mod modern {
     use crate::tuner::{TUNINGS, frequencies, note_letter, note_octave};
     use crate::ui::theme;
 
-    // Case interior, hardware and readout colours.
-    const CASE_DEEP: Color32 = Color32::from_rgb(0x0A, 0x16, 0x18);
-    const CASE_GLOW: Color32 = Color32::from_rgb(0x16, 0x30, 0x2F);
-    const FELT: Color32 = Color32::from_rgb(0x17, 0x38, 0x3A);
-    const FELT_EDGE: Color32 = Color32::from_rgb(0x21, 0x50, 0x4F);
-    const NICKEL: Color32 = Color32::from_rgb(0xC6, 0xD3, 0xD0);
-    const NICKEL_DIM: Color32 = Color32::from_rgb(0x7C, 0x91, 0x8E);
-    const NICKEL_FAINT: Color32 = Color32::from_rgb(0x4A, 0x5F, 0x5E);
-    const BRASS: Color32 = Color32::from_rgb(0xC9, 0xA2, 0x27);
-    const BRASS_BRIGHT: Color32 = Color32::from_rgb(0xE8, 0xC2, 0x4E);
-    const MINT: Color32 = Color32::from_rgb(0x7F, 0xE3, 0xC4);
-    const INK_ON_BRASS: Color32 = Color32::from_rgb(0x16, 0x12, 0x0A);
+    // Page, panel and readout colours from the app palette.
+    const CASE_DEEP: Color32 = theme::BG_DEEP;
+    const CASE_GLOW: Color32 = theme::SURFACE;
+    const FELT: Color32 = theme::SURFACE;
+    const FELT_EDGE: Color32 = theme::LINE;
+    const NICKEL: Color32 = theme::INK;
+    const NICKEL_DIM: Color32 = theme::MUTED;
+    const NICKEL_FAINT: Color32 = Color32::from_rgb(0x52, 0x66, 0x7A);
+    const BRASS: Color32 = theme::CREAM;
+    const BRASS_BRIGHT: Color32 = theme::CREAM;
+    const MINT: Color32 = theme::CYAN;
+    const INK_ON_BRASS: Color32 = theme::NAVY;
 
     /// Cents within which a string counts as in tune.
     const IN_TUNE_CENTS: f32 = 5.0;
@@ -239,18 +240,17 @@ mod modern {
         })
     }
 
-    /// Deep green felt with a soft pool of light behind the readout, like a
-    /// case lid opened under a lamp.
+    /// Deep navy ground with a soft pool of lighter slate behind the readout.
     fn paint_background(painter: &Painter, rect: Rect) {
-        painter.rect_filled(rect, 0.0, CASE_DEEP);
+        painter.rect_filled(rect, 0.0, theme::BG);
         let glow_bottom = (rect.top() + rect.height() * 0.55).min(rect.bottom());
         let mut mesh = egui::Mesh::default();
         let base = mesh.vertices.len() as u32;
         for (pos, color) in [
             (rect.left_top(), CASE_GLOW),
             (rect.right_top(), CASE_GLOW),
-            (Pos2::new(rect.right(), glow_bottom), CASE_DEEP),
-            (Pos2::new(rect.left(), glow_bottom), CASE_DEEP),
+            (Pos2::new(rect.right(), glow_bottom), theme::BG),
+            (Pos2::new(rect.left(), glow_bottom), theme::BG),
         ] {
             mesh.vertices.push(egui::epaint::Vertex {
                 pos,

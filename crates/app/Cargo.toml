@@ -1,6 +1,6 @@
 [package]
 name = "chordai-app"
-version = "0.4.36"
+version = "0.4.37"
 edition = "2024"
 publish = false
 
@@ -60,8 +60,7 @@ target_sdk_version = 35
 [[package.metadata.android.uses_permission]]
 name = "android.permission.INTERNET"
 
-# The tuner listens to the guitar through the microphone. The WebView's
-# audio capture also checks MODIFY_AUDIO_SETTINGS (a normal permission).
+# The tuner listens to the guitar through the microphone.
 [[package.metadata.android.uses_permission]]
 name = "android.permission.RECORD_AUDIO"
 

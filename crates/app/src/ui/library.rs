@@ -26,9 +26,6 @@ pub fn show(app: &mut ChordaiApp, ui: &mut egui::Ui) {
 
     landing(app, ui, &entries);
 
-    if app.history_open {
-        history_modal(app, ui, &entries);
-    }
     if app.link_open {
         link_modal(app, ui);
     }
@@ -48,8 +45,8 @@ fn landing(app: &mut ChordaiApp, ui: &mut egui::Ui, entries: &[LibraryEntry]) {
     // Mark, wordmark and tagline, measured so the block centres exactly.
     const BRAND: f32 = MARK + 16.0 + 40.0 + 6.0 + 18.0;
     const FIELD: f32 = 56.0;
-    // Gap under the pill, upload, gap, chips, gap, footnote.
-    const BELOW: f32 = 10.0 + 58.0 + 10.0 + 46.0 + 16.0 + 16.0;
+    // Gap under the pill and the row of action buttons.
+    const BELOW: f32 = 10.0 + 58.0;
 
     let t = crate::ui::search_morph(ui, !app.song_query.trim().is_empty());
     // `home` is what is left of the landing page. Everything except the search
@@ -124,47 +121,18 @@ fn landing(app: &mut ChordaiApp, ui: &mut egui::Ui, entries: &[LibraryEntry]) {
 
         ui.add_space(10.0 * home);
         ui.scope(|ui| {
-            ui.multiply_opacity(home * stage(intro, 0.18));
-            if upload_button(ui, ui.available_width(), home).clicked() {
-                pick_file(app);
-            }
-        });
-
-        ui.add_space(10.0 * home);
-        ui.scope(|ui| {
-            ui.multiply_opacity(home * stage(intro, 0.26));
+            ui.multiply_opacity(home * stage(intro, 0.22));
             let gap = 10.0 * home;
             let width = (ui.available_width() - gap) * 0.5;
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = gap;
-                if home_chip(
-                    ui,
-                    theme::Icon::History,
-                    "History",
-                    width,
-                    home,
-                    !entries.is_empty(),
-                )
-                .clicked()
-                {
-                    app.history_open = true;
+                if upload_button(ui, width, home).clicked() {
+                    pick_file(app);
                 }
-                if home_chip(ui, theme::Icon::Plus, "Add a link", width, home, true).clicked() {
+                if link_button(ui, width, home).clicked() {
                     app.link_open = true;
                 }
             });
-        });
-
-        ui.add_space(16.0 * home);
-        ui.scope(|ui| {
-            ui.multiply_opacity(home * stage(intro, 0.34));
-            if home > 0.03 {
-                ui.label(
-                    RichText::new("MP3, WAV, M4A or a link")
-                        .font(theme::regular(11.5 * home))
-                        .color(theme::MUTED.gamma_multiply(0.8)),
-                );
-            }
         });
 
         // Once the page has made room, the results rise into it.
@@ -468,9 +436,8 @@ fn video_row(
     }
 }
 
-/// The bright control on the page. The icon and label are centred together so
-/// the button reads as one object instead of a card with a label stuck to it,
-/// and the fill eases down as the pointer arrives.
+/// The bright upload control on the page: icon only, with the fill easing down
+/// as the pointer arrives.
 fn upload_button(ui: &mut egui::Ui, width: f32, scale: f32) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 58.0 * scale), Sense::click());
     if scale < 0.03 {
@@ -488,96 +455,48 @@ fn upload_button(ui: &mut egui::Ui, width: f32, scale: f32) -> egui::Response {
     };
     let painter = ui.painter();
     painter.rect_filled(rect, CornerRadius::same((18.0 * scale) as u8), fill);
-    let galley = painter.layout_no_wrap(
-        "Upload a song".to_owned(),
-        theme::semibold(15.5 * scale),
-        theme::NAVY,
-    );
-    let glyph = 20.0 * scale;
-    let gap = 9.0 * scale;
-    let total = glyph + gap + galley.size().x;
-    let left = rect.center().x - total * 0.5;
     theme::draw_icon(
         painter,
         theme::Icon::Upload,
-        Rect::from_center_size(
-            Pos2::new(left + glyph * 0.5, rect.center().y),
-            Vec2::splat(glyph),
-        ),
-        theme::NAVY,
-    );
-    painter.galley(
-        Pos2::new(left + glyph + gap, rect.center().y - galley.size().y * 0.5),
-        galley,
+        Rect::from_center_size(rect.center(), Vec2::splat(24.0 * scale)),
         theme::NAVY,
     );
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-/// A quiet companion to Upload: outline only, icon and label centred together,
-/// lifting on hover and dimmed to a whisper when there is nothing behind it.
-fn home_chip(
-    ui: &mut egui::Ui,
-    icon: theme::Icon,
-    label: &str,
-    width: f32,
-    scale: f32,
-    enabled: bool,
-) -> egui::Response {
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 46.0 * scale), Sense::click());
+/// A quiet companion to Upload: outline only, the link icon centred alone.
+fn link_button(ui: &mut egui::Ui, width: f32, scale: f32) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 58.0 * scale), Sense::click());
     if scale < 0.03 {
         return response;
     }
-    let hover = ui.ctx().animate_bool_with_time(
-        ui.scope_id().with(("home_chip", label)),
-        enabled && response.hovered(),
-        0.16,
-    );
-    let ink = if enabled {
-        theme::blend(theme::CREAM_DIM, theme::CREAM, hover)
-    } else {
-        theme::MUTED.gamma_multiply(0.4)
-    };
-    let fill = if enabled && response.is_pointer_button_down_on() {
+    let hover = ui
+        .ctx()
+        .animate_bool_with_time(ui.scope_id().with("link_hover"), response.hovered(), 0.16);
+    let ink = theme::blend(theme::CREAM_DIM, theme::CREAM, hover);
+    let fill = if response.is_pointer_button_down_on() {
         theme::SURFACE_2
     } else {
         theme::blend(theme::BG_DEEP, theme::SURFACE_2, hover)
     };
     let painter = ui.painter();
-    painter.rect_filled(rect, CornerRadius::same((15.0 * scale) as u8), fill);
+    painter.rect_filled(rect, CornerRadius::same((18.0 * scale) as u8), fill);
     painter.rect_stroke(
         rect,
-        CornerRadius::same((15.0 * scale) as u8),
+        CornerRadius::same((18.0 * scale) as u8),
         Stroke::new(
             1.0,
             theme::blend(theme::LINE.gamma_multiply(0.7), theme::LINE, hover),
         ),
         StrokeKind::Inside,
     );
-    let galley = painter.layout_no_wrap(label.to_owned(), theme::medium(13.5 * scale), ink);
-    let glyph = 17.0 * scale;
-    let gap = 8.0 * scale;
-    let total = glyph + gap + galley.size().x;
-    let left = rect.center().x - total * 0.5;
     theme::draw_icon(
         painter,
-        icon,
-        Rect::from_center_size(
-            Pos2::new(left + glyph * 0.5, rect.center().y),
-            Vec2::splat(glyph),
-        ),
+        theme::Icon::Link,
+        Rect::from_center_size(rect.center(), Vec2::splat(24.0 * scale)),
         ink,
     );
-    painter.galley(
-        Pos2::new(left + glyph + gap, rect.center().y - galley.size().y * 0.5),
-        galley,
-        ink,
-    );
-    if enabled {
-        response.on_hover_cursor(egui::CursorIcon::PointingHand)
-    } else {
-        response
-    }
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 fn overlay_frame() -> egui::Frame {
@@ -588,47 +507,37 @@ fn overlay_frame() -> egui::Frame {
         .stroke(Stroke::new(1.0, theme::LINE))
 }
 
-/// The song list, opened from History. The home page itself never shows it.
-fn history_modal(app: &mut ChordaiApp, ui: &mut egui::Ui, entries: &[LibraryEntry]) {
-    let screen = ui.ctx().content_rect();
-    let width = (screen.width() - 56.0).min(430.0);
-    let mut close = false;
-    let modal = egui::Modal::new(egui::Id::unique("song_history"))
-        .frame(overlay_frame())
-        .show(ui.ctx(), |ui| {
-            ui.set_width(width);
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new("History")
-                        .font(theme::semibold(19.0))
-                        .color(theme::CREAM),
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if theme::icon_button(ui, theme::Icon::Close, theme::MUTED).clicked() {
-                        close = true;
-                    }
-                });
-            });
-            ui.add_space(8.0);
-            if entries.is_empty() {
-                theme::caption(ui, "No songs yet.");
-                return;
-            }
-            let height = (screen.height() * 0.56).min(520.0);
-            egui::ScrollArea::vertical()
-                .id_salt("history_list")
-                .max_height(height)
-                .auto_shrink([false, true])
-                .show(ui, |ui| {
-                    ui.set_width(width);
-                    for entry in entries.iter().rev() {
-                        song_row(app, ui, entry);
-                        ui.add_space(6.0);
-                    }
-                });
+/// The song list on the History tab, newest first. The list is cloned so rows
+/// can open or delete entries while it is drawn.
+pub fn history_page(app: &mut ChordaiApp, ui: &mut egui::Ui) {
+    let entries: Vec<LibraryEntry> = app
+        .library
+        .as_ref()
+        .map(|library| library.entries().to_vec())
+        .unwrap_or_default();
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new("History")
+                .font(theme::semibold(22.0))
+                .color(theme::CREAM),
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.label(
+                RichText::new(format!("{} songs", entries.len()))
+                    .font(theme::regular(12.0))
+                    .color(theme::MUTED),
+            );
         });
-    if close || modal.should_close() {
-        app.history_open = false;
+    });
+    ui.add_space(10.0);
+    if entries.is_empty() {
+        theme::caption(ui, "No songs yet. Upload a song from Songs.");
+        return;
+    }
+    for entry in entries.iter().rev() {
+        song_row(app, ui, entry);
+        ui.add_space(6.0);
     }
 }
 
@@ -939,7 +848,6 @@ fn song_row(app: &mut ChordaiApp, ui: &mut egui::Ui, entry: &LibraryEntry) {
     if open.clicked() {
         app.select_entry(&entry.id);
         app.screen = Screen::Analysis;
-        app.history_open = false;
         app.link_open = false;
     }
     if trash.clicked() {

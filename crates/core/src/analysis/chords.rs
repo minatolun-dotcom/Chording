@@ -2,47 +2,9 @@
 
 use super::ChordComplexity;
 use crate::analysis::chroma::Chroma;
+use crate::analysis::tuning::{self, Tunables};
 use crate::theory::ChordSegment;
 
-const CONFIDENCE_THRESHOLD: f32 = 0.55;
-/// When two labels score within this share of the best, the plainer one wins.
-/// Extra tones are usually overtones or bleed from a neighbouring chord, so a
-/// seventh or a suspended reading needs a clear margin to beat the triad.
-const SIMPLICITY_MARGIN: f32 = 0.10;
-/// Every template tone must reach this fraction of the strongest template tone.
-/// This rejects single notes and root+fifth dyads that would otherwise score as
-/// complete triads.
-const COVERAGE_RATIO: f32 = 0.20;
-/// Cost of a chord root that does not belong to the song's scale. Songs borrow
-/// chords, so this is a bias, not a ban: a clearly sounding borrowed chord still
-/// wins, while a marginal chromatic reading loses to the diatonic chord that is
-/// actually being played.
-const FOREIGN_CHORD_PENALTY: f32 = 0.16;
-/// Cost of the wrong triad quality on a scale degree: Dm in D major, or F in
-/// E minor, where the key says D and F#m. Hearing the parallel minor because a
-/// third is blurred is the most common way a major song grows a minor chord it
-/// never plays.
-const QUALITY_MISMATCH_PENALTY: f32 = 0.14;
-/// The mediant (iii in a major key) shares two tones with the tonic and two
-/// with the submediant, so a rootless I or vi voicing can outscore both as Bm
-/// in G or F#m in D. Pop and worship songs visit it far less often than I, IV,
-/// V or vi, so it has to win by a real margin.
-const MEDIANT_PENALTY: f32 = 0.12;
-/// Reward for a candidate whose root is the note actually sounding in the bass.
-/// This is the cue that separates B from G#m: they share B and D#, so the upper
-/// notes cannot decide it, while the bassist plays the chord root. It is a
-/// bonus, not a rule, so inversions and rootless voicings still win on notes.
-const BASS_ROOT_BONUS: f32 = 0.12;
-/// A minor chord and its relative major share two tones (G#m and B differ only
-/// by F# vs G#). When the low band is clearly playing the relative major's
-/// root, the bar is the major chord, not its relative minor.
-const RELATIVE_MAJOR_BASS_RATIO: f32 = 1.5;
-const RELATIVE_MAJOR_BASS_FLOOR: f32 = 0.35;
-/// Extra evidence for the major dominant of a minor key. The major V is the
-/// tonal norm and a minor v is the natural-minor exception, so a bar with no
-/// audible third (a power-chord G in C minor) should be spelled G rather than
-/// Gm even when the scale's B<flat> is louder than the leading tone.
-const DOMINANT_MAJOR_BONUS: f32 = 0.10;
 /// Median-filter width, in frames, before merging labels into segments.
 const SMOOTHING_WINDOW: usize = 5;
 /// Segments shorter than this are folded into their neighbour.
@@ -184,30 +146,30 @@ impl Key {
     /// third is the leading tone, which a strummed power chord leaves out, and
     /// the scale's flattened seventh (from the melody or a neighbouring chord)
     /// otherwise outscores it.
-    fn bonus(&self, root: usize, suffix: &str) -> f32 {
+    fn bonus(&self, root: usize, suffix: &str, tune: &Tunables) -> f32 {
         let degree = (root + 12 - self.root) % 12;
         if self.minor && degree == 7 && suffix.is_empty() {
-            DOMINANT_MAJOR_BONUS
+            tune.dominant_major_bonus
         } else {
             0.0
         }
     }
 
-    fn penalty(&self, root: usize, suffix: &str) -> f32 {
+    fn penalty(&self, root: usize, suffix: &str, tune: &Tunables) -> f32 {
         let penalty = match self.degree(root) {
-            None => FOREIGN_CHORD_PENALTY,
+            None => tune.foreign_chord_penalty,
             Some(Some(expected_minor)) if matches!(suffix, "" | "m") => {
                 if expected_minor == (suffix == "m") {
                     0.0
                 } else {
-                    QUALITY_MISMATCH_PENALTY
+                    tune.quality_mismatch_penalty
                 }
             }
             Some(_) => 0.0,
         };
         let interval = (root + 12 - self.root) % 12;
         if !self.minor && interval == 4 {
-            penalty + MEDIANT_PENALTY
+            penalty + tune.mediant_penalty
         } else {
             penalty
         }
@@ -237,14 +199,25 @@ fn simplicity(label: &str) -> u8 {
 /// Return the best chord label and its confidence for one frame.
 #[cfg(test)]
 fn classify_with(frame: &[f32; 12], templates: &[Template]) -> Option<(String, f32)> {
-    classify_in_key(frame, None, templates, None)
+    classify_in_key_tuned(frame, None, templates, None, &tuning::current())
 }
 
+#[cfg(test)]
 fn classify_in_key(
     frame: &[f32; 12],
     bass: Option<&[f32; 12]>,
     templates: &[Template],
     key: Option<Key>,
+) -> Option<(String, f32)> {
+    classify_in_key_tuned(frame, bass, templates, key, &tuning::current())
+}
+
+fn classify_in_key_tuned(
+    frame: &[f32; 12],
+    bass: Option<&[f32; 12]>,
+    templates: &[Template],
+    key: Option<Key>,
+    tune: &Tunables,
 ) -> Option<(String, f32)> {
     let energy = frame.iter().map(|v| v * v).sum::<f32>().sqrt();
     if energy < 1e-6 {
@@ -269,19 +242,19 @@ fn classify_in_key(
                 .fold(f32::INFINITY, f32::min);
             // A triad/dyad with a missing note is not a chord: require the
             // weakest required tone to carry a reasonable share of the energy.
-            if strongest <= 0.0 || weakest < strongest * COVERAGE_RATIO {
+            if strongest <= 0.0 || weakest < strongest * tune.coverage_ratio {
                 continue;
             }
 
             let mut score = intervals.iter().map(|index| frame[*index]).sum::<f32>()
                 / (intervals.len() as f32).sqrt();
             if let Some(bass) = bass {
-                score += BASS_ROOT_BONUS * bass[root];
+                score += tune.bass_root_bonus * bass[root];
             }
             let label = format!("{root_name}{}", template.suffix);
             if let Some(key) = key {
-                score -= key.penalty(root, template.suffix);
-                score += key.bonus(root, template.suffix);
+                score -= key.penalty(root, template.suffix, tune);
+                score += key.bonus(root, template.suffix, tune);
             }
             candidates.push((label, score));
         }
@@ -291,13 +264,13 @@ fn classify_in_key(
     let best = candidates.first()?;
     // Within the margin, take the plainest label rather than the loudest one:
     // a triad plus one bleeding overtone should not read as a seventh.
-    let floor = best.1 * (1.0 - SIMPLICITY_MARGIN);
+    let floor = best.1 * (1.0 - tune.simplicity_margin);
     let (label, score) = candidates
         .iter()
         .take_while(|(_, score)| *score >= floor)
         .min_by_key(|(label, _)| simplicity(label))
         .unwrap_or(best);
-    if *score < CONFIDENCE_THRESHOLD {
+    if *score < tune.confidence_threshold {
         return None;
     }
     // Symmetric chords have several valid spellings (a sus2 from one root is a
@@ -347,6 +320,7 @@ pub fn detect_with_key(
     complexity: ChordComplexity,
     key: Option<&str>,
 ) -> Vec<ChordSegment> {
+    let tune = tuning::current();
     let set = templates(complexity);
     let key = key.and_then(Key::parse);
     let raw: Vec<Option<(String, f32)>> = chroma
@@ -354,7 +328,13 @@ pub fn detect_with_key(
         .iter()
         .enumerate()
         .map(|(index, _)| {
-            classify_in_key(&chroma.chord_frame(index), chroma.bass.get(index), set, key)
+            classify_in_key_tuned(
+                &chroma.chord_frame(index),
+                chroma.bass.get(index),
+                set,
+                key,
+                &tune,
+            )
         })
         .collect();
     let labels: Vec<Option<(String, f32)>> = (0..raw.len())
@@ -402,7 +382,7 @@ pub fn detect_with_key(
         merged.push(segment);
     }
     resolve_supertonic_to_dominant(&mut merged, chroma, key);
-    apply_bass_roots(&mut merged, chroma);
+    apply_bass_roots(&mut merged, chroma, &tune);
     merged
 }
 
@@ -508,12 +488,13 @@ pub(crate) fn root_histogram(
     chroma: &Chroma,
     complexity: ChordComplexity,
 ) -> ([f32; 12], [f32; 12]) {
+    let tune = tuning::current();
     let set = templates(complexity);
     let mut roots = [0.0f32; 12];
     let mut minor = [0.0f32; 12];
     let mut total = 0.0f32;
     for frame in &chroma.frames {
-        let Some((label, confidence)) = classify_in_key(frame, None, set, None) else {
+        let Some((label, confidence)) = classify_in_key_tuned(frame, None, set, None, &tune) else {
             continue;
         };
         let Some(root) = root_of_label(&label) else {
@@ -544,7 +525,7 @@ pub(crate) fn root_histogram(
 /// dominates the low band is relabeled as that major. A genuine G#m with G# in
 /// the bass keeps its label, and inversions still win on the harmonic score
 /// unless the bass strongly says otherwise.
-fn apply_bass_roots(segments: &mut Vec<ChordSegment>, chroma: &Chroma) {
+fn apply_bass_roots(segments: &mut Vec<ChordSegment>, chroma: &Chroma, tune: &Tunables) {
     if chroma.bass.is_empty() {
         return;
     }
@@ -559,8 +540,8 @@ fn apply_bass_roots(segments: &mut Vec<ChordSegment>, chroma: &Chroma) {
         let Some(bass) = mean_bass(chroma, segment.start, segment.end) else {
             continue;
         };
-        if bass[major] >= RELATIVE_MAJOR_BASS_FLOOR
-            && bass[major] > bass[root] * RELATIVE_MAJOR_BASS_RATIO
+        if bass[major] >= tune.relative_major_bass_floor
+            && bass[major] > bass[root] * tune.relative_major_bass_ratio
         {
             segment.chord = ROOTS[major].to_string();
         }
@@ -585,18 +566,6 @@ fn apply_bass_roots(segments: &mut Vec<ChordSegment>, chroma: &Chroma) {
 /// Beats per bar assumed when weighting chord changes. The detector does not
 /// track metre, so it uses the common 4/4 case.
 const BEATS_PER_BAR: i64 = 4;
-/// Extra cost of changing chord on each beat of the bar. Harmony usually moves
-/// on the downbeat, sometimes on beat 3, and less often on the weak beats 2 and
-/// 4, so a change there has to be better supported to win.
-///
-/// The grid is anchored to a detected downbeat, so these positions are the
-/// real bar. A change on a weak beat therefore has to beat the current chord
-/// by more than a whole unit of evidence before it wins.
-const CHANGE_COST: [f32; BEATS_PER_BAR as usize] = [0.0, 1.0, 0.30, 1.1];
-/// Base cost of leaving a chord, so a marginally better label does not win on
-/// every single beat. Real songs hold a chord for a bar or half a bar, so the
-/// decoder must be slow to change its mind.
-const SWITCH_COST: f32 = 0.30;
 /// Every chord is held for at least this many beats: half a bar in 4/4. This is
 /// the harmonic-rhythm floor that keeps passing tones out of the timeline.
 const MIN_CHORD_BEATS: i64 = 2;
@@ -648,6 +617,7 @@ pub fn detect_with_grid_key(
         return Vec::new();
     }
 
+    let tune = tuning::current();
     let set = templates(complexity);
     let key = key.and_then(Key::parse);
     let raw: Vec<Option<(String, f32)>> = chroma
@@ -655,7 +625,13 @@ pub fn detect_with_grid_key(
         .iter()
         .enumerate()
         .map(|(index, _)| {
-            classify_in_key(&chroma.chord_frame(index), chroma.bass.get(index), set, key)
+            classify_in_key_tuned(
+                &chroma.chord_frame(index),
+                chroma.bass.get(index),
+                set,
+                key,
+                &tune,
+            )
         })
         .collect();
     let labels: Vec<Option<(String, f32)>> = (0..raw.len())
@@ -710,7 +686,7 @@ pub fn detect_with_grid_key(
     let mut back: Vec<Vec<usize>> = vec![(0..names.len()).collect()];
     for beat in 1..weights.len() {
         let metric_beat = (first_beat + beat as i64).rem_euclid(BEATS_PER_BAR);
-        let metric = CHANGE_COST[metric_beat as usize];
+        let metric = tune.change_cost[metric_beat as usize];
         let mut next = vec![0.0f32; names.len()];
         let mut from = vec![0usize; names.len()];
         for (index, name) in names.iter().enumerate() {
@@ -719,7 +695,7 @@ pub fn detect_with_grid_key(
                 let switch = if previous == index {
                     0.0
                 } else {
-                    SWITCH_COST + metric
+                    tune.switch_cost + metric
                 };
                 let candidate = previous_cost + switch;
                 if candidate < best.0 {
@@ -827,7 +803,7 @@ pub fn detect_with_grid_key(
             start,
             end,
             chord: run.chord,
-            confidence: run.confidence.max(CONFIDENCE_THRESHOLD),
+            confidence: run.confidence.max(tune.confidence_threshold),
         });
     }
 
@@ -842,7 +818,7 @@ pub fn detect_with_grid_key(
         segments[0].confidence = segments[0].confidence.max(opening.confidence);
     }
     resolve_supertonic_to_dominant(&mut segments, chroma, key);
-    apply_bass_roots(&mut segments, chroma);
+    apply_bass_roots(&mut segments, chroma, &tune);
     segments
 }
 

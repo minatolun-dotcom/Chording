@@ -2,6 +2,7 @@
 
 use crate::analysis::chords::{self, Key};
 use crate::analysis::chroma::Chroma;
+use crate::analysis::tuning;
 use crate::theory::ChordComplexity;
 
 const ROOTS: [&str; 12] = [
@@ -74,6 +75,7 @@ pub fn refine_key(
     let Some(base) = Key::parse(label) else {
         return (label.to_string(), confidence);
     };
+    let tune = tuning::current();
     let (roots, minor_roots) = chords::root_histogram(chroma, complexity);
     if roots.iter().sum::<f32>() == 0.0 {
         return (label.to_string(), confidence);
@@ -104,7 +106,7 @@ pub fn refine_key(
     // "What a Beautiful Name" opens on a sustained A but is unmistakably D
     // major (0.96) because of its G naturals. Only let the opening chord
     // overturn a key the chroma is unsure about.
-    let chroma_is_sure = confidence >= 0.94;
+    let chroma_is_sure = confidence >= tune.chroma_sure_confidence;
 
     // A song can open on a long chord that is not its tonic (an intro on the
     // dominant or subdominant) and then settle elsewhere. The chroma and the
@@ -114,10 +116,8 @@ pub fn refine_key(
     // sustained, materially present, and more of the song than the current
     // tonic; a tie or a short outro chord leaves the key alone.
     const ENDING_MIN_SECONDS: f32 = 4.0;
-    const ENDING_MIN_SHARE: f32 = 0.15;
     // A narrow margin let a misdetected final chord flip the key
     // (Let's Stay Together is F major but ends on a noisy Gm reading).
-    const ENDING_MARGIN: f32 = 1.5;
     let mut root_seconds = [0.0f32; 12];
     let mut chorded_seconds = 0.0f32;
     for segment in &segments {
@@ -134,7 +134,7 @@ pub fn refine_key(
     // correlation. A minor chord that only appears later is left alone.
     let mut minor_tonic_from_opening = false;
     let mut opening_minor_root = None;
-    if confidence < 0.85
+    if confidence < tune.opening_minor_confidence
         && root == base.root
         && let Some(first) = segments.first()
         && first.start < 2.0
@@ -142,7 +142,7 @@ pub fn refine_key(
         && let Some(chord) = Key::parse(&first.chord)
         && chord.minor
         && chord.root != base.root
-        && root_seconds[chord.root] >= chorded_seconds * 0.20
+        && root_seconds[chord.root] >= chorded_seconds * tune.opening_minor_share
     {
         root = chord.root;
         opening_minor_root = Some(chord.root);
@@ -180,12 +180,12 @@ pub fn refine_key(
         // D major throughout. A genuinely wrong key usually has the ending
         // chord dominating the whole song, far beyond this margin.
         let margin = if chroma_is_sure {
-            ENDING_MARGIN * 2.0
+            tune.ending_margin * 2.0
         } else {
-            ENDING_MARGIN
+            tune.ending_margin
         };
         if ending_key.root != root
-            && share >= ENDING_MIN_SHARE
+            && share >= tune.ending_min_share
             && root_seconds[ending_key.root] >= root_seconds[root] * margin
         {
             root = ending_key.root;
@@ -196,7 +196,7 @@ pub fn refine_key(
         if !base.minor
             && ending_key.minor
             && ending_key.root == (base.root + 9) % 12
-            && share >= ENDING_MIN_SHARE
+            && share >= tune.ending_min_share
         {
             root = ending_key.root;
             relative_minor_ending = true;
@@ -233,8 +233,8 @@ pub fn refine_key(
             .any(|(index, seconds)| index != relative && *seconds >= tail_seconds[relative] - 1.0);
         if tail_total > 0.0
             && !tied
-            && root_seconds[relative] >= chorded_seconds * 0.10
-            && tail_seconds[relative] >= tail_total * 0.20
+            && root_seconds[relative] >= chorded_seconds * tune.relative_minor_share
+            && tail_seconds[relative] >= tail_total * tune.relative_minor_tail_share
             && tail_seconds[relative] >= tail_seconds[base.root] * 1.5
         {
             root = relative;
@@ -270,8 +270,8 @@ pub fn refine_key(
     // Requiring both degrees to carry real time keeps a borrowed bIII in a
     // genuinely major song from flipping it.
     let minor_from_chord_degrees = !base.minor
-        && confidence < 0.95
-        && minor_share >= 0.45
+        && confidence < tune.minor_degrees_confidence
+        && minor_share >= tune.minor_degrees_chord_share
         && minor_chord_degrees(
             root_seconds[(root + 3) % 12] / chorded_seconds.max(f32::EPSILON),
             root_seconds[(root + 8) % 12] / chorded_seconds.max(f32::EPSILON),
@@ -287,18 +287,21 @@ pub fn refine_key(
     } else if root == base.root
         && let Some(chord) = opening_chord
         && chord.root == base.root
-        && full_major <= full_minor * 1.20
+        && full_major <= full_minor * tune.opening_quality_max_ratio
     {
         // The song opens on its tonic: the sustained opening chord is the
         // cleanest statement of its quality. Do not let a mislabelled minor
         // opening chord overrule a chroma that clearly hears the major third.
         chord.minor
     } else if low_is_clear
-        && (low_minor > low_major * 1.08 || minor_share > 0.60)
-        && full_major <= full_minor * 1.15
+        && (low_minor > low_major * tune.low_band_minor_ratio
+            || minor_share > tune.minor_share_high)
+        && full_major <= full_minor * tune.low_band_quality_max_ratio
     {
         true
-    } else if low_is_clear && (low_major > low_minor * 1.08 || minor_share < 0.40) {
+    } else if low_is_clear
+        && (low_major > low_minor * tune.low_band_minor_ratio || minor_share < tune.minor_share_low)
+    {
         false
     } else {
         full_minor > full_major

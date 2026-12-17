@@ -482,6 +482,7 @@ pub enum Icon {
     SkipForward,
     Upload,
     History,
+    Link,
 }
 
 pub fn icon_button(ui: &mut Ui, icon: Icon, tint: Color32) -> Response {
@@ -531,6 +532,22 @@ pub fn draw_icon(painter: &Painter, icon: Icon, rect: Rect, color: Color32) {
             painter.circle_stroke(p(12.0, 12.0), rect.width() * 0.34, stroke);
             painter.line_segment([p(12.0, 12.0), p(12.0, 7.5)], stroke);
             painter.line_segment([p(12.0, 12.0), p(15.5, 14.0)], stroke);
+        }
+        Icon::Link => {
+            // Two overlapping rounded loops form a chain link.
+            let radius = (rect.width() * 0.14).round().max(2.0) as u8;
+            painter.rect_stroke(
+                Rect::from_min_max(p(4.0, 9.0), p(14.0, 15.0)),
+                CornerRadius::same(radius),
+                stroke,
+                StrokeKind::Middle,
+            );
+            painter.rect_stroke(
+                Rect::from_min_max(p(10.0, 9.0), p(20.0, 15.0)),
+                CornerRadius::same(radius),
+                stroke,
+                StrokeKind::Middle,
+            );
         }
         Icon::Play => {
             painter.add(egui::Shape::convex_polygon(

@@ -46,25 +46,6 @@ public class MainActivity extends NativeActivity {
             int requestCode, String[] permissions, int[] grantResults) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults);
         AudioRecorder.onPermissionResult(requestCode, grantResults);
-        TunerWeb.onPermissionResult(requestCode, grantResults);
-    }
-
-    @Override
-    protected void onPause() {
-        super.onPause();
-        TunerWeb.onPause();
-    }
-
-    @Override
-    protected void onResume() {
-        super.onResume();
-        TunerWeb.onResume();
-    }
-
-    @Override
-    protected void onDestroy() {
-        TunerWeb.destroy();
-        super.onDestroy();
     }
 
     private void forwardBack() {
