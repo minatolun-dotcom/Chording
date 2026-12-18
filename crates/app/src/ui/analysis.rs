@@ -103,8 +103,11 @@ pub fn show(app: &mut ChordaiApp, ui: &mut egui::Ui) {
     let mut changed = false;
     let mut undo = false;
     if let Some(mut analysis) = app.analysis.take() {
+        changed |= practice_bar(ui, &mut analysis);
+        // Reset and Undo sit below the controls, so showing them never pushes
+        // the practice bar down.
         if is_dirty(&analysis) || !app.undo_chords.is_empty() {
-            ui.add_space(8.0);
+            ui.add_space(6.0);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 12.0;
                 if is_dirty(&analysis) && quiet_text(ui, "Reset", theme::CREAM_DIM).clicked() {
@@ -119,7 +122,6 @@ pub fn show(app: &mut ChordaiApp, ui: &mut egui::Ui) {
                 }
             });
         }
-        changed |= practice_bar(ui, &mut analysis);
         app.analysis = Some(analysis);
     }
     if undo {
@@ -288,12 +290,6 @@ fn hero(ui: &mut egui::Ui, analysis: &Analysis, cursor: Option<f32>) {
     }
     let chord_center = Pos2::new(center_x, rect.top() + 78.0);
     let pos = chord_center - galley.size() * 0.5;
-    // A faint drop shadow under the glyphs gives the spotlight some depth.
-    painter.galley(
-        pos + Vec2::new(0.0, 10.0),
-        galley.clone(),
-        alpha(theme::CREAM, (18.0 * opacity) as u8),
-    );
     painter.galley(pos, galley, alpha(theme::CREAM, (255.0 * opacity) as u8));
 
     // Key, tempo and capo as one quiet line.
@@ -475,6 +471,11 @@ enum Step {
     Reset,
 }
 
+/// Width of one step glyph tap target and the value slot between them.
+const STEP_WIDTH: f32 = 22.0;
+const VALUE_WIDTH: f32 = 42.0;
+const STEP_GAP: f32 = 2.0;
+
 /// A tiny label-over-value stepper, centred in its third of the row.
 fn compact_stepper(
     ui: &mut egui::Ui,
@@ -483,6 +484,7 @@ fn compact_stepper(
     can_decrease: bool,
     can_increase: bool,
 ) -> Option<Step> {
+    let row_width = STEP_WIDTH * 2.0 + VALUE_WIDTH + STEP_GAP * 2.0;
     let mut step = None;
     ui.vertical_centered(|ui| {
         ui.spacing_mut().item_spacing.y = 3.0;
@@ -491,18 +493,24 @@ fn compact_stepper(
                 .font(theme::medium(10.5))
                 .color(theme::MUTED),
         );
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 2.0;
-            if plain_step(ui, "−", can_decrease).clicked() && can_decrease {
-                step = Some(Step::By(-1));
-            }
-            if value_text(ui, value).clicked() {
-                step = Some(Step::Reset);
-            }
-            if plain_step(ui, "+", can_increase).clicked() && can_increase {
-                step = Some(Step::By(1));
-            }
-        });
+        // A fixed-width row is centred as one item, so the controls line up
+        // under the label instead of starting at the column's left edge.
+        ui.allocate_ui_with_layout(
+            Vec2::new(row_width, 30.0),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                ui.spacing_mut().item_spacing.x = STEP_GAP;
+                if plain_step(ui, "−", can_decrease).clicked() && can_decrease {
+                    step = Some(Step::By(-1));
+                }
+                if value_text(ui, value).clicked() {
+                    step = Some(Step::Reset);
+                }
+                if plain_step(ui, "+", can_increase).clicked() && can_increase {
+                    step = Some(Step::By(1));
+                }
+            },
+        );
     });
     step
 }
@@ -513,8 +521,7 @@ fn value_text(ui: &mut egui::Ui, text: &str) -> egui::Response {
     let galley = ui
         .painter()
         .layout_no_wrap(text.to_owned(), theme::semibold(14.0), theme::CREAM);
-    let width = (galley.size().x + 12.0).max(34.0);
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 30.0), Sense::click());
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(VALUE_WIDTH, 30.0), Sense::click());
     let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
     let color = if response.is_pointer_button_down_on() {
         theme::CREAM_DIM
@@ -528,7 +535,7 @@ fn value_text(ui: &mut egui::Ui, text: &str) -> egui::Response {
 
 /// A bare step glyph: no pill, so the numbers stay the only filled shapes.
 fn plain_step(ui: &mut egui::Ui, text: &str, enabled: bool) -> egui::Response {
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(22.0, 30.0), Sense::click());
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(STEP_WIDTH, 30.0), Sense::click());
     let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
     let color = if !enabled {
         // Disabled must recede, but a 1.5:1 glyph disappears on a phone. This
@@ -996,47 +1003,8 @@ fn timeline_canvas(
     *state.offset = Some(offset);
 
     let painter = ui.painter_at(canvas);
-    let card_color = wave_card_color();
 
     let x_of = |time: f32| inner.left() + (time - offset) * px_per_sec;
-    // Keep the detected downbeat as given: wrapping it into one beat would
-    // keep the lines in place but shift which one is drawn as a bar.
-    let phase = analysis.beat_phase.unwrap_or(0.0);
-    // The beat under the playhead and how far into it the audio clock is.
-    // Driving this from the cursor rather than wall time keeps the highlight
-    // on the beat the ear hears, including while scrubbing or jogging.
-    let active_beat = cursor.and_then(|time| active_beat_at(analysis, time));
-    if bpm.is_some() {
-        let first = ((offset - phase) / beat_period).floor() as i64 - 1;
-        for index in first..first + 512 {
-            let time = phase + index as f32 * beat_period;
-            if time > offset + span {
-                break;
-            }
-            if time < 0.0 {
-                continue;
-            }
-            let x = x_of(time);
-            if x < wave.left() - 1.0 || x > wave.right() + 1.0 {
-                continue;
-            }
-            let bar = index.rem_euclid(4) == 0;
-            painter.line_segment(
-                [Pos2::new(x, wave.top()), Pos2::new(x, wave.bottom())],
-                Stroke::new(
-                    1.0,
-                    theme::CREAM.gamma_multiply(if bar { 0.22 } else { 0.10 }),
-                ),
-            );
-        }
-    }
-    painter.line_segment(
-        [
-            Pos2::new(wave.left(), wave.center().y),
-            Pos2::new(wave.right(), wave.center().y),
-        ],
-        Stroke::new(1.0, theme::CREAM.gamma_multiply(0.10)),
-    );
 
     // The song only exists between zero and its duration; with the
     // needle centred, the empty lead-in and tail are simply left blank.
@@ -1092,82 +1060,45 @@ fn timeline_canvas(
         }
     }
 
-    // Beat strip: one cell per beat, labelled with the chord that sounds in
-    // it, so the harmonic rhythm is visible at a glance. The active cell is
-    // filled cream, like the chord card in the Stage Light design.
-    if bpm.is_some() {
-        let first = ((offset - phase) / beat_period).floor() as i64 - 1;
-        for index in first..first + 512 {
-            let time = phase + index as f32 * beat_period;
-            let end = time + beat_period;
-            if time > offset + span {
-                break;
-            }
-            // Beats before the song starts and after it ends are not part
-            // of the track; leave them out instead of drawing empty cells.
-            if end < offset || end <= 0.0 || time >= duration {
-                continue;
-            }
-            let left = x_of(time).max(strip.left() + 1.0);
-            let right = x_of(end).min(strip.right() - 1.0);
-            if right - left < 2.0 {
-                continue;
-            }
-            let cell = Rect::from_min_max(
-                Pos2::new(left + 0.5, strip.top() + 1.5),
-                Pos2::new(right - 0.5, strip.bottom() - 1.5),
-            );
-            // The beat being heard is lit from the audio clock. Its weight
-            // crosses over to the neighbouring cell at the boundary, so the
-            // highlight arrives with the beat instead of jumping frames.
-            let weight = active_beat.map_or(0.0, |(active, progress)| {
-                beat_highlight(index, active, progress)
-            });
-            let base = theme::blend(card_color, theme::INK, 0.05);
-            painter.rect_filled(
-                cell,
-                CornerRadius::same(7),
-                theme::blend(base, theme::CREAM, weight),
-            );
-            let active_here =
-                weight > 0.0 && active_beat.is_some_and(|(active, _)| index == active);
-            if cell.width() < 26.0 {
-                continue;
-            }
-            let Some(chord_index) = segment_index_at(analysis, time + beat_period * 0.5) else {
-                continue;
-            };
-            // Name a chord once, where it enters. Repeats stay blank so the
-            // eye only has to read the changes, not every beat of a held
-            // chord. The active beat always shows its chord, so a held chord
-            // still reads while it is the one sounding.
-            let chord = &analysis.segments[chord_index];
-            let starts_here = chord.start >= time - 0.01 && chord.start < end;
-            if !starts_here && !active_here {
-                continue;
-            }
-            let label = shown_chord(analysis, &chord.chord);
-            painter.text(
-                cell.center(),
-                Align2::CENTER_CENTER,
-                &label,
-                if active_here {
-                    theme::semibold(12.0)
-                } else {
-                    theme::medium(11.5)
-                },
-                theme::blend(theme::MUTED, theme::NAVY, weight),
-            );
+    // Under the waveform, show each chord name where it enters, with no
+    // boxes or backgrounds. The beat dots at the top already count the beat.
+    let active_segment = cursor.and_then(|time| segment_index_at(analysis, time));
+    for (index, segment) in analysis.segments.iter().enumerate() {
+        if segment.start < offset || segment.start > offset + span || segment.start >= duration {
+            continue;
         }
+        let active = active_segment == Some(index);
+        let (font, color) = if active {
+            (theme::semibold(12.0), theme::CREAM)
+        } else {
+            (theme::medium(11.5), theme::MUTED)
+        };
+        let label = shown_chord(analysis, &segment.chord);
+        let width = painter
+            .layout_no_wrap(label.clone(), font.clone(), color)
+            .size()
+            .x;
+        let margin = width * 0.5 + 2.0;
+        let min_x = strip.left() + margin;
+        let max_x = (strip.right() - margin).max(min_x);
+        let x = x_of(segment.start.clamp(0.0, duration)).clamp(min_x, max_x);
+        painter.text(
+            Pos2::new(x, strip.center().y),
+            Align2::CENTER_CENTER,
+            &label,
+            font,
+            color,
+        );
     }
 
     // Playhead, drawn last so it sits above the waveform. It stays in the
-    // middle of the canvas and the song moves under it.
+    // middle of the canvas and stops at the waveform edge so it does not cut
+    // through the chord labels below.
     let playhead_x = x_of(cursor_time).clamp(wave.left(), wave.right());
     painter.line_segment(
         [
             Pos2::new(playhead_x, wave.top() - 2.0),
-            Pos2::new(playhead_x, strip.bottom() + 2.0),
+            Pos2::new(playhead_x, wave.bottom() + 2.0),
         ],
         Stroke::new(1.6, theme::CREAM),
     );
@@ -1389,8 +1320,9 @@ struct WaveStyle {
 }
 
 /// A waveform drawn as individual vertical lines: one slim rounded bar per
-/// bucket, mirrored around the centre line. It reads like a player instead of
-/// a filled chart.
+/// song-time step, mirrored around the centre line. Each bar is pinned to its
+/// time in the song, so the whole pattern scrolls smoothly with playback
+/// instead of changing height in place.
 fn paint_wave(
     painter: &egui::Painter,
     band: Rect,
@@ -1401,52 +1333,30 @@ fn paint_wave(
     style: WaveStyle,
 ) {
     const SPACING: f32 = 4.0;
-    let columns = (band.width() / SPACING).ceil().max(8.0) as usize;
-    let raw: Vec<f32> = (0..columns)
-        .map(|column| {
-            let x = band.left() + (column as f32 + 0.5) * band.width() / columns as f32;
-            let time = offset + (x - band.left()) / px_per_sec;
-            wave_at(waveform, duration, time).powf(0.72)
-        })
-        .collect();
+    if waveform.is_empty() || duration <= 0.0 || px_per_sec <= 0.0 {
+        return;
+    }
+    let step = SPACING / px_per_sec;
+    let first = (offset / step).floor() as i64 - 1;
+    let last = ((offset + band.width() / px_per_sec) / step).ceil() as i64 + 1;
     let middle = band.center().y;
     let half = band.height() * 0.44;
-    // A three-tap pass turns noisy peak buckets into a readable contour.
-    let amplitudes: Vec<f32> = (0..columns)
-        .map(|column| {
-            (raw[column.saturating_sub(1)] * 0.25
-                + raw[column] * 0.5
-                + raw[(column + 1).min(columns - 1)] * 0.25)
-                * half
-        })
-        .collect();
     let radius = CornerRadius::same((style.width * 0.5).round() as u8);
-    for column in 0..columns {
-        let center_x = band.left() + (column as f32 + 0.5) * band.width() / columns as f32;
-        let amplitude = amplitudes[column].max(1.0);
+    for index in first..=last {
+        let time = index as f32 * step;
+        if time < 0.0 || time > duration {
+            continue;
+        }
+        let center_x = band.left() + (time - offset) * px_per_sec;
+        if center_x < band.left() - style.width || center_x > band.right() + style.width {
+            continue;
+        }
+        let amplitude = (wave_at(waveform, duration, time) * half).max(1.0);
         let bar = Rect::from_min_max(
             Pos2::new(center_x - style.width * 0.5, middle - amplitude),
             Pos2::new(center_x + style.width * 0.5, middle + amplitude),
         );
         painter.rect_filled(bar, radius, style.color);
-    }
-}
-
-/// Highlight weight for one beat cell.
-///
-/// The light arrives with the beat and stays until the last twelfth, then
-/// crosses to the next cell. At the boundary the cell it crossed to has become
-/// the active one at full weight, so the highlight only ever moves forwards.
-/// Fading the new cell in and then re-lighting the old one was what made the
-/// row jump back a cell and move forward again on every beat.
-fn beat_highlight(index: i64, active: i64, progress: f32) -> f32 {
-    const HANDOVER: f32 = 0.12;
-    if index == active {
-        1.0 - smoothstep(1.0 - HANDOVER, 1.0, progress)
-    } else if index == active + 1 {
-        smoothstep(1.0 - HANDOVER, 1.0, progress)
-    } else {
-        0.0
     }
 }
 
@@ -1565,26 +1475,6 @@ mod tests {
         assert_eq!(display_key(&analysis).as_deref(), Some("D"));
         analysis.transpose = 0;
         assert_eq!(display_key(&analysis).as_deref(), Some("C"));
-    }
-
-    #[test]
-    fn beat_highlight_hands_over_without_a_jump() {
-        // The active cell carries the light from the very start of its beat.
-        assert_eq!(beat_highlight(8, 8, 0.0), 1.0);
-        assert_eq!(beat_highlight(8, 8, 0.5), 1.0);
-        assert_eq!(beat_highlight(7, 8, 0.5), 0.0);
-        assert_eq!(beat_highlight(9, 8, 0.5), 0.0);
-        // It hands over to the next cell over the last twelfth, so the two are
-        // equally lit half way through the handover.
-        assert!((beat_highlight(8, 8, 0.94) - 0.5).abs() < 1.0e-6);
-        assert!((beat_highlight(9, 8, 0.94) - 0.5).abs() < 1.0e-6);
-        assert_eq!(beat_highlight(8, 8, 1.0), 0.0);
-        assert_eq!(beat_highlight(9, 8, 1.0), 1.0);
-        // Once the next beat has begun the light is on it, not back on the
-        // cell it just left: the highlight never steps backwards.
-        assert_eq!(beat_highlight(9, 9, 0.0), 1.0);
-        assert_eq!(beat_highlight(8, 9, 0.0), 0.0);
-        assert_eq!(beat_highlight(8, 9, 0.5), 0.0);
     }
 
     #[test]

@@ -616,21 +616,46 @@ pub fn draw_icon(painter: &Painter, icon: Icon, rect: Rect, color: Color32) {
             painter.line_segment([p(13.5, 10.5), p(13.5, 17.0)], stroke);
         }
         Icon::Refresh => {
-            let mut points = Vec::new();
-            for step in 0..=12 {
-                let angle = -1.1 + step as f32 * (4.6 / 12.0);
-                points.push(Pos2::new(
-                    rect.center().x + angle.cos() * rect.width() * 0.30,
-                    rect.center().y + angle.sin() * rect.height() * 0.30,
+            // A standard circular refresh arrow: an open ring with a solid
+            // arrowhead at the top right, pointing clockwise.
+            let center = (12.0_f32, 12.0_f32);
+            let radius = 7.2_f32;
+            let start = 0.35_f32;
+            let sweep = 4.6_f32;
+            let steps = 28;
+            let mut points = Vec::with_capacity(steps + 1);
+            for step in 0..=steps {
+                let angle = start + sweep * step as f32 / steps as f32;
+                points.push(p(
+                    center.0 + angle.cos() * radius,
+                    center.1 + angle.sin() * radius,
                 ));
             }
             painter.add(egui::Shape::line(points, stroke));
-            let tip = Pos2::new(
-                rect.center().x + (-1.1_f32).cos() * rect.width() * 0.30,
-                rect.center().y + (-1.1_f32).sin() * rect.height() * 0.30,
+            let end = start + sweep;
+            let end_point = (
+                center.0 + end.cos() * radius,
+                center.1 + end.sin() * radius,
             );
-            painter.line_segment([tip, tip + Vec2::new(-5.0, -1.0)], stroke);
-            painter.line_segment([tip, tip + Vec2::new(1.5, -5.0)], stroke);
+            let tangent = (-end.sin(), end.cos());
+            let perp = (-tangent.1, tangent.0);
+            let tip = (
+                end_point.0 + tangent.0 * 3.3,
+                end_point.1 + tangent.1 * 3.3,
+            );
+            let base_a = (
+                end_point.0 + perp.0 * 2.8,
+                end_point.1 + perp.1 * 2.8,
+            );
+            let base_b = (
+                end_point.0 - perp.0 * 2.8,
+                end_point.1 - perp.1 * 2.8,
+            );
+            painter.add(egui::Shape::convex_polygon(
+                vec![p(tip.0, tip.1), p(base_a.0, base_a.1), p(base_b.0, base_b.1)],
+                color,
+                Stroke::NONE,
+            ));
         }
         Icon::Search => {
             painter.circle_stroke(p(10.5, 10.5), rect.width() * 0.22, Stroke::new(1.7, color));

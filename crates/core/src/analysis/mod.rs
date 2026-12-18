@@ -34,6 +34,7 @@ pub fn analyze_with(audio: &Audio, complexity: ChordComplexity) -> Analysis {
         transpose: 0,
         capo: 0,
         bpm_offset: 0,
+        trim_start: 0.0,
         duration: audio.duration,
     }
 }

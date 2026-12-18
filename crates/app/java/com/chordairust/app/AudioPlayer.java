@@ -1,5 +1,6 @@
 package com.chordairust.app;
 
+import android.media.AudioAttributes;
 import android.media.MediaPlayer;
 import android.media.PlaybackParams;
 
@@ -39,6 +40,12 @@ public final class AudioPlayer {
         }
 
         MediaPlayer media = new MediaPlayer();
+        // Mark this as music so the phone uses the media path without voice
+        // processing or call effects, which can add noise to the sound.
+        media.setAudioAttributes(new AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_MEDIA)
+                .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                .build());
         player = media;
         player_prepared = false;
         pending_start = false;

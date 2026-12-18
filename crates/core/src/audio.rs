@@ -131,6 +131,53 @@ pub fn decode(path: &Path) -> Result<Audio, AudioError> {
     Ok(audio)
 }
 
+/// RMS amplitude below which a 50 ms slice counts as blank (about -38 dBFS).
+const SILENCE_RMS: f32 = 0.012;
+const SILENCE_WINDOW: f32 = 0.05;
+/// Audio kept before the first loud slice so a soft attack is not clipped.
+const SILENCE_LEAD_IN: f32 = 0.12;
+/// Shorter skips are not worth shifting the timeline for.
+const MIN_TRIM: f32 = 0.5;
+
+/// Seconds of leading near-silence in a decoded track, or 0 when the music
+/// starts right away or the track never gets loud enough.
+pub fn leading_silence(samples: &[f32], sample_rate: u32) -> f32 {
+    if samples.is_empty() || sample_rate == 0 {
+        return 0.0;
+    }
+    let window = ((sample_rate as f32 * SILENCE_WINDOW).round() as usize).max(1);
+    let first_loud = samples.chunks(window).position(|chunk| {
+        let sum: f32 = chunk.iter().map(|sample| sample * sample).sum();
+        (sum / chunk.len() as f32).sqrt() >= SILENCE_RMS
+    });
+    let Some(index) = first_loud else {
+        return 0.0;
+    };
+    let start = index as f32 * window as f32 / sample_rate as f32;
+    let trim = (start - SILENCE_LEAD_IN).max(0.0);
+    if trim >= MIN_TRIM { trim } else { 0.0 }
+}
+
+/// Decode a file and remove its leading near-silence. Returns the trimmed
+/// audio and the seconds skipped, so playback can start at the same point in
+/// the original file.
+pub fn decode_trimmed(path: &Path) -> Result<(Audio, f32), AudioError> {
+    let mut audio = decode(path)?;
+    let trim = leading_silence(&audio.samples, audio.sample_rate);
+    if trim > 0.0 {
+        let skip =
+            ((trim * audio.sample_rate as f32).round() as usize).min(audio.samples.len());
+        audio.samples.drain(..skip);
+        if audio.side.len() > skip {
+            audio.side.drain(..skip);
+        } else {
+            audio.side.clear();
+        }
+        audio.duration = audio.samples.len() as f32 / audio.sample_rate as f32;
+    }
+    Ok((audio, trim))
+}
+
 fn resample(input: &[f32], from_rate: u32, to_rate: u32) -> Vec<f32> {
     if input.is_empty() || from_rate == to_rate {
         return input.to_vec();

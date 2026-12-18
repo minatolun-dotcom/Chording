@@ -103,6 +103,7 @@ fn duplicate_import_and_delete() {
         transpose: 0,
         capo: 0,
         bpm_offset: 0,
+        trim_start: 0.0,
         duration: 2.0,
     };
     library.set_analysis(&first, &analysis).unwrap();

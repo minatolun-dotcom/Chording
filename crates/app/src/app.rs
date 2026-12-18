@@ -376,13 +376,23 @@ impl ChordaiApp {
         Some(self.root.join(&entry.audio_file))
     }
 
+    /// Seconds of leading silence skipped in the timeline. Playback works in
+    /// the original file's time, so it adds this offset.
+    fn audio_trim(&self) -> f32 {
+        self.analysis
+            .as_ref()
+            .map(|analysis| analysis.trim_start)
+            .unwrap_or(0.0)
+    }
+
     pub(crate) fn toggle_play(&mut self) {
         if self.player.is_playing() {
             self.player.pause();
             // Keep the playhead exactly where the clock stopped so the next
             // play does not seek backwards by a frame or two.
             if let Some(position) = self.player.position() {
-                self.cursor_time = Some(position);
+                let trim = self.audio_trim();
+                self.cursor_time = Some((position - trim).max(0.0));
             }
             self.set_status("Paused.");
             return;
@@ -392,19 +402,20 @@ impl ChordaiApp {
             return;
         };
         let from = self.cursor_time.unwrap_or(0.0);
+        let trim = self.audio_trim();
         // Pausing keeps the file open, so resuming is immediate. Reopening it
         // each time made the button feel like it had lagged behind the tap.
         let started = if self.player.is_loaded() {
             // Seek only when the cursor moved while paused. Seeking right
             // before resume restarted the platform player and made the
             // playhead stutter on every play tap.
-            let current = self.player.position().unwrap_or(from);
+            let current = (self.player.position().unwrap_or(from + trim) - trim).max(0.0);
             if (from - current).abs() > 0.02 {
-                self.player.seek(from);
+                self.player.seek(from + trim);
             }
             self.player.resume()
         } else {
-            self.player.play(&path, from)
+            self.player.play(&path, from + trim)
         };
         match started {
             Ok(()) => {
@@ -420,7 +431,8 @@ impl ChordaiApp {
         self.follow_cursor = true;
         self.timeline_momentum = 0.0;
         if self.player.is_playing() {
-            self.player.seek(seconds);
+            let trim = self.audio_trim();
+            self.player.seek(seconds + trim);
         }
     }
 
@@ -463,7 +475,8 @@ impl ChordaiApp {
                 .jog_seek_at
                 .is_none_or(|at| at.elapsed() >= Duration::from_millis(90));
             if due {
-                self.player.seek(time);
+                let trim = self.audio_trim();
+                self.player.seek(time + trim);
                 self.jog_seek_at = Some(Instant::now());
             }
         }
@@ -477,7 +490,8 @@ impl ChordaiApp {
         self.cursor_time = Some(time);
         if self.player.is_playing() {
             self.player.set_speed(1.0);
-            self.player.seek(time);
+            let trim = self.audio_trim();
+            self.player.seek(time + trim);
         }
         self.jog_rate = 1.0;
         self.follow_cursor = true;
@@ -494,6 +508,8 @@ impl ChordaiApp {
             return;
         }
         if let Some(position) = self.player.position() {
+            let trim = self.audio_trim();
+            let position = (position - trim).max(0.0);
             self.cursor_time = Some(position);
             let duration = self
                 .analysis
@@ -603,11 +619,12 @@ impl ChordaiApp {
         self.undo_chords.clear();
         std::thread::spawn(move || {
             let result = (|| -> Result<(Analysis, Vec<f32>), String> {
-                let audio = chordai_core::audio::decode(&path)
+                let (audio, trim) = chordai_core::audio::decode_trimmed(&path)
                     .map_err(|err| format!("Could not decode audio: {err}"))?;
                 let mut analysis = chordai_core::analysis::analyze_with(&audio, complexity);
                 analysis.transpose = view.0;
                 analysis.capo = view.1;
+                analysis.trim_start = trim;
                 let waveform = waveform_from_samples(&audio.samples);
                 Ok((analysis, waveform))
             })();
@@ -1258,27 +1275,43 @@ pub(crate) fn newest_import(library: Option<&Library>, before: &[String]) -> Opt
 }
 
 pub(crate) fn waveform_preview(path: &Path) -> Vec<f32> {
-    match chordai_core::audio::decode(path) {
-        Ok(audio) => waveform_from_samples(&audio.samples),
+    match chordai_core::audio::decode_trimmed(path) {
+        Ok((audio, _)) => waveform_from_samples(&audio.samples),
         Err(_) => Vec::new(),
     }
 }
 
 fn waveform_from_samples(samples: &[f32]) -> Vec<f32> {
-    const COLUMNS: usize = 2000;
     if samples.is_empty() {
         return Vec::new();
     }
-    let bucket = (samples.len() / COLUMNS).max(1);
-    samples
+    let seconds = samples.len() as f32 / chordai_core::audio::TARGET_SAMPLE_RATE as f32;
+    // About twenty buckets per second so the bars follow the song instead of
+    // repeating one bucket across several bars.
+    let columns = (seconds * 20.0).round().clamp(100.0, 12_000.0) as usize;
+    let bucket = (samples.len() / columns).max(1);
+    // RMS follows loudness. Peak samples saturate on mastered tracks and
+    // make every bar the same height.
+    let mut levels: Vec<f32> = samples
         .chunks(bucket)
         .map(|chunk| {
-            chunk
-                .iter()
-                .map(|sample| sample.abs())
-                .fold(0.0f32, f32::max)
+            let sum: f32 = chunk.iter().map(|sample| sample * sample).sum();
+            (sum / chunk.len() as f32).sqrt()
         })
-        .collect()
+        .collect();
+    // Scale to the song's own loud range so quiet parts stay visible and
+    // loud parts do not all hit the ceiling.
+    let mut sorted = levels.clone();
+    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let percentile = sorted[((sorted.len() as f32 * 0.95) as usize).min(sorted.len() - 1)];
+    let ceiling = (percentile * 1.08).max(1.0e-4);
+    for level in &mut levels {
+        let normalized = (*level / ceiling).clamp(0.0, 1.0);
+        // Expand the contrast so loud and quiet passages look different
+        // instead of most bars sitting near the same height.
+        *level = normalized.powf(1.5);
+    }
+    levels
 }
 
 impl eframe::App for ChordaiApp {
@@ -1473,6 +1506,7 @@ mod tests {
             transpose: 2,
             capo: 1,
             bpm_offset: 0,
+            trim_start: 0.0,
             duration: 24.0,
         });
         app.save_analysis();
@@ -1616,6 +1650,7 @@ mod tests {
             transpose: 0,
             capo: 0,
             bpm_offset: 0,
+            trim_start: 0.0,
             duration: 180.0,
         });
         app.waveform = (0..600)

@@ -211,7 +211,9 @@ pub struct ChordSegment {
 ///     chroma and the opening chord were captured by a long intro.
 /// 13: the fast-tempo check accepts 85-100 BPM readings, so a song counted at
 ///     two thirds of its beat (Kill Bill at 59) reports the beat (89).
-pub const ANALYSIS_REVISION: u32 = 13;
+/// 14: leading near-silence is skipped before analysis, so the timeline starts
+///     where the music starts.
+pub const ANALYSIS_REVISION: u32 = 14;
 
 /// The complete result of analysing one audio file.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -245,6 +247,10 @@ pub struct Analysis {
     /// Zero shows the detection exactly as it was measured.
     #[serde(default)]
     pub bpm_offset: i32,
+    /// Seconds of leading near-silence skipped before this timeline starts.
+    /// The audio file still has this offset, so playback adds it when seeking.
+    #[serde(default)]
+    pub trim_start: f32,
     pub duration: f32,
 }
 
