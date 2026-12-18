@@ -22,7 +22,7 @@ use chordai_core::analysis::tuning::{self, Tunables};
 use chordai_core::analysis::{ChordComplexity, detect_from_features};
 use chordai_core::audio::{Audio, decode, from_pcm};
 
-const CACHE_MAGIC: &[u8; 8] = b"CHFT0001";
+const CACHE_MAGIC: &[u8; 8] = b"CHFT0002";
 const RATE: u32 = 44_100;
 
 #[derive(Clone)]
@@ -234,6 +234,7 @@ fn save_features(path: &Path, chroma: &Chroma, tempo: &TempoFeatures) -> io::Res
     let mut out = BufWriter::new(File::create(&tmp)?);
     out.write_all(CACHE_MAGIC)?;
     out.write_all(&chroma.hop_seconds.to_le_bytes())?;
+    out.write_all(&chroma.center_offset.to_le_bytes())?;
     write_frames(&mut out, &chroma.frames)?;
     write_frames(&mut out, &chroma.side)?;
     write_frames(&mut out, &chroma.bass)?;
@@ -295,6 +296,8 @@ fn load_features(path: &Path) -> io::Result<(Chroma, TempoFeatures)> {
     let mut word = [0u8; 4];
     input.read_exact(&mut word)?;
     let hop_seconds = f32::from_le_bytes(word);
+    input.read_exact(&mut word)?;
+    let center_offset = f32::from_le_bytes(word);
     let frames = read_frames(&mut input)?;
     let side = read_frames(&mut input)?;
     let bass = read_frames(&mut input)?;
@@ -308,6 +311,7 @@ fn load_features(path: &Path) -> io::Result<(Chroma, TempoFeatures)> {
             side,
             bass,
             hop_seconds,
+            center_offset,
         },
         TempoFeatures {
             onset_coarse,

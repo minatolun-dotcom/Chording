@@ -240,28 +240,334 @@ pub fn detect_bpm_from_features(features: &TempoFeatures, tune: &Tunables) -> Op
         }
     }
 
-    if bpm <= tune.half_time_above_bpm {
-        return Some(bpm);
+    let folded = if bpm <= tune.half_time_above_bpm {
+        bpm
+    } else {
+        // The song is probably counted at half this speed. Only fold when the
+        // slower pulse is genuinely there, not just an artifact of the window.
+        let half_bpm = bpm / 2.0;
+        if half_bpm < MIN_BPM {
+            bpm
+        } else {
+            let half_lag = lag * 2;
+            let half_strength = correlation(half_lag);
+            let ratio = if strength > 0.0 {
+                half_strength / strength
+            } else {
+                0.0
+            };
+            if ratio >= tune.half_time_ratio && half_bpm >= 65.0 {
+                half_bpm
+            } else {
+                bpm
+            }
+        }
+    };
+    // Autocorrelation can only pick an integer lag, which steps the tempo by
+    // about a BPM or more. Fit the onset peaks across the whole song to get a
+    // continuous tempo and phase, so the beat grid stays on the beat from the
+    // first bar to the last instead of drifting away.
+    let refined = refine_tempo_and_phase(&features.onset_fine, frame_rate, folded)
+        .map(|(refined_bpm, _)| refined_bpm)
+        .filter(|refined_bpm| (refined_bpm / folded - 1.0).abs() < 0.03)
+        .unwrap_or(folded);
+    Some(refined)
+}
+
+/// A local peak in the onset envelope, with its weight and time in frames.
+struct OnsetPeak {
+    time: f32,
+    weight: f32,
+}
+
+/// Find the attacks in an onset envelope, with sub-frame peak times.
+///
+/// `onset[i]` is the rise between chunks `i` and `i + 1`, so an attack sits
+/// at the boundary `i + 1` rather than at chunk `i`.
+fn onset_peaks(onset: &[f32]) -> Vec<OnsetPeak> {
+    let loudest = onset.iter().copied().fold(0.0f32, f32::max);
+    if loudest <= 0.0 {
+        return Vec::new();
+    }
+    let floor = loudest * 0.05;
+    let mut peaks = Vec::new();
+    for i in 0..onset.len() {
+        let value = onset[i];
+        if value <= floor {
+            continue;
+        }
+        let before = if i > 0 { onset[i - 1] } else { 0.0 };
+        let after = onset.get(i + 1).copied().unwrap_or(0.0);
+        if value < before || value < after || (value == before && value == after) {
+            continue;
+        }
+        let denom = before - 2.0 * value + after;
+        let delta = if denom.abs() > 1e-9 {
+            (0.5 * (before - after) / denom).clamp(-0.5, 0.5)
+        } else {
+            0.0
+        };
+        peaks.push(OnsetPeak {
+            time: i as f32 + 1.0 + delta,
+            weight: value,
+        });
+    }
+    peaks
+}
+
+/// Fold the attacks onto one period and return the best cluster mass and its
+/// phase, in onset frames. A tolerance of one frame is about 12 ms, which is
+/// wide enough for a live attack and narrow enough to keep eighths apart.
+fn grid_phase(peaks: &[OnsetPeak], period: f32) -> Option<(f32, f32)> {
+    if peaks.is_empty() || !period.is_finite() || period <= 1.0 {
+        return None;
+    }
+    let bins = ((period * 4.0).round() as usize).clamp(16, 512);
+    let bin_width = period / bins as f32;
+    let mut hist = vec![0.0f32; bins];
+    for peak in peaks {
+        let residue = peak.time.rem_euclid(period);
+        let bin = ((residue / period) * bins as f32).floor() as usize % bins;
+        hist[bin] += peak.weight;
+    }
+    let radius = (1.0 / bin_width).ceil().max(1.0) as isize;
+    let mut best_mass = 0.0f32;
+    let mut best_bin = 0usize;
+    for center in 0..bins {
+        let mut mass = 0.0f32;
+        for offset in -radius..=radius {
+            let index = (center as isize + offset).rem_euclid(bins as isize) as usize;
+            mass += hist[index];
+        }
+        if mass > best_mass {
+            best_mass = mass;
+            best_bin = center;
+        }
+    }
+    if best_mass <= 0.0 {
+        return None;
+    }
+    let phase0 = (best_bin as f32 + 0.5) * bin_width;
+    let mut weight_sum = 0.0f32;
+    let mut delta_sum = 0.0f32;
+    for peak in peaks {
+        let mut delta = peak.time.rem_euclid(period) - phase0;
+        if delta > period * 0.5 {
+            delta -= period;
+        }
+        if delta < -period * 0.5 {
+            delta += period;
+        }
+        if delta.abs() <= 1.0 {
+            weight_sum += peak.weight;
+            delta_sum += peak.weight * delta;
+        }
+    }
+    let phase = if weight_sum > 0.0 {
+        phase0 + delta_sum / weight_sum
+    } else {
+        phase0
+    };
+    Some((best_mass, phase.rem_euclid(period)))
+}
+
+/// Refine a coarse tempo and find the beat phase from the fine onset peaks.
+///
+/// Stage one searches around the integer-lag tempo, stage two narrows the
+/// result, and a weighted line fit through the attacks near the grid gives a
+/// continuous tempo and phase over the whole song.
+fn refine_tempo_and_phase(
+    onset: &[f32],
+    frame_rate: f32,
+    bpm: f32,
+) -> Option<(f32, f32)> {
+    if !bpm.is_finite() || bpm <= 0.0 || frame_rate <= 0.0 {
+        return None;
+    }
+    let peaks = onset_peaks(onset);
+    if peaks.len() < 2 {
+        return None;
+    }
+    let period_for = |candidate: f32| 60.0 * frame_rate / candidate;
+
+    let mut coarse_bpm = bpm;
+    let mut coarse_score = -1.0f32;
+    for step in 0..=200 {
+        let candidate = bpm * (0.98 + 0.04 * step as f32 / 200.0);
+        let Some((score, _)) = grid_phase(&peaks, period_for(candidate)) else {
+            continue;
+        };
+        if score > coarse_score {
+            coarse_score = score;
+            coarse_bpm = candidate;
+        }
     }
 
-    // The song is probably counted at half this speed. Only fold when the
-    // slower pulse is genuinely there, not just an artifact of the window.
-    let half_bpm = bpm / 2.0;
-    if half_bpm < MIN_BPM {
-        return Some(bpm);
+    let mut fine_bpm = coarse_bpm;
+    let mut fine_score = -1.0f32;
+    for step in -60..=60 {
+        let candidate = coarse_bpm + step as f32 * 0.001;
+        let Some((score, _)) = grid_phase(&peaks, period_for(candidate)) else {
+            continue;
+        };
+        if score > fine_score {
+            fine_score = score;
+            fine_bpm = candidate;
+        }
     }
-    let half_lag = lag * 2;
-    let half_strength = correlation(half_lag);
-    let ratio = if strength > 0.0 {
-        half_strength / strength
-    } else {
-        0.0
+
+    let period_guess = period_for(fine_bpm).clamp(2.0, onset.len() as f32);
+    let (_, phase_guess) = grid_phase(&peaks, period_guess)?;
+
+    // Weighted least squares for t = intercept + period * k over attacks that
+    // sit on the grid. This uses the full song length, so the tempo error is
+    // far smaller than a single analysis frame can resolve.
+    let (mut sw, mut sk, mut st, mut skk, mut skt) =
+        (0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32);
+    for peak in &peaks {
+        let residue = (peak.time - phase_guess).rem_euclid(period_guess);
+        let delta = if residue > period_guess * 0.5 {
+            residue - period_guess
+        } else {
+            residue
+        };
+        if delta.abs() > 1.25 {
+            continue;
+        }
+        let k = ((peak.time - phase_guess) / period_guess).round();
+        let weight = peak.weight;
+        sw += weight;
+        sk += weight * k;
+        st += weight * peak.time;
+        skk += weight * k * k;
+        skt += weight * k * peak.time;
+    }
+    let mut period = period_guess;
+    let mut phase = phase_guess;
+    let denom = sw * skk - sk * sk;
+    if sw > 0.0 && denom > 1e-6 {
+        let slope = (sw * skt - sk * st) / denom;
+        if slope > period_guess * 0.95 && slope < period_guess * 1.05 {
+            let intercept = (st - slope * sk) / sw;
+            period = slope;
+            phase = intercept.rem_euclid(period);
+        }
+    }
+    Some((60.0 * frame_rate / period, phase / frame_rate))
+}
+
+/// How sharply the harmony changes around each frame, on a 0–1 scale.
+///
+/// The two sides of a frame are average chroma profiles over about 90 ms each.
+/// A long window keeps a short percussive click from looking like a chord
+/// change, while a real chord change fills the whole side.
+pub(crate) fn harmonic_novelty(chroma: &Chroma) -> Vec<f32> {
+    let hop = chroma.hop_seconds;
+    let frames = chroma.frames.len();
+    if hop <= 0.0 || frames == 0 {
+        return Vec::new();
+    }
+    let radius = ((0.09 / hop).round() as usize).clamp(3, 16);
+    let mut novelty = vec![0.0f32; frames];
+    if frames <= radius * 2 {
+        return novelty;
+    }
+    for index in radius..frames - radius {
+        let mut before = [0.0f32; 12];
+        let mut after = [0.0f32; 12];
+        for step in 0..radius {
+            for class in 0..12 {
+                before[class] += chroma.frames[index - radius + step][class];
+                after[class] += chroma.frames[index + step][class];
+            }
+        }
+        let mut dot = 0.0f32;
+        let mut norm_before = 0.0f32;
+        let mut norm_after = 0.0f32;
+        for class in 0..12 {
+            dot += before[class] * after[class];
+            norm_before += before[class] * before[class];
+            norm_after += after[class] * after[class];
+        }
+        if norm_before > 0.0 && norm_after > 0.0 {
+            novelty[index] = (1.0 - dot / (norm_before.sqrt() * norm_after.sqrt())).max(0.0);
+        }
+    }
+    novelty
+}
+
+/// Refine the beat phase with the harmony's own changes.
+///
+/// The onset envelope says where attacks are, but a loud off-beat hi-hat or
+/// arpeggio can make the off-beat the strongest attack and pull the whole
+/// chord grid half a beat away from the bar line. Chords change on beats, not
+/// between them, so the phase that collects the harmonic changes is the beat
+/// phase. If that phase clearly disagrees with the onset phase, use it.
+///
+/// Returns the refined phase, kept on the same beat lattice as
+/// `onset_phase` (an integer number of beats away).
+pub fn refine_beat_phase_from_chroma(chroma: &Chroma, bpm: f32, onset_phase: f32) -> f32 {
+    if !bpm.is_finite()
+        || bpm <= 0.0
+        || chroma.frames.len() < 8
+        || chroma.hop_seconds <= 0.0
+    {
+        return onset_phase;
+    }
+    let period = 60.0 / bpm;
+    if !period.is_finite() || period <= 0.0 {
+        return onset_phase;
+    }
+    let hop = chroma.hop_seconds;
+    let novelty = harmonic_novelty(chroma);
+    if novelty.is_empty() {
+        return onset_phase;
+    }
+
+    // Sum the novelty along a beat grid at each candidate phase. A chord
+    // change makes a peak in the novelty; the real beat phase collects a peak
+    // on every change while the half-beat phase sits in the quiet gaps.
+    let score_at = |phase: f32| -> f32 {
+        let start = ((chroma.center_offset - phase) / hop).ceil() as i64;
+        let end = ((chroma.duration() - phase) / hop).floor() as i64;
+        let mut sum = 0.0f32;
+        let mut beat = start;
+        while beat <= end {
+            let time = phase + beat as f32 * period;
+            let frame = (time - chroma.center_offset) / hop;
+            let low = frame.floor().max(0.0) as usize;
+            let high = (frame.ceil().max(0.0) as usize).min(novelty.len().saturating_sub(1));
+            if low < novelty.len() {
+                let weight = (frame - frame.floor()).clamp(0.0, 1.0);
+                sum += novelty[low] * (1.0 - weight) + novelty[high] * weight;
+            }
+            beat += 1;
+        }
+        sum
     };
-    Some(if ratio >= tune.half_time_ratio && half_bpm >= 65.0 {
-        half_bpm
+
+    let bins = 96usize;
+    let mut best_phase = onset_phase.rem_euclid(period);
+    let mut best_score = -1.0f32;
+    for bin in 0..bins {
+        let phase = bin as f32 * period / bins as f32;
+        let score = score_at(phase);
+        if score > best_score {
+            best_score = score;
+            best_phase = phase;
+        }
+    }
+    let onset = onset_phase.rem_euclid(period);
+    let onset_score = score_at(onset);
+    // Only override the onset phase when the harmony clearly prefers another
+    // position; a song whose chords change mid-beat or smear over a bar keeps
+    // the attack-based beat.
+    if best_score > onset_score * 1.3 && best_score > 0.0 {
+        let nearest_beat = ((onset_phase - best_phase) / period).round();
+        best_phase + nearest_beat * period
     } else {
-        bpm
-    })
+        onset_phase
+    }
 }
 
 /// Time of the first beat, in seconds, for a known BPM.
@@ -281,24 +587,19 @@ pub fn detect_beat_phase_from_features(features: &TempoFeatures, bpm: f32) -> Op
 }
 
 fn beat_phase_from_onset(onset: &[f32], frame_rate: f32, bpm: f32) -> Option<f32> {
-    if !bpm.is_finite() || bpm <= 0.0 {
+    if !bpm.is_finite() || bpm <= 0.0 || frame_rate <= 0.0 {
         return None;
     }
-    let period = (60.0 * frame_rate / bpm).round() as usize;
-    if period < 2 || period >= onset.len() {
+    let period = 60.0 * frame_rate / bpm;
+    if !period.is_finite() || period <= 1.0 || period >= onset.len() as f32 {
         return None;
     }
-
-    let mut best_phase = 0usize;
-    let mut best_score = 0.0f32;
-    for phase in 0..period {
-        let score: f32 = (phase..onset.len()).step_by(period).map(|i| onset[i]).sum();
-        if score > best_score {
-            best_phase = phase;
-            best_score = score;
-        }
+    let peaks = onset_peaks(onset);
+    if peaks.len() < 2 {
+        return None;
     }
-    (best_score > 0.0).then_some(best_phase as f32 / frame_rate)
+    let (score, phase) = grid_phase(&peaks, period)?;
+    (score > 0.0).then_some(phase / frame_rate)
 }
 
 /// Beats per bar assumed when placing the downbeat.
@@ -328,7 +629,7 @@ pub fn detect_downbeat(chroma: &Chroma, bpm: f32, beat_phase: f32) -> Option<f32
         return None;
     }
 
-    let duration = chroma.frames.len() as f32 * chroma.hop_seconds;
+    let duration = chroma.duration();
     // The grid is a lattice, so the first beat may sit before zero.
     let first_beat = ((0.0 - beat_phase) / period).floor() as i64;
     let last_beat = ((duration - beat_phase) / period).floor() as i64;
@@ -340,7 +641,7 @@ pub fn detect_downbeat(chroma: &Chroma, bpm: f32, beat_phase: f32) -> Option<f32
     let mut sums = vec![[0.0f32; 12]; count];
     let mut seen = vec![0usize; count];
     for (index, frame) in chroma.frames.iter().enumerate() {
-        let time = index as f32 * chroma.hop_seconds;
+        let time = chroma.frame_time(index);
         let beat = ((time - beat_phase) / period).floor() as i64 - first_beat;
         let slot = beat.clamp(0, count as i64 - 1) as usize;
         for (class, value) in frame.iter().enumerate() {
@@ -429,12 +730,11 @@ pub fn detect_downbeat(chroma: &Chroma, bpm: f32, beat_phase: f32) -> Option<f32
 
     let (offset, _) = best?;
     let bar = period * BEATS_PER_BAR as f32;
-    // Slide the phase by whole beats until the first grid beat on or after
-    // zero is a downbeat. Returning the raw beat phase here would leave the
-    // decoder placing bar one at an arbitrary index, so changes that really
-    // land on the bar line were charged the weak-beat penalty — and dropped.
-    let mut phase = beat_phase + offset as f32 * period;
-    let first_beat = ((0.0 - phase) / period).floor() as i64;
-    phase += first_beat.rem_euclid(BEATS_PER_BAR as i64) as f32 * period;
-    Some(phase.rem_euclid(bar))
+    // The slot index counts from the first grid beat at or before zero, so
+    // add that origin before converting back to a time. Returning the raw
+    // beat phase here would leave the decoder placing bar one at an arbitrary
+    // index, so changes that really land on the bar line were charged the
+    // weak-beat penalty — and dropped.
+    let downbeat = beat_phase + (first_beat + offset as i64) as f32 * period;
+    Some(downbeat.rem_euclid(bar))
 }

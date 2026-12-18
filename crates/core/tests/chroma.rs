@@ -36,6 +36,7 @@ fn a_centred_vocal_third_is_discounted_but_a_wide_one_is_not() {
         side: vec![side],
         bass: Vec::new(),
         hop_seconds: 0.02,
+        center_offset: 0.0,
     };
     assert!(
         chroma.chord_frame(0)[4] < 0.25,
@@ -51,6 +52,7 @@ fn a_centred_vocal_third_is_discounted_but_a_wide_one_is_not() {
         side: vec![wide],
         bass: Vec::new(),
         hop_seconds: 0.02,
+        center_offset: 0.0,
     };
     assert!(
         chroma.chord_frame(0)[4] > 0.5,

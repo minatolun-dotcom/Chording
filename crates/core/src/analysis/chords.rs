@@ -344,7 +344,7 @@ pub fn detect_with_key(
     let mut segments: Vec<ChordSegment> = Vec::new();
     let mut previous: Option<String> = None;
     for (index, label) in labels.iter().enumerate() {
-        let start = index as f32 * chroma.hop_seconds;
+        let start = chroma.frame_time(index);
         let end = start + chroma.hop_seconds;
         match label {
             Some((label, confidence)) => {
@@ -386,6 +386,69 @@ pub fn detect_with_key(
     merged
 }
 
+/// Value of a frame-rate novelty curve at a time, linearly interpolated.
+fn novelty_at(novelty: &[f32], chroma: &Chroma, time: f32) -> f32 {
+    let frame = (time - chroma.center_offset) / chroma.hop_seconds;
+    let low = frame.floor().max(0.0) as usize;
+    if low >= novelty.len() {
+        return 0.0;
+    }
+    let high = (frame.ceil().max(0.0) as usize).min(novelty.len() - 1);
+    let weight = (frame - frame.floor()).clamp(0.0, 1.0);
+    novelty[low] * (1.0 - weight) + novelty[high] * weight
+}
+
+/// Move each chord boundary onto the harmonic change nearest its beat.
+///
+/// The beat grid is a straight line through the whole song; real recordings
+/// breathe around it, so late in a song a change can sit an eighth of a beat
+/// off the line. The chord label belongs where the harmony actually changes,
+/// so snap a boundary to the strongest novelty peak within a small window of
+/// its grid time. A boundary only moves when the peak is clearly stronger
+/// than the grid point, so a flat passage keeps the beat-grid position.
+fn snap_boundaries_to_harmony(segments: &mut [ChordSegment], chroma: &Chroma, period: f32) {
+    if segments.len() < 2
+        || chroma.frames.is_empty()
+        || chroma.hop_seconds <= 0.0
+        || !period.is_finite()
+        || period <= 0.0
+    {
+        return;
+    }
+    let novelty = super::tempo::harmonic_novelty(chroma);
+    if novelty.is_empty() {
+        return;
+    }
+    let window = period * 0.2;
+    // Keep every segment at least half of its shortest allowed run so a snap
+    // can never make a segment collapse or cross its neighbour.
+    let min_gap = period * 0.25;
+    for index in 1..segments.len() {
+        let grid = segments[index].start;
+        let earliest = (grid - window).max(segments[index - 1].start + min_gap);
+        let latest = (grid + window).min(segments[index].end - min_gap);
+        if earliest >= latest {
+            continue;
+        }
+        let grid_value = novelty_at(&novelty, chroma, grid);
+        let mut best_time = grid.clamp(earliest, latest);
+        let mut best_value = grid_value;
+        let steps = 24;
+        for step in 0..=steps {
+            let time = earliest + (latest - earliest) * step as f32 / steps as f32;
+            let value = novelty_at(&novelty, chroma, time);
+            if value > best_value {
+                best_value = value;
+                best_time = time;
+            }
+        }
+        if best_value > grid_value * 1.08 && best_value > 0.02 {
+            segments[index - 1].end = best_time;
+            segments[index].start = best_time;
+        }
+    }
+}
+
 /// In a major key, a supertonic minor bar whose dominant is just as loud is
 /// the dominant bar heard through the previous chord. The V root is not a
 /// chord tone of ii, so real energy there means the V is what is playing;
@@ -413,6 +476,7 @@ fn resolve_supertonic_to_dominant(
         let Some(full) = mean_band(
             &chroma.frames,
             chroma.hop_seconds,
+            chroma.center_offset,
             segment.start,
             segment.end,
         ) else {
@@ -445,12 +509,19 @@ fn resolve_supertonic_to_dominant(
 
 /// Mean of a chroma band over a time window, or `None` when the window is
 /// empty or the band was not computed.
-fn mean_band(frames: &[[f32; 12]], hop_seconds: f32, start: f32, end: f32) -> Option<[f32; 12]> {
+fn mean_band(
+    frames: &[[f32; 12]],
+    hop_seconds: f32,
+    center_offset: f32,
+    start: f32,
+    end: f32,
+) -> Option<[f32; 12]> {
     if frames.is_empty() || hop_seconds <= 0.0 {
         return None;
     }
-    let first = (start / hop_seconds).floor().max(0.0) as usize;
-    let last = ((end / hop_seconds).ceil() as usize).min(frames.len());
+    let first = (((start - center_offset) / hop_seconds).floor().max(0.0)) as usize;
+    let last = (((end - center_offset) / hop_seconds).ceil().max(0.0) as usize)
+        .min(frames.len());
     if first >= last {
         return None;
     }
@@ -469,7 +540,13 @@ fn mean_band(frames: &[[f32; 12]], hop_seconds: f32, start: f32, end: f32) -> Op
 /// Mean low-band chroma over a segment, or `None` when there is no bass data or
 /// the segment falls outside it.
 fn mean_bass(chroma: &Chroma, start: f32, end: f32) -> Option<[f32; 12]> {
-    mean_band(&chroma.bass, chroma.hop_seconds, start, end)
+    mean_band(
+        &chroma.bass,
+        chroma.hop_seconds,
+        chroma.center_offset,
+        start,
+        end,
+    )
 }
 
 /// Root pitch class of a label such as `C#m`.
@@ -638,7 +715,7 @@ pub fn detect_with_grid_key(
         .map(|index| median_label(&raw, index))
         .collect();
 
-    let duration = chroma.frames.len() as f32 * chroma.hop_seconds;
+    let duration = chroma.duration();
     // Keep the phase as given: wrapping it into one beat would move the index
     // origin by a whole number of beats and with it every metric position.
     let phase = beat_phase;
@@ -654,7 +731,7 @@ pub fn detect_with_grid_key(
         let Some((name, confidence)) = label else {
             continue;
         };
-        let time = index as f32 * chroma.hop_seconds;
+        let time = chroma.frame_time(index);
         let beat =
             (((time - phase) / period).floor() as i64 - first_beat).clamp(0, beat_count as i64 - 1);
         let entry = &mut weights[beat as usize];
@@ -817,6 +894,7 @@ pub fn detect_with_grid_key(
         segments[0].start = opening.start;
         segments[0].confidence = segments[0].confidence.max(opening.confidence);
     }
+    snap_boundaries_to_harmony(&mut segments, chroma, period);
     resolve_supertonic_to_dominant(&mut segments, chroma, key);
     apply_bass_roots(&mut segments, chroma, &tune);
     segments
@@ -876,6 +954,7 @@ mod tests {
                 side: Vec::new(),
                 bass: Vec::new(),
                 hop_seconds: 0.02,
+                center_offset: 0.0,
             }
         };
         let label = |intervals: &[usize], complexity| {
@@ -998,6 +1077,7 @@ mod tests {
             side: Vec::new(),
             bass: Vec::new(),
             hop_seconds: 0.02,
+            center_offset: 0.0,
         };
         let segments =
             detect_with_grid_key(&chroma, ChordComplexity::Basic, 120.0, 0.0, Some("G#"));
@@ -1020,6 +1100,7 @@ mod tests {
             side: Vec::new(),
             bass: vec![b_bass; 100],
             hop_seconds: 0.02,
+            center_offset: 0.0,
         };
         let segments = detect_with_grid(&chroma, ChordComplexity::Basic, 120.0, 0.0);
         assert_eq!(segments[0].chord, "B", "segments were {segments:?}");
@@ -1031,6 +1112,7 @@ mod tests {
             side: Vec::new(),
             bass: vec![g_bass; 100],
             hop_seconds: 0.02,
+            center_offset: 0.0,
         };
         let segments = detect_with_grid(&chroma, ChordComplexity::Basic, 120.0, 0.0);
         assert_eq!(segments[0].chord, "G#m", "segments were {segments:?}");
@@ -1062,6 +1144,7 @@ mod tests {
             side: Vec::new(),
             bass: Vec::new(),
             hop_seconds: 0.02,
+            center_offset: 0.0,
         };
         let segments = detect(&chroma);
         assert!(
@@ -1077,6 +1160,7 @@ mod tests {
             side: Vec::new(),
             bass: Vec::new(),
             hop_seconds,
+            center_offset: 0.0,
         }
     }
 

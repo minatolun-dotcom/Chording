@@ -81,7 +81,7 @@ pub fn refine_key(
         return (label.to_string(), confidence);
     }
 
-    let duration = chroma.frames.len() as f32 * chroma.hop_seconds;
+    let duration = chroma.duration();
     // Frame labels flicker too much to read the opening chord; on the beat
     // grid the sustained opening chord is one segment and its quality is clear.
     let Some(bpm) = bpm else {

@@ -213,7 +213,13 @@ pub struct ChordSegment {
 ///     two thirds of its beat (Kill Bill at 59) reports the beat (89).
 /// 14: leading near-silence is skipped before analysis, so the timeline starts
 ///     where the music starts.
-pub const ANALYSIS_REVISION: u32 = 14;
+/// 15: tempo and beat phase are fitted continuously to the onsets, analysis
+///     frames are timed at their window centre, and the downbeat no longer
+///     slides a beat when the first beat sits just after zero.
+/// 16: the beat phase is checked against harmonic changes, so loud off-beat
+///     attacks cannot pull the chord grid half a beat off the bar line, and
+///     each chord boundary snaps to the nearby harmonic change.
+pub const ANALYSIS_REVISION: u32 = 16;
 
 /// The complete result of analysing one audio file.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

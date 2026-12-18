@@ -51,6 +51,13 @@ pub fn detect_from_features(
     complexity: ChordComplexity,
 ) -> (Option<String>, Option<f32>, Vec<ChordSegment>) {
     let tune = tuning::current();
+    // The onset envelope can lock onto a loud off-beat attack; check the
+    // harmonic changes, which sit on the beat, and move the grid if they
+    // clearly prefer another phase.
+    let beat_phase = match (bpm, beat_phase) {
+        (Some(bpm), Some(phase)) => Some(tempo::refine_beat_phase_from_chroma(chroma, bpm, phase)),
+        _ => beat_phase,
+    };
     // The beat phase locates a beat, not the bar. Chords change on the bar or
     // half-bar, so place the downbeat first and decode against that; without
     // one the plain beat phase still gives a usable grid.

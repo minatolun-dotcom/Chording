@@ -37,9 +37,24 @@ pub struct Chroma {
     /// relative major/minor. Empty when only harmonic chroma was supplied.
     pub bass: Vec<[f32; 12]>,
     pub hop_seconds: f32,
+    /// Seconds from the frame index time to the centre of its analysis
+    /// window. A real FFT frame is centred half a window after it starts, so
+    /// its harmony describes that later moment. Synthetic frames are point
+    /// samples and keep this at zero.
+    pub center_offset: f32,
 }
 
 impl Chroma {
+    /// Time in seconds of the centre of one analysis frame.
+    pub fn frame_time(&self, index: usize) -> f32 {
+        index as f32 * self.hop_seconds + self.center_offset
+    }
+
+    /// End of the analysed audio, in seconds.
+    pub fn duration(&self) -> f32 {
+        self.frames.len() as f32 * self.hop_seconds + self.center_offset
+    }
+
     /// Frame used to score chord quality, with a sung third discounted.
     ///
     /// A lead vocal is centre panned, so it cancels in the side channel while
@@ -116,25 +131,29 @@ pub fn compute(audio: &Audio) -> Chroma {
         Vec::new()
     };
 
-    // Bass notes change at a fraction of the frame rate; a longer window every
-    // fourth hop keeps the low band accurate without paying for it 43 times a
-    // second.
-    let bass_hop = HOP_SIZE * 4;
+    // Bass notes change slower than the frame rate, but the longer window
+    // must stay centred on the frame it describes. Updating every second hop
+    // keeps the low band close to the harmonic frame without paying for an
+    // 8192-point FFT on every hop.
+    let bass_stride = 2usize;
     let mut last_bass = [0.0f32; 12];
     let mut bass_frames = Vec::with_capacity(frames.len());
     for index in 0..frames.len() {
-        let start = index * HOP_SIZE;
-        if start % bass_hop == 0 {
+        if index % bass_stride == 0 {
+            let center = index as isize * HOP_SIZE as isize + (FFT_SIZE / 2) as isize;
+            let start = center - (BASS_FFT_SIZE / 2) as isize;
             last_bass = bass_chroma(audio, start, &bass_window, bass_fft.as_ref());
         }
         bass_frames.push(last_bass);
     }
 
+    let hop_seconds = HOP_SIZE as f32 / audio.sample_rate.max(1) as f32;
     Chroma {
         frames,
         side,
         bass: bass_frames,
-        hop_seconds: HOP_SIZE as f32 / audio.sample_rate.max(1) as f32,
+        hop_seconds,
+        center_offset: (FFT_SIZE / 2) as f32 / audio.sample_rate.max(1) as f32,
     }
 }
 
@@ -201,13 +220,18 @@ fn harmonic_frames(
 /// but restricted to the octaves where bass roots live.
 fn bass_chroma(
     audio: &Audio,
-    start: usize,
+    start: isize,
     window: &[f32],
     fft: &dyn rustfft::Fft<f32>,
 ) -> [f32; 12] {
     let mut buffer: Vec<Complex<f32>> = (0..BASS_FFT_SIZE)
         .map(|i| {
-            let sample = audio.samples.get(start + i).copied().unwrap_or(0.0);
+            let source = start + i as isize;
+            let sample = if source >= 0 {
+                audio.samples.get(source as usize).copied().unwrap_or(0.0)
+            } else {
+                0.0
+            };
             Complex::new(sample * window[i], 0.0)
         })
         .collect();
