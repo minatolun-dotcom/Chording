@@ -155,19 +155,41 @@ impl Key {
         }
     }
 
-    fn penalty(&self, root: usize, suffix: &str, tune: &Tunables) -> f32 {
+    fn penalty(&self, root: usize, suffix: &str, frame: &[f32; 12], tune: &Tunables) -> f32 {
+        let interval = (root + 12 - self.root) % 12;
         let penalty = match self.degree(root) {
+            // The flat seventh (bVII) is the standard modal borrowing in major
+            // keys (G major songs use F all the time). Keep it in the vocabulary
+            // with a much lighter penalty so a clear F over an F bass is not
+            // forced into Am or C.
+            None if !self.minor && interval == 10 => tune.foreign_chord_penalty * 0.4,
             None => tune.foreign_chord_penalty,
             Some(Some(expected_minor)) if matches!(suffix, "" | "m") => {
                 if expected_minor == (suffix == "m") {
                     0.0
                 } else {
-                    tune.quality_mismatch_penalty
+                    // The key's expected quality is only a tie-breaker. A
+                    // secondary dominant (A major in F) spells its borrowed
+                    // third clearly; do not bury it under the mismatch cost
+                    // when the frame itself confirms the chord's own third.
+                    let major_third = frame[(root + 4) % 12];
+                    let minor_third = frame[(root + 3) % 12];
+                    // Only a borrowed major chord (a secondary dominant in a
+                    // major key, like A major in F) earns this relaxation.
+                    // A minor chord on a major-key dominant stays penalised even
+                    // when the melody colours its third flat (Gm in Cm).
+                    let borrowed_major = expected_minor
+                        && suffix.is_empty()
+                        && major_third > minor_third * 1.25;
+                    if borrowed_major {
+                        tune.quality_mismatch_penalty * 0.25
+                    } else {
+                        tune.quality_mismatch_penalty
+                    }
                 }
             }
             Some(_) => 0.0,
         };
-        let interval = (root + 12 - self.root) % 12;
         if !self.minor && interval == 4 {
             penalty + tune.mediant_penalty
         } else {
@@ -253,7 +275,7 @@ fn classify_in_key_tuned(
             }
             let label = format!("{root_name}{}", template.suffix);
             if let Some(key) = key {
-                score -= key.penalty(root, template.suffix, tune);
+                score -= key.penalty(root, template.suffix, frame, tune);
                 score += key.bonus(root, template.suffix, tune);
             }
             candidates.push((label, score));
@@ -639,12 +661,29 @@ fn apply_bass_roots(segments: &mut Vec<ChordSegment>, chroma: &Chroma, tune: &Tu
     *segments = merged;
 }
 
-/// Beats per bar assumed when weighting chord changes. The detector does not
-/// track metre, so it uses the common 4/4 case.
+/// Beats per bar assumed when the caller does not pass a metre.
 const BEATS_PER_BAR: i64 = 4;
 /// Every chord is held for at least this many beats: half a bar in 4/4. This is
 /// the harmonic-rhythm floor that keeps passing tones out of the timeline.
 const MIN_CHORD_BEATS: i64 = 2;
+
+/// Switch cost for a beat position in the given metre.
+///
+/// The tuned 4/4 costs put the changes on beat 1 (free) and beat 3 (cheap).
+/// In 3/4 there is no half-bar beat: the bar line is free and beats 2 and 3
+/// are both weak, with the last beat doubled from the 4/4 weak fourth.
+fn metric_change_cost(tune: &Tunables, meter: usize, beat: i64) -> f32 {
+    let position = beat.rem_euclid(meter.max(1) as i64) as usize;
+    match meter {
+        4 => tune.change_cost[position.min(3)],
+        3 => match position {
+            0 => tune.change_cost[0],
+            1 => tune.change_cost[1],
+            _ => tune.change_cost[3],
+        },
+        _ => tune.change_cost[position % tune.change_cost.len()],
+    }
+}
 
 /// How strongly one beat's evidence supports `label`, as a share of all the
 /// confidence collected for that beat. Beats with no evidence are neutral.
@@ -688,6 +727,26 @@ pub fn detect_with_grid_key(
     beat_phase: f32,
     key: Option<&str>,
 ) -> Vec<ChordSegment> {
+    detect_with_grid_key_meter(
+        chroma,
+        complexity,
+        bpm,
+        beat_phase,
+        key,
+        BEATS_PER_BAR as usize,
+    )
+}
+
+/// Like [`detect_with_grid_key`], with the detected beats per bar.
+pub fn detect_with_grid_key_meter(
+    chroma: &Chroma,
+    complexity: ChordComplexity,
+    bpm: f32,
+    beat_phase: f32,
+    key: Option<&str>,
+    beats_per_bar: usize,
+) -> Vec<ChordSegment> {
+    let beats_per_bar = beats_per_bar.max(1) as i64;
     let period = 60.0 / bpm;
     if chroma.frames.is_empty() || !period.is_finite() || period <= 0.0 {
         return Vec::new();
@@ -761,8 +820,11 @@ pub fn detect_with_grid_key(
         .collect();
     let mut back: Vec<Vec<usize>> = vec![(0..names.len()).collect()];
     for beat in 1..weights.len() {
-        let metric_beat = (first_beat + beat as i64).rem_euclid(BEATS_PER_BAR);
-        let metric = tune.change_cost[metric_beat as usize];
+        let metric = metric_change_cost(
+            &tune,
+            beats_per_bar as usize,
+            first_beat + beat as i64,
+        );
         let mut next = vec![0.0f32; names.len()];
         let mut from = vec![0usize; names.len()];
         for (index, name) in names.iter().enumerate() {

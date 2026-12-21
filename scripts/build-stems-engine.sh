@@ -14,6 +14,9 @@ ENGINE_COMMIT="f4bc42b6c209beea2aa4a04d37c75cd06b0c90d2"
 MODEL_URL="https://huggingface.co/adefossez/HTDemucs-6s/resolve/3c5ee475be622df764938de97e4281a7b07ffa58/5c90dfd2.safetensors"
 MODEL_SHA256="d2a1745f0744721f6b8ca5bf469b67c651ea5ed1b52998cab033b2158609d411"
 VULKAN_TAG="v1.3.296"
+SHERPA_TAG="v2.0.4"
+SHERPA_ANDROID_URL="https://github.com/k2-fsa/sherpa-onnx/releases/download/$SHERPA_TAG/sherpa-onnx-$SHERPA_TAG-android.tar.bz2"
+SHERPA_LINUX_URL="https://github.com/k2-fsa/sherpa-onnx/releases/download/$SHERPA_TAG/sherpa-onnx-$SHERPA_TAG-linux-x64-shared-lib.tar.bz2"
 WORK="$ROOT/target/stems-engine"
 SRC="$WORK/src"
 NATIVE="$ROOT/crates/app/native"
@@ -38,6 +41,12 @@ if [ ! -f "$SRC/src/engine.hpp" ]; then
   git -C "$SRC" submodule update --init --quiet
 fi
 
+PATCH="$NATIVE/stems-engine.patch"
+if [ -f "$PATCH" ] && ! git -C "$SRC" apply --reverse --check "$PATCH" >/dev/null 2>&1; then
+  echo "Applying stem engine patch"
+  git -C "$SRC" apply "$PATCH"
+fi
+
 if [ "$FETCH_MODEL" = 1 ]; then
   MODEL_DIR="$WORK/models"
   MODEL="$MODEL_DIR/htdemucs_6s.safetensors"
@@ -54,7 +63,40 @@ if [ "$FETCH_MODEL" = 1 ]; then
   fi
 fi
 
+fetch_karaoke_android_libs() {
+  local out="$ROOT/crates/app/libs/arm64-v8a"
+  if [ -f "$out/libsherpa-onnx-c-api.so" ] && [ -f "$out/libonnxruntime.so" ]; then
+    return
+  fi
+  echo "Fetching sherpa-onnx Android libs $SHERPA_TAG"
+  rm -rf "$WORK/sherpa-android"
+  mkdir -p "$WORK/sherpa-android" "$out"
+  curl -fsSL "$SHERPA_ANDROID_URL" \
+    | tar -xj -C "$WORK/sherpa-android" --wildcards \
+      './jniLibs/arm64-v8a/libsherpa-onnx-c-api.so' \
+      './jniLibs/arm64-v8a/libonnxruntime.so'
+  cp "$WORK/sherpa-android/jniLibs/arm64-v8a/libsherpa-onnx-c-api.so" "$out/"
+  cp "$WORK/sherpa-android/jniLibs/arm64-v8a/libonnxruntime.so" "$out/"
+}
+
+fetch_karaoke_host_libs() {
+  local out="$WORK/host"
+  if [ -f "$out/libsherpa-onnx-c-api.so" ] && [ -f "$out/libonnxruntime.so" ]; then
+    return
+  fi
+  echo "Fetching sherpa-onnx Linux libs $SHERPA_TAG"
+  rm -rf "$WORK/sherpa-linux"
+  mkdir -p "$WORK/sherpa-linux" "$out"
+  curl -fsSL "$SHERPA_LINUX_URL" \
+    | tar -xj -C "$WORK/sherpa-linux" --strip-components=2 \
+      "sherpa-onnx-$SHERPA_TAG-linux-x64-shared-lib/lib/libsherpa-onnx-c-api.so" \
+      "sherpa-onnx-$SHERPA_TAG-linux-x64-shared-lib/lib/libonnxruntime.so"
+  cp "$WORK/sherpa-linux/libsherpa-onnx-c-api.so" "$out/"
+  cp "$WORK/sherpa-linux/libonnxruntime.so" "$out/"
+}
+
 build_host() {
+  fetch_karaoke_host_libs
   VULKAN_DIR="$WORK/vulkan-headers"
   if [ ! -f "$VULKAN_DIR/include/vulkan/vulkan.h" ]; then
     echo "Fetching Vulkan headers $VULKAN_TAG"
@@ -75,6 +117,7 @@ build_host() {
 }
 
 build_android() {
+  fetch_karaoke_android_libs
   NDK="${ANDROID_NDK_ROOT:-$HOME/tools/android/ndk/29.0.14206865}"
   if [ ! -f "$NDK/build/cmake/android.toolchain.cmake" ]; then
     echo "Android NDK not found at $NDK (set ANDROID_NDK_ROOT)" >&2

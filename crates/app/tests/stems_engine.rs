@@ -115,7 +115,7 @@ fn synthetic_mix_separates_accurately_and_keeps_timing() {
     chordai_app::stems_engine::prepare_input(&raw, rate, 2, &prepared, &mut |_, _| true).unwrap();
     let started = std::time::Instant::now();
     let mut stages = 0;
-    let cancelled = chordai_app::stems_engine::separate(&prepared, &out, 1, false, &mut |_, _| {
+    let cancelled = chordai_app::stems_engine::separate(&prepared, &out, 1, 2, false, &mut |_, _| {
         stages += 1;
         true
     })
@@ -226,7 +226,7 @@ fn benchmark_real_clip() {
     chordai_app::stems_engine::prepare_input(&raw, rate, 2, &prepared, &mut |_, _| true).unwrap();
     let started = std::time::Instant::now();
     let cancelled =
-        chordai_app::stems_engine::separate(&prepared, &out, 1, false, &mut |_, _| true).unwrap();
+        chordai_app::stems_engine::separate(&prepared, &out, 1, 1, false, &mut |_, _| true).unwrap();
     let elapsed = started.elapsed().as_secs_f32();
     assert!(!cancelled);
     let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();

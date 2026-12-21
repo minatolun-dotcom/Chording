@@ -25,6 +25,28 @@ Chording's on-device stem separation uses the following open-source works.
 - Paper: Rouard, Massa and Défossez, "Hybrid Transformers for Music Source
   Separation", ICASSP 2023.
 
+## Spleeter 2-stem weights (Karaoke mode)
+
+- Source: https://github.com/deezer/spleeter and
+  https://github.com/k2-fsa/sherpa-onnx (ONNX conversion)
+- Weights: https://huggingface.co/csukuangfj/sherpa-onnx-spleeter-2stems-fp16
+  (pinned at commit `93ba771920ade509f8cbd6825b1a90856c797e08`)
+  - `vocals.fp16.onnx`, SHA-256
+    `24cef84aedcd1fe87c0b743ef3370ad34dc1fabf6c9014d6128a75a538c7b668`
+  - `accompaniment.fp16.onnx`, SHA-256
+    `d14cea55793cc531a5875f5f4da08207d1c5ab9292e8e0099a104eecb014fcc0`
+- Licence: MIT (Spleeter, Copyright (c) 2019-present, Deezer SA) and
+  Apache-2.0 (sherpa-onnx conversion).
+- Used by the optional Karaoke mode; the app downloads the two files once
+  and checks their SHA-256 before use.
+
+## sherpa-onnx and ONNX Runtime (Karaoke mode)
+
+- sherpa-onnx: https://github.com/k2-fsa/sherpa-onnx (v2.0.4), Apache-2.0.
+  The prebuilt `libsherpa-onnx-c-api.so` for Android is shipped unmodified.
+- ONNX Runtime: https://github.com/microsoft/onnxruntime, MIT. The prebuilt
+  `libonnxruntime.so` for Android is shipped unmodified.
+
 ## Eigen
 
 - Source: https://gitlab.com/libeigen/eigen (used through demucs-android's

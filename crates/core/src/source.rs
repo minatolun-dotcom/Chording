@@ -174,16 +174,31 @@ fn download_ranged(
     let mut buffer = [0u8; 64 * 1024];
     let mut copied: u64 = 0;
     let mut total: Option<u64> = None;
-    loop {
+    'chunks: loop {
         let end = copied + CHUNK - 1;
-        let response = client
-            .get(url)
-            .header(reqwest::header::RANGE, format!("bytes={copied}-{end}"))
-            .send()?;
-        if response.status() == reqwest::StatusCode::RANGE_NOT_SATISFIABLE {
-            break;
-        }
-        let mut response = response.error_for_status()?;
+        // A busy CDN occasionally refuses one range with 403 or 429 even
+        // though the URL is valid. Give that chunk one short retry before the
+        // caller resolves a fresh URL and starts over.
+        let mut attempt = 0usize;
+        let mut response = loop {
+            let response = client
+                .get(url)
+                .header(reqwest::header::RANGE, format!("bytes={copied}-{end}"))
+                .send()?;
+            let status = response.status();
+            if status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE {
+                break 'chunks;
+            }
+            let retryable = status == reqwest::StatusCode::FORBIDDEN
+                || status == reqwest::StatusCode::TOO_MANY_REQUESTS
+                || status.is_server_error();
+            if retryable && attempt < 1 {
+                attempt += 1;
+                std::thread::sleep(Duration::from_millis(300));
+                continue;
+            }
+            break response;
+        };
         if total.is_none() {
             total = content_range_total(&response);
             progress(copied, total);
@@ -209,6 +224,44 @@ fn download_ranged(
     }
     file.sync_all()?;
     Ok(())
+}
+
+/// Resolve a YouTube stream and pull it in ranges, retrying from scratch with
+/// a fresh signed URL when a transfer fails.
+///
+/// googlevideo URLs are short-lived and can answer 403 after serving the first
+/// chunk, especially on mobile networks. Re-resolving gives a new URL and
+/// usually succeeds; the partial file is deleted before each new attempt.
+fn download_youtube(
+    raw: &str,
+    partial: &Path,
+    progress: &mut dyn FnMut(u64, Option<u64>),
+) -> Result<(), SourceError> {
+    const ATTEMPTS: usize = 3;
+    let mut last_error = SourceError::new("YouTube download failed");
+    for attempt in 0..ATTEMPTS {
+        let url = match resolve_youtube(raw) {
+            Ok(url) => url,
+            Err(err) => {
+                last_error = err;
+                if attempt + 1 < ATTEMPTS {
+                    std::thread::sleep(Duration::from_millis(400 * (attempt + 1) as u64));
+                }
+                continue;
+            }
+        };
+        match download_ranged(&url, partial, progress) {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                last_error = err;
+                let _ = std::fs::remove_file(partial);
+                if attempt + 1 < ATTEMPTS {
+                    std::thread::sleep(Duration::from_millis(400 * (attempt + 1) as u64));
+                }
+            }
+        }
+    }
+    Err(last_error)
 }
 
 /// One YouTube video from a search, trimmed to what the home page shows.
@@ -412,9 +465,7 @@ pub fn download_with_progress(
     let partial = dest.with_file_name(format!("{file_name}.part"));
 
     let result = match kind {
-        UrlKind::YouTube => {
-            resolve_youtube(raw).and_then(|url| download_ranged(&url, &partial, &mut progress))
-        }
+        UrlKind::YouTube => download_youtube(raw, &partial, &mut progress),
         UrlKind::SoundCloud => {
             resolve_soundcloud(raw).and_then(|url| download_url(&url, &partial, &mut progress))
         }

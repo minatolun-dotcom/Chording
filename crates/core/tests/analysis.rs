@@ -160,6 +160,44 @@ fn progression_audio(
     (from_pcm(samples, RATE), changes)
 }
 
+/// A three-beat waltz bar: one chord per bar, a strong downbeat click and two
+/// softer beats. Used to check that the metre detector separates 3/4 from 4/4.
+fn waltz_audio(bpm: f32, bars: usize) -> Audio {
+    let triads: [[f32; 3]; 4] = [
+        [261.63, 329.63, 392.00], // C
+        [196.00, 246.94, 293.66], // G
+        [220.00, 261.63, 329.63], // Am
+        [174.61, 220.00, 261.63], // F
+    ];
+    let beat = 60.0 / bpm;
+    let bar = 3.0 * beat;
+    let seconds = bars as f32 * bar + 1.0;
+    let mut samples = vec![0.0f32; (RATE as f32 * seconds) as usize];
+    for index in 0..bars {
+        let start = index as f32 * bar;
+        let end = start + bar;
+        let triad = triads[index % triads.len()];
+        let from = (start * RATE as f32) as usize;
+        let to = ((end * RATE as f32) as usize).min(samples.len());
+        for i in from..to {
+            let t = i as f32 / RATE as f32;
+            let mut value = 0.0f32;
+            for f in triad {
+                for (detune, phase) in [(0.9985, 0.0), (1.0, 1.3), (1.0015, 2.1)] {
+                    let w = 2.0 * std::f32::consts::PI * f * detune * t + phase;
+                    value += (w.sin() + 0.4 * (2.0 * w).sin() + 0.2 * (3.0 * w).sin()) / 3.0;
+                }
+            }
+            samples[i] = value / 9.0 * 0.25;
+        }
+        for pulse in 0..3 {
+            let at = start + pulse as f32 * beat;
+            add_click(&mut samples, at, if pulse == 0 { 0.5 } else { 0.15 }, 150);
+        }
+    }
+    from_pcm(samples, RATE)
+}
+
 /// Every chord change must start on the beat it was played on. On the
 /// synthetic recording each bar is one chord, so the timing error is simply
 /// the distance from each detected change to the true bar line.
@@ -202,7 +240,25 @@ fn off_beat_accents_do_not_shift_chord_changes() {
         "bpm was {:?}",
         analysis.bpm
     );
+    assert_eq!(analysis.time_signature.as_deref(), Some("4/4"));
     assert_changes_on_the_beat(&audio, &changes, 0.06);
+}
+
+/// A fast waltz is both 3/4 and above the old 150 BPM search ceiling. The
+/// detector must report the triple metre and the real beat, not half of it.
+#[test]
+fn fast_waltz_reports_triple_meter_and_real_beat() {
+    let audio = waltz_audio(166.0, 24);
+    let analysis = analyze_with(&audio, ChordComplexity::Basic);
+    let bpm = analysis.bpm.unwrap_or(0.0);
+    assert!((bpm - 166.0).abs() < 3.0, "bpm was {bpm}");
+    assert_eq!(
+        analysis.time_signature.as_deref(),
+        Some("3/4"),
+        "meter was {:?}, segments {:?}",
+        analysis.time_signature,
+        analysis.segments
+    );
 }
 
 /// A steady studio click needs no correction; the chord changes must land on

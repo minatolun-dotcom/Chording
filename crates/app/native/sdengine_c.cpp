@@ -66,7 +66,7 @@ extern "C" __attribute__((visibility("default"))) int sd_prepare_input(
 
 extern "C" __attribute__((visibility("default"))) int sd_separate(
     const char *prepared, const char *out_dir, int threads, int compute_threads,
-    int use_gpu, int (*progress)(float, const char *, void *), void *user)
+    int use_gpu, int shifts, int (*progress)(float, const char *, void *), void *user)
 {
     g_last_error.clear();
     if (!prepared || !out_dir)
@@ -78,6 +78,7 @@ extern "C" __attribute__((visibility("default"))) int sd_separate(
     opts.threads = threads < 1 ? 1 : threads;
     opts.computeThreads = compute_threads;
     opts.gpu = use_gpu != 0;
+    opts.shifts = shifts < 1 ? 1 : shifts;
     const sdengine::SeparateResult result = sdengine::separate(
         prepared, out_dir, opts,
         [&](float fraction, const char *stage) {

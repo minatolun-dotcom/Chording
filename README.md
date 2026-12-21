@@ -28,8 +28,9 @@ behaviour. Nothing from it is loaded at runtime.
   a case-green readout, a ±50 cent meter and seven guitar tunings. A separate
   browser copy of the open-guitar-tuner web app (with bass, ukulele and violin
   choices) runs from `web/tuner/` with `python3 scripts/serve-tuner-web.py`
-- Stems tab on 64-bit Android phones: split a song into six tracks, mix
-them, play the mix and export it as a WAV file
+- Stems tab on 64-bit Android phones: split a song into six tracks
+  (Standard or High quality) or into two Karaoke tracks (vocals and
+  instrumental), mix them, play the mix and export it as a WAV file
 - A persistent library (`library.json`, `audio/`, `analyses/`)
 - A dark navy / cream mobile UI modelled on Chordai: bottom tabs, a waveform
   timeline with cream chord pills, and a tuner headstock. Figtree is
@@ -77,7 +78,8 @@ controls. Use this rule for every new page and design change.
 
 Analysis is deterministic DSP only: a 4096-point FFT chromagram, triad/seventh
 template matching, Krumhansl–Schmuckler key correlation, and onset autocorrelation
-for tempo. There are no ML models in this version.
+for tempo. The analysis itself uses no ML models. Stems and Karaoke use the
+on-device models described below.
 
 ## Repository layout
 
@@ -219,12 +221,15 @@ install it as an update. The checked-in `crates/app/debug.keystore` (password
 ## Stem separation
 
 On 64-bit (arm64) Android phones, a song can be split into six stems: vocals,
-drums, bass, guitar, piano and other. The 55 MB model downloads on first use.
-32-bit phones show "Stems need a 64-bit phone." and keep the rest of the app.
+drums, bass, guitar, piano and other. Standard takes one pass and High quality
+averages two passes. The 55 MB model downloads on first use. The Karaoke choice
+uses a smaller 2-stem Spleeter model (38 MB) and keeps only vocals and
+instrumental, so it is much faster. 32-bit phones show "Stems need a 64-bit
+phone." and keep the rest of the app.
 
 The Stems tab in the bottom navigation is a separate feature with its own song
 list (`stems_library/`) and audio files, not shared with the Chords library. Add
-a song from the device on the Stems page, separate it, mix six tracks with mute,
+a song from the device on the Stems page, separate it, mix the tracks with mute,
 solo and volume, play the mix, and export it as a 16-bit stereo 44.1 kHz WAV.
 The mix is saved per song beside the stem files. On Android exports go to
 `Downloads/Chording` (`StemExport.java`); on desktop they go to
@@ -240,9 +245,11 @@ scripts/build-stems-engine.sh host --model     # host library for desktop tests
 ```
 
 `--model` downloads `htdemucs_6s.safetensors` into
-`target/stems-engine/models/` and checks its SHA-256. `crates/app/libs/` is
-gitignored; `[package.metadata.android] runtime_libs = "libs"` ships it in the
-APK. The weights are MIT; see `THIRD_PARTY_NOTICES.md` for all licences.
+`target/stems-engine/models/` and checks its SHA-256. The script also fetches
+the sherpa-onnx C API and ONNX Runtime libraries for Karaoke mode.
+`crates/app/libs/` is gitignored; `[package.metadata.android] runtime_libs =
+"libs"` ships it in the APK. The weights are MIT; see `THIRD_PARTY_NOTICES.md`
+for all licences.
 
 Engine accuracy test on the host CPU (needs the host library and model):
 

@@ -19,13 +19,19 @@ const SEARCH_MORPH: f32 = 0.34;
 /// results, from 0 to 1. The page and the app bar both read it, so the brand
 /// change is one movement instead of two unrelated swaps.
 pub(crate) fn search_morph(ui: &egui::Ui, searching: bool) -> f32 {
+    search_morph_for(ui, "song_search_morph", searching)
+}
+
+/// The same morph under its own id, so the Chords and Stems homes animate
+/// independently and keep their own focus state.
+pub(crate) fn search_morph_for(ui: &egui::Ui, id: &str, searching: bool) -> f32 {
     let duration = if ui.style().animation_time > 0.0 {
         SEARCH_MORPH
     } else {
         0.0
     };
     ui.ctx().animate_bool_with_time_and_easing(
-        egui::Id::unique("song_search_morph"),
+        egui::Id::unique(id),
         searching,
         duration,
         ease_in_out,
@@ -54,6 +60,37 @@ pub fn app_bar(app: &mut ChordaiApp, ui: &mut egui::Ui) {
                 );
             });
         });
+        return;
+    }
+    if app.screen == Screen::Stems {
+        if app.stems_home {
+            // Same brand row as Chords, with the tab name on the right so the
+            // two home pages read as siblings without being confused.
+            theme::centered_row(ui, |ui| {
+                theme::brand(ui, 28.0, 16.0);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(
+                        RichText::new("Stems")
+                            .font(theme::medium(11.5))
+                            .color(theme::CREAM_DIM),
+                    );
+                });
+            });
+        } else {
+            theme::centered_row(ui, |ui| {
+                ui.horizontal(|ui| {
+                    if theme::icon_button(ui, Icon::Back, theme::INK).clicked() {
+                        app.stems_go_home();
+                    }
+                    ui.add_space(2.0);
+                    ui.label(
+                        RichText::new("Stems")
+                            .font(theme::medium(15.0))
+                            .color(theme::INK),
+                    );
+                });
+            });
+        }
         return;
     }
     theme::centered_row(ui, |ui| match app.screen {

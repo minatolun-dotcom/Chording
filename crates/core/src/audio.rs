@@ -133,7 +133,7 @@ pub fn decode(path: &Path) -> Result<Audio, AudioError> {
 }
 
 /// RMS amplitude below which a 50 ms slice counts as blank (about -38 dBFS).
-const SILENCE_RMS: f32 = 0.012;
+pub(crate) const SILENCE_RMS: f32 = 0.012;
 const SILENCE_WINDOW: f32 = 0.05;
 /// Audio kept before the first loud slice so a soft attack is not clipped.
 const SILENCE_LEAD_IN: f32 = 0.12;

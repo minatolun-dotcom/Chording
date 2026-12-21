@@ -8,8 +8,10 @@ const HOP_SIZE: usize = 512;
 const MIN_DURATION_SECONDS: f32 = 2.0;
 const MIN_BPM: f32 = 60.0;
 /// Tempos above this are almost always a subdivision (eighth notes, a busy
-/// hi-hat) rather than the beat a player would tap.
-const MAX_BPM: f32 = 150.0;
+/// hi-hat) rather than the beat a player would tap. Fast 3/4 songs such as
+/// waltzes legitimately sit above 150, so the search reaches 190 before the
+/// half-time check folds a true subdivision back to the slow pulse.
+const MAX_BPM: f32 = 190.0;
 /// Energy frames averaged before the onset difference. A dense mix (cymbals,
 /// noise, a pad sustaining under the beat) leaves a floor of small energy
 /// changes between real attacks; averaging three frames (~35 ms at 44.1 kHz)
@@ -40,6 +42,12 @@ const CROSS_RHYTHM_RATIO: f32 = 0.75;
 /// so the true period is found by averaging the lags around it rather than
 /// trusting one quantised frame.
 const CROSS_RHYTHM_TOLERANCE: f32 = 0.05;
+/// A slow winner often sits on every second beat (the bar's backbeat or a
+/// kick on beats 1 and 3). If the beat itself also carries real attacks, the
+/// fast pulse is the beat to report; a pure slow click has no correlation at
+/// the half period and stays slow.
+const DOUBLE_CHECK_BELOW_BPM: f32 = 95.0;
+const DOUBLE_PEAK_RATIO: f32 = 0.45;
 
 /// Positive energy increases, one spike per note or beat onset, plus the
 /// envelope's frame rate.
@@ -212,6 +220,7 @@ pub fn detect_bpm_from_features(features: &TempoFeatures, tune: &Tunables) -> Op
     // beats can outscore the beat they subdivide. Average the lags around the
     // 4:3 point so a drifting live performance lands on the beat rather than
     // one quantised frame either side of it.
+    let mut cross_folded = false;
     if (CROSS_RHYTHM_MIN_BPM..=CROSS_RHYTHM_MAX_BPM).contains(&bpm) {
         let expected_lag = lag as f32 / CROSS_RHYTHM_RATIO;
         let low = expected_lag * (1.0 - CROSS_RHYTHM_TOLERANCE);
@@ -237,10 +246,32 @@ pub fn detect_bpm_from_features(features: &TempoFeatures, tune: &Tunables) -> Op
             lag = refined.round() as usize;
             strength = strengths[lag];
             bpm = 60.0 * frame_rate / refined;
+            cross_folded = true;
         }
     }
 
-    let folded = if bpm <= tune.half_time_above_bpm {
+    // A slow winning pulse is often half the beat. Promote it to the double
+    // pulse when the beat itself carries real attacks, not just every second
+    // beat. Works on the raw correlation, so a pure slow click (no onset at
+    // the half period) is left alone.
+    let mut promoted_double = false;
+    if !cross_folded && bpm < DOUBLE_CHECK_BELOW_BPM {
+        let candidate_bpm = bpm * 2.0;
+        if candidate_bpm <= MAX_BPM {
+            let candidate = (60.0 * frame_rate / candidate_bpm).round() as usize;
+            let value = strengths.get(candidate).copied().unwrap_or(0.0);
+            if value >= strength * DOUBLE_PEAK_RATIO {
+                lag = candidate;
+                strength = value;
+                bpm = candidate_bpm;
+                promoted_double = true;
+            }
+        }
+    }
+
+    // A promoted double pulse was already checked against its half: the
+    // faster beat carried real attacks, so do not immediately fold it back.
+    let folded = if promoted_double || bpm <= tune.half_time_above_bpm {
         bpm
     } else {
         // The song is probably counted at half this speed. Only fold when the
@@ -593,25 +624,20 @@ fn beat_phase_from_onset(onset: &[f32], frame_rate: f32, bpm: f32) -> Option<f32
     (score > 0.0).then_some(phase / frame_rate)
 }
 
-/// Beats per bar assumed when placing the downbeat.
+/// Beats per bar assumed when no metre estimate is available.
 const BEATS_PER_BAR: usize = 4;
+/// Candidate metres: common time and triple time. Chordai reports both, and
+/// their demo catalogue uses only these two.
+const METER_CANDIDATES: [usize; 2] = [4, 3];
 
-/// Estimate the downbeat from harmonic self-similarity.
-///
-/// [`detect_beat_phase`] only says where *a* beat is: which one starts the bar
-/// is a different question, and guessing wrong puts every chord change a beat
-/// or two off the barline. For each of the four possible bar offsets this
-/// compares the chroma averaged over a bar with the bar four beats later. A
-/// song loops on the bar, so the offset whose bars agree best is the downbeat.
-///
-/// Returns the first downbeat at or after the start of the audio, in seconds,
-/// or `None` when there is not enough music to compare two bars (the caller
-/// should then keep the plain beat phase).
-///
-/// This is a harmonic cue, not a drum cue: a track whose chords repeat every
-/// bar is placed reliably, while a through-composed piece may not agree at any
-/// offset and simply keeps the first candidate.
-pub fn detect_downbeat(chroma: &Chroma, bpm: f32, beat_phase: f32) -> Option<f32> {
+/// Beat-synchronous chroma and the harmonic change between consecutive beats.
+struct BeatHarmony {
+    first_beat: i64,
+    beats: Vec<[f32; 12]>,
+    novelty: Vec<f32>,
+}
+
+fn beat_harmony(chroma: &Chroma, bpm: f32, beat_phase: f32) -> Option<BeatHarmony> {
     if !bpm.is_finite() || bpm <= 0.0 || chroma.frames.is_empty() || chroma.hop_seconds <= 0.0 {
         return None;
     }
@@ -619,16 +645,11 @@ pub fn detect_downbeat(chroma: &Chroma, bpm: f32, beat_phase: f32) -> Option<f32
     if !period.is_finite() || period <= 0.0 {
         return None;
     }
-
     let duration = chroma.duration();
     // The grid is a lattice, so the first beat may sit before zero.
     let first_beat = ((0.0 - beat_phase) / period).floor() as i64;
     let last_beat = ((duration - beat_phase) / period).floor() as i64;
-    if last_beat - first_beat + 1 < (BEATS_PER_BAR * 2) as i64 {
-        return None;
-    }
-
-    let count = (last_beat - first_beat + 1) as usize;
+    let count = (last_beat - first_beat + 1).max(1) as usize;
     let mut sums = vec![[0.0f32; 12]; count];
     let mut seen = vec![0usize; count];
     for (index, frame) in chroma.frames.iter().enumerate() {
@@ -670,16 +691,34 @@ pub fn detect_downbeat(chroma: &Chroma, bpm: f32, beat_phase: f32) -> Option<f32
         .windows(2)
         .map(|pair| 1.0 - pair[0].iter().zip(pair[1]).map(|(a, b)| a * b).sum::<f32>())
         .collect();
+    Some(BeatHarmony {
+        first_beat,
+        beats,
+        novelty,
+    })
+}
 
+/// Best bar offset and harmonic score for one metre.
+///
+/// Similarity says the bar repeats; novelty says the harmony restarts on the
+/// bar line. Both cues are on a 0–1 scale and are averaged over the song.
+fn harmonic_meter_score(harmony: &BeatHarmony, meter: usize) -> Option<(usize, f32)> {
+    if meter == 0 || harmony.beats.len() < meter {
+        return None;
+    }
     let mut best: Option<(usize, f32)> = None;
-    for offset in 0..BEATS_PER_BAR {
+    for offset in 0..meter {
         let mut score = 0.0;
         let mut pairs = 0usize;
-        for beat in (offset..beats.len()).step_by(BEATS_PER_BAR) {
-            let Some(ahead) = beats.get(beat + BEATS_PER_BAR) else {
+        for beat in (offset..harmony.beats.len()).step_by(meter) {
+            let Some(ahead) = harmony.beats.get(beat + meter) else {
                 break;
             };
-            let similarity: f32 = beats[beat].iter().zip(ahead).map(|(a, b)| a * b).sum();
+            let similarity: f32 = harmony.beats[beat]
+                .iter()
+                .zip(ahead)
+                .map(|(a, b)| a * b)
+                .sum();
             if similarity <= 0.0 {
                 continue;
             }
@@ -688,11 +727,11 @@ pub fn detect_downbeat(chroma: &Chroma, bpm: f32, beat_phase: f32) -> Option<f32
         }
         let mut changes = 0.0;
         let mut boundaries = 0usize;
-        for beat in (offset..beats.len()).step_by(BEATS_PER_BAR) {
+        for beat in (offset..harmony.beats.len()).step_by(meter) {
             if beat == 0 {
                 continue;
             }
-            if let Some(value) = novelty.get(beat - 1) {
+            if let Some(value) = harmony.novelty.get(beat - 1) {
                 changes += value;
                 boundaries += 1;
             }
@@ -710,22 +749,161 @@ pub fn detect_downbeat(chroma: &Chroma, bpm: f32, beat_phase: f32) -> Option<f32
         } else {
             changes / boundaries as f32
         };
-        // Both cues are on a 0–1 scale. Similarity says the bar repeats;
-        // novelty says the harmony restarts here.
         let score = 0.5 * similarity + 0.5 * novelty;
         // Strict comparison keeps the lowest offset when bars repeat evenly.
         if best.is_none_or(|(_, best_score)| score > best_score) {
             best = Some((offset, score));
         }
     }
+    best
+}
 
-    let (offset, _) = best?;
-    let bar = period * BEATS_PER_BAR as f32;
+fn downbeat_phase(
+    beat_phase: f32,
+    period: f32,
+    first_beat: i64,
+    offset: usize,
+    meter: usize,
+) -> f32 {
+    let bar = period * meter as f32;
     // The slot index counts from the first grid beat at or before zero, so
     // add that origin before converting back to a time. Returning the raw
     // beat phase here would leave the decoder placing bar one at an arbitrary
     // index, so changes that really land on the bar line were charged the
     // weak-beat penalty — and dropped.
     let downbeat = beat_phase + (first_beat + offset as i64) as f32 * period;
-    Some(downbeat.rem_euclid(bar))
+    downbeat.rem_euclid(bar)
+}
+
+/// Per-beat accent (the strongest onset near each beat) and its normalised
+/// autocorrelation at lags 2, 3, 4 and 6.
+///
+/// Duple metres repeat every 2 and 4 beats; triple metres repeat every 3 and
+/// 6. This is the duple/triple cue from Uhle and Herre's time-signature work
+/// and the Eurasian downbeat paper: r(2)+r(4) versus r(3)+r(6).
+fn beat_accent_periodicity(
+    audio: &Audio,
+    bpm: f32,
+    beat_phase: f32,
+    beat_count: usize,
+) -> Option<(f32, f32)> {
+    let (onset, frame_rate) = onset_envelope(audio, 1)?;
+    if beat_count < 4 || onset.is_empty() || frame_rate <= 0.0 {
+        return None;
+    }
+    let period = 60.0 / bpm;
+    let first_beat = ((0.0 - beat_phase) / period).floor() as i64;
+    let mut accents = Vec::with_capacity(beat_count);
+    let reach = (0.05 * frame_rate).max(1.0) as i64;
+    for slot in 0..beat_count {
+        let time = beat_phase + (first_beat + slot as i64) as f32 * period;
+        let center = (time * frame_rate).round() as i64;
+        let low = (center - reach).max(0) as usize;
+        let high = ((center + reach).max(0) as usize).min(onset.len() - 1);
+        let accent = if low <= high {
+            onset[low..=high].iter().copied().fold(0.0f32, f32::max)
+        } else {
+            0.0
+        };
+        accents.push(accent);
+    }
+    let mean = accents.iter().sum::<f32>() / accents.len() as f32;
+    let variance = accents
+        .iter()
+        .map(|value| (value - mean) * (value - mean))
+        .sum::<f32>()
+        / accents.len() as f32;
+    if variance <= 0.0 {
+        return Some((0.0, 0.0));
+    }
+    let autocorrelation = |lag: usize| -> f32 {
+        if lag >= accents.len() {
+            return 0.0;
+        }
+        (lag..accents.len())
+            .map(|i| (accents[i] - mean) * (accents[i - lag] - mean))
+            .sum::<f32>()
+            / ((accents.len() - lag) as f32 * variance)
+    };
+    let duple = autocorrelation(2) + autocorrelation(4);
+    let triple = autocorrelation(3) + autocorrelation(6);
+    Some((duple, triple))
+}
+
+/// Estimate the downbeat from harmonic self-similarity, assuming 4/4.
+///
+/// [`detect_beat_phase`] only says where *a* beat is: which one starts the bar
+/// is a different question, and guessing wrong puts every chord change a beat
+/// or two off the barline. For each of the four possible bar offsets this
+/// compares the chroma averaged over a bar with the bar four beats later. A
+/// song loops on the bar, so the offset whose bars agree best is the downbeat.
+///
+/// Returns the first downbeat at or after the start of the audio, in seconds,
+/// or `None` when there is not enough music to compare two bars (the caller
+/// should then keep the plain beat phase).
+///
+/// This is a harmonic cue, not a drum cue: a track whose chords repeat every
+/// bar is placed reliably, while a through-composed piece may not agree at any
+/// offset and simply keeps the first candidate.
+pub fn detect_downbeat(chroma: &Chroma, bpm: f32, beat_phase: f32) -> Option<f32> {
+    let harmony = beat_harmony(chroma, bpm, beat_phase)?;
+    if harmony.beats.len() < BEATS_PER_BAR * 2 {
+        return None;
+    }
+    let (offset, _) = harmonic_meter_score(&harmony, BEATS_PER_BAR)?;
+    let period = 60.0 / bpm;
+    Some(downbeat_phase(
+        beat_phase,
+        period,
+        harmony.first_beat,
+        offset,
+        BEATS_PER_BAR,
+    ))
+}
+
+/// Detect the metre (3/4 or 4/4) and its downbeat.
+///
+/// Harmonic bar similarity and bar-line novelty separate a repeating bar from
+/// a different bar length; beat-level onset accents break the near-ties (a
+/// waltz accent repeats every three beats, a pop backbeat every two or four).
+/// Returns the beats per bar and the first downbeat in seconds.
+pub fn detect_meter_and_downbeat(
+    audio: &Audio,
+    chroma: &Chroma,
+    bpm: f32,
+    beat_phase: f32,
+) -> Option<(usize, f32)> {
+    let harmony = beat_harmony(chroma, bpm, beat_phase)?;
+    let accents = beat_accent_periodicity(audio, bpm, beat_phase, harmony.beats.len());
+    let period = 60.0 / bpm;
+    let mut best: Option<(usize, f32, usize)> = None;
+    for meter in METER_CANDIDATES {
+        // A song needs two bars before the bar comparison is meaningful.
+        if harmony.beats.len() < meter * 2 {
+            continue;
+        }
+        let Some((offset, base)) = harmonic_meter_score(&harmony, meter) else {
+            continue;
+        };
+        let accent = accents.map_or(0.0, |(duple, triple)| {
+            let periodic = if meter == 4 { duple } else { triple };
+            0.15 * periodic.clamp(-1.0, 1.0)
+        });
+        let score = base + accent;
+        // METER_CANDIDATES is ordered 4, 3, so an exact tie keeps 4/4.
+        if best.is_none_or(|(_, best_score, _)| score > best_score + 1.0e-4) {
+            best = Some((meter, score, offset));
+        }
+    }
+    let (meter, _, offset) = best?;
+    Some((
+        meter,
+        downbeat_phase(
+            beat_phase,
+            period,
+            harmony.first_beat,
+            offset,
+            meter,
+        ),
+    ))
 }

@@ -371,6 +371,7 @@ mod tests {
             key: Some("D".into()),
             bpm: Some(104.0),
             beat_phase: Some(0.25),
+            time_signature: Some("4/4".into()),
             complexity: chordai_core::analysis::ChordComplexity::Precise,
             revision: chordai_core::theory::ANALYSIS_REVISION,
             transpose: 0,
@@ -503,6 +504,7 @@ mod tests {
 
         // The import overlay, which spans the download and the analysis.
         app.import = Some(crate::app::ImportFlow {
+            target: crate::app::ImportTarget::Chords,
             video_id: "preview0".to_string(),
             title: "Slow Dancing In A Burning Room (Live in L.A.)".to_string(),
             received: 9_400_000,
@@ -659,6 +661,55 @@ mod tests {
             std::fs::write(stems.join(format!("{name}.wav")), b"RIFF").expect("stem");
         }
         app.screen = Screen::Stems;
+        app.stems_home = true;
+        app.stems_query.clear();
+        preview.capture(&mut app, phone, &directory.join("stems-home.ppm"));
+        preview.capture(
+            &mut app,
+            Vec2::new(320.0, 640.0),
+            &directory.join("stems-home-small.ppm"),
+        );
+        app.stems_query = "slow".to_string();
+        app.stems_search.freeze(
+            "slow",
+            [
+                ("Slow Dancing In A Burning Room (Live in L.A.)", "codyates2181", "6:13"),
+                ("Slow Sunday Morning — guitar cover", "Nina Plays", "3:42"),
+                ("How to play slow blues on guitar", "Blues Lab", "12:08"),
+            ]
+            .into_iter()
+            .enumerate()
+            .map(|(index, (title, author, duration))| {
+                chordai_core::source::YoutubeResult {
+                    video_id: format!("preview{index}"),
+                    title: title.to_string(),
+                    author: author.to_string(),
+                    duration: Some(duration.to_string()),
+                    thumbnail_url: None,
+                }
+            })
+            .collect(),
+        );
+        preview.capture(&mut app, phone, &directory.join("stems-search.ppm"));
+        preview.capture(
+            &mut app,
+            Vec2::new(320.0, 640.0),
+            &directory.join("stems-search-small.ppm"),
+        );
+        app.import = Some(crate::app::ImportFlow {
+            target: crate::app::ImportTarget::Stems,
+            video_id: "preview0".to_string(),
+            title: "Slow Dancing In A Burning Room (Live in L.A.)".to_string(),
+            received: 3_200_000,
+            total: Some(8_000_000),
+            phase: crate::app::ImportPhase::Downloading,
+            phase_at: Instant::now(),
+            error: None,
+        });
+        preview.capture(&mut app, phone, &directory.join("stems-import.ppm"));
+        app.import = None;
+        app.stems_search.unfreeze();
+        app.stems_query.clear();
         app.select_stems_song(&stems_plain_id);
         app.stems_flow = None;
         app.export_flow = None;

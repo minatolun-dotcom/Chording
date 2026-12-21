@@ -219,7 +219,11 @@ pub struct ChordSegment {
 /// 16: the beat phase is checked against harmonic changes, so loud off-beat
 ///     attacks cannot pull the chord grid half a beat off the bar line, and
 ///     each chord boundary snaps to the nearby harmonic change.
-pub const ANALYSIS_REVISION: u32 = 16;
+/// 17: the tempo search admits fast 3/4 beats and promotes a slow pulse to
+///     the beat when the beat carries attacks; the metre (3/4 or 4/4) is
+///     detected and placed on its downbeat; quiet leading/trailing regions
+///     become no-chord N segments.
+pub const ANALYSIS_REVISION: u32 = 17;
 
 /// The complete result of analysing one audio file.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -232,6 +236,10 @@ pub struct Analysis {
     /// bar could not be found.
     #[serde(default)]
     pub beat_phase: Option<f32>,
+    /// Detected metre as "4/4" or "3/4". None means the audio was too short
+    /// to compare bars; the UI and decoder then assume 4/4.
+    #[serde(default)]
+    pub time_signature: Option<String>,
     /// Chord vocabulary used for this analysis, so a changed setting can
     /// trigger a re-analysis when the song is opened again.
     #[serde(default)]
@@ -258,6 +266,18 @@ pub struct Analysis {
     #[serde(default)]
     pub trim_start: f32,
     pub duration: f32,
+}
+
+impl Analysis {
+    /// Beats in a bar, from the detected time signature (4 when absent).
+    pub fn beats_per_bar(&self) -> usize {
+        self.time_signature
+            .as_deref()
+            .and_then(|label| label.split('/').next())
+            .and_then(|beats| beats.parse::<usize>().ok())
+            .filter(|beats| (2..=8).contains(beats))
+            .unwrap_or(4)
+    }
 }
 
 #[cfg(test)]

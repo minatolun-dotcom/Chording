@@ -98,6 +98,7 @@ fn duplicate_import_and_delete() {
         key: Some("C".into()),
         bpm: Some(120.0),
         beat_phase: Some(0.0),
+        time_signature: None,
         complexity: chordai_core::analysis::ChordComplexity::Precise,
         revision: chordai_core::theory::ANALYSIS_REVISION,
         transpose: 0,

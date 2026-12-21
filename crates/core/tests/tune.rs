@@ -395,9 +395,13 @@ fn one_chord_per_bar_survives_the_mix() {
         ("C", 4),
     ];
     let analysis = analyze(&mix(&folk, 100.0));
+    // The mix carries one second of silence after the last chord; that is an
+    // explicit no-chord tail, not part of the progression.
+    assert_eq!(analysis.segments.last().map(|s| s.chord.as_str()), Some("N"));
     let chords: Vec<&str> = analysis
         .segments
         .iter()
+        .filter(|segment| segment.chord != "N")
         .map(|segment| segment.chord.as_str())
         .collect();
     assert_eq!(chords, ["C", "G", "Am", "F", "C", "G", "F", "C"]);
@@ -447,6 +451,7 @@ fn half_bar_changes_survive_the_mix() {
     let chords: Vec<&str> = analysis
         .segments
         .iter()
+        .filter(|segment| segment.chord != "N")
         .map(|segment| segment.chord.as_str())
         .collect();
     assert_eq!(
@@ -457,9 +462,13 @@ fn half_bar_changes_survive_the_mix() {
     assert_eq!(chords[0], "C");
     assert_eq!(chords[3], "Am");
     assert!(chords.iter().any(|chord| chord.starts_with('D')));
-    // Nothing may be shorter than the half-bar floor.
+    // Nothing in the progression may be shorter than the half-bar floor.
     let beat = 60.0 / analysis.bpm.expect("tempo");
-    for segment in &analysis.segments {
+    for segment in analysis
+        .segments
+        .iter()
+        .filter(|segment| segment.chord != "N")
+    {
         assert!(
             segment.end - segment.start >= beat * 1.5,
             "{:?} is shorter than half a bar",

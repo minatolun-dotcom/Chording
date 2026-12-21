@@ -301,6 +301,9 @@ fn hero(ui: &mut egui::Ui, analysis: &Analysis, cursor: Option<f32>) {
         .map(|bpm| format!("{bpm:.0} BPM"))
         .unwrap_or_else(|| "—".to_string());
     items.push((String::new(), bpm));
+    if let Some(signature) = analysis.time_signature.as_deref() {
+        items.push((String::new(), signature.to_string()));
+    }
     let capo = if analysis.capo == 0 {
         "Off".to_string()
     } else {
@@ -309,17 +312,19 @@ fn hero(ui: &mut egui::Ui, analysis: &Analysis, cursor: Option<f32>) {
     items.push(("Capo".to_string(), capo));
     paint_meta_line(painter, Pos2::new(center_x, rect.top() + 142.0), &items);
 
-    // Four beat dots: the active one lights up and hands over smoothly.
+    // One beat dot per bar: 4 in 4/4, 3 in 3/4. The active one lights up and
+    // hands over smoothly.
     let active = cursor.and_then(|time| active_beat_at(analysis, time));
+    let beats_per_bar = analysis.beats_per_bar();
     let gap = 14.0;
-    let start_x = center_x - gap * 1.5;
+    let start_x = center_x - gap * (beats_per_bar.saturating_sub(1)) as f32 * 0.5;
     let dots_y = rect.top() + 168.0;
-    for dot in 0..4 {
+    for dot in 0..beats_per_bar {
         let weight = active.map_or(0.0, |(index, progress)| {
-            let current = index.rem_euclid(4);
+            let current = index.rem_euclid(beats_per_bar as i64) as usize;
             if dot == current {
                 1.0 - smoothstep(0.88, 1.0, progress)
-            } else if dot == (current + 1).rem_euclid(4) {
+            } else if dot == (current + 1) % beats_per_bar {
                 smoothstep(0.88, 1.0, progress)
             } else {
                 0.0
@@ -455,6 +460,11 @@ fn display_shift(analysis: &Analysis) -> i32 {
 }
 
 fn shown_chord(analysis: &Analysis, chord: &str) -> String {
+    // Detector labels use N for no chord (the quiet intro/outro). Show the
+    // same em dash the empty hero uses, and transpose leaves it alone.
+    if chord == "N" {
+        return "—".to_string();
+    }
     transpose_chord(chord, display_shift(analysis))
 }
 
@@ -943,7 +953,6 @@ fn timeline_canvas(
     let min_offset = -half;
     let max_offset = (duration - half).max(min_offset);
     let mut cursor_time = cursor.unwrap_or(0.0).clamp(0.0, duration);
-    let first_frame = state.offset.is_none();
     let target = (cursor_time - half).clamp(min_offset, max_offset);
     let mut offset = state.offset.unwrap_or(target);
     if response.dragged() {
@@ -992,12 +1001,11 @@ fn timeline_canvas(
             }
         }
         ui.ctx().request_repaint();
-    } else if *state.follow && !first_frame {
-        let dt = ui.ctx().input(|input| input.stable_dt).min(0.1);
-        offset += (target - offset) * (1.0 - (-dt * 14.0).exp());
-        if (offset - target).abs() > 0.001 {
-            ui.ctx().request_repaint();
-        }
+    } else if *state.follow {
+        // The audio clock already moves smoothly, so put the song exactly under
+        // the needle each frame. Easing the camera on top of the clock only
+        // adds lag and makes the scroll speed uneven.
+        offset = target;
     }
     offset = offset.clamp(min_offset, max_offset);
     *state.offset = Some(offset);
@@ -1443,6 +1451,16 @@ mod tests {
         // move with the transpose, then back down with the capo.
         analysis.transpose = 5;
         assert_eq!(shown_chord(&analysis, "C"), "D#");
+        // No-chord segments show an em dash and never get transposed.
+        assert_eq!(shown_chord(&analysis, "N"), "—");
+    }
+
+    #[test]
+    fn the_beat_dots_follow_the_time_signature() {
+        let mut analysis = Analysis::default();
+        assert_eq!(analysis.beats_per_bar(), 4);
+        analysis.time_signature = Some("3/4".into());
+        assert_eq!(analysis.beats_per_bar(), 3);
     }
 
     #[test]

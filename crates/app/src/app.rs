@@ -15,7 +15,7 @@ use winit::platform::android::activity::AndroidApp;
 
 use crate::android::Insets;
 use crate::player::Player;
-use crate::stems::{StemsEvent, StemsPhase};
+use crate::stems::{StemsEvent, StemsPhase, StemsQuality};
 use crate::ui;
 use crate::ui::theme;
 
@@ -41,7 +41,16 @@ pub(crate) enum ImportPhase {
     Failed,
 }
 
+/// Which tab a download belongs to. Chords analyses the track after the
+/// download; Stems only adds it to the split list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ImportTarget {
+    Chords,
+    Stems,
+}
+
 pub(crate) struct ImportFlow {
+    pub(crate) target: ImportTarget,
     pub(crate) video_id: String,
     pub(crate) title: String,
     pub(crate) received: u64,
@@ -61,7 +70,14 @@ impl ImportFlow {
     pub(crate) fn progress(&self) -> f32 {
         match self.phase {
             ImportPhase::Downloading => match self.total.filter(|total| *total > 0) {
-                Some(total) => 0.8 * (self.received as f32 / total as f32).clamp(0.0, 1.0),
+                Some(total) => {
+                    let complete = if self.target == ImportTarget::Stems {
+                        1.0
+                    } else {
+                        0.8
+                    };
+                    complete * (self.received as f32 / total as f32).clamp(0.0, 1.0)
+                }
                 // The stream URL is still resolving, so nothing honest can be
                 // shown yet: creep a little rather than sit dead on zero.
                 None => (self.phase_at.elapsed().as_secs_f32() * 0.02).min(0.15),
@@ -125,6 +141,7 @@ pub(crate) enum Job {
     },
     Download {
         inbox: PathBuf,
+        target: ImportTarget,
         rx: Receiver<DownloadEvent>,
     },
     Stems {
@@ -151,6 +168,13 @@ pub struct ChordaiApp {
     pub(crate) song_query: String,
     /// Debounced YouTube results for `song_query`.
     pub(crate) search: crate::search::Search,
+    /// Stems home search, kept separate from the Chords search.
+    pub(crate) stems_query: String,
+    /// Debounced YouTube results for `stems_query`.
+    pub(crate) stems_search: crate::search::Search,
+    /// True while the Stems tab shows its search/upload home instead of a
+    /// selected song's split controls.
+    pub(crate) stems_home: bool,
     /// The song being brought in right now, drawn as one overlay above the
     /// search results across both its download and its analysis.
     pub(crate) import: Option<ImportFlow>,
@@ -209,10 +233,16 @@ pub struct ChordaiApp {
     pub(crate) stems_song: Option<String>,
     /// True when `stems_song` has all six stem files.
     pub(crate) stems_ready: bool,
+    /// True when those files come from the two-track Karaoke model.
+    pub(crate) stems_karaoke: bool,
     /// Playback length of the separated stems, in seconds.
     pub(crate) stems_duration: f32,
     /// Mix settings for `stems_song`, in engine order.
     pub(crate) stem_mix: StemMix,
+    /// Quality chosen for the next separation.
+    pub(crate) stems_quality: StemsQuality,
+    /// Last Standard/High choice for the 6-stem mode.
+    pub(crate) stems_six_quality: StemsQuality,
     /// True while the song picker list is open on the Stems page.
     pub(crate) stems_picker_open: bool,
     /// True while the remove-stems confirmation is open.
@@ -348,6 +378,9 @@ impl ChordaiApp {
             url_input: String::new(),
             song_query: String::new(),
             search: crate::search::Search::new(),
+            stems_query: String::new(),
+            stems_search: crate::search::Search::new(),
+            stems_home: true,
             import: None,
             link_open: false,
             editing_segment: None,
@@ -378,8 +411,11 @@ impl ChordaiApp {
             stems_cancel: None,
             stems_song: None,
             stems_ready: false,
+            stems_karaoke: false,
             stems_duration: 0.0,
             stem_mix: StemMix::default(),
+            stems_quality: StemsQuality::default(),
+            stems_six_quality: StemsQuality::High,
             stems_picker_open: false,
             confirm_remove_stems: false,
             stems_scrub: false,
@@ -439,14 +475,20 @@ impl ChordaiApp {
 
     /// Report an import that cannot finish. The overlay keeps the reason on
     /// screen until it is dismissed.
-    fn fail_import(&mut self, message: String) {
+    fn fail_import(&mut self, target: ImportTarget, message: String) {
         self.set_status(message.clone());
         if let Some(flow) = self.import.as_mut() {
             flow.phase = ImportPhase::Failed;
             flow.phase_at = Instant::now();
             flow.error = Some(message);
         }
-        self.screen = Screen::Library;
+        match target {
+            ImportTarget::Chords => self.screen = Screen::Library,
+            ImportTarget::Stems => {
+                self.screen = Screen::Stems;
+                self.stems_home = true;
+            }
+        }
     }
 
     /// The song the current page plays: the Stems page song or the song page
@@ -497,13 +539,20 @@ impl ChordaiApp {
             self.set_status("That song is no longer in the library.");
             return;
         };
-        let Some(path) = self
-            .library
-            .as_ref()
-            .and_then(|library| library.entry(&id))
-            .map(|entry| self.root.join(&entry.audio_file))
-        else {
-            self.set_status("That song is no longer in the library.");
+        // The Stems page works on its own list, so look the song up there when
+        // stems are playing. Looking in the Chords library always failed and
+        // left the play button silent.
+        let path = if stems {
+            self.stems_audio_path_for(&id)
+        } else {
+            self.audio_path_for(&id)
+        };
+        let Some(path) = path else {
+            self.set_status(if stems {
+                "That song is no longer in the Stems list."
+            } else {
+                "That song is no longer in the library."
+            });
             return;
         };
         let from = self.cursor_time.unwrap_or(0.0);
@@ -600,7 +649,14 @@ impl ChordaiApp {
             error: None,
         });
         self.stems_cancel = Some(cancel.clone());
-        crate::stems::start(self.root.clone(), id.clone(), path, sender, cancel);
+        crate::stems::start(
+            self.root.clone(),
+            id.clone(),
+            path,
+            sender,
+            self.stems_quality,
+            cancel,
+        );
         self.jobs.push(Job::Stems { id, rx: receiver });
         self.set_status("Separating stems…");
     }
@@ -664,6 +720,7 @@ impl ChordaiApp {
             None => {
                 self.stems_song = None;
                 self.stems_ready = false;
+                self.stems_karaoke = false;
                 self.stems_duration = 0.0;
                 self.stem_mix = StemMix::default();
                 self.export_flow = None;
@@ -671,8 +728,19 @@ impl ChordaiApp {
         }
     }
 
-    /// Make a song the Stems page song and load its saved mix.
+    /// Leave the selected song and return to the Stems search/upload home.
+    pub(crate) fn stems_go_home(&mut self) {
+        self.stop_playback();
+        self.stems_home = true;
+        self.stems_picker_open = false;
+        self.confirm_remove_stems = false;
+        self.cursor_time = None;
+    }
+
+    /// Make a song the Stems page song and load its saved mix. Selecting a
+    /// song always opens its split controls, leaving the Stems home page.
     pub(crate) fn select_stems_song(&mut self, id: &str) {
+        self.stems_home = false;
         if self.stems_song.as_deref() == Some(id) {
             self.stems_picker_open = false;
             return;
@@ -698,6 +766,7 @@ impl ChordaiApp {
         match crate::stems::remove_stems(&self.root, &id) {
             Ok(()) => {
                 self.stems_ready = false;
+                self.stems_karaoke = false;
                 self.stems_duration = 0.0;
                 self.stem_mix = StemMix::default();
                 self.confirm_remove_stems = false;
@@ -771,6 +840,7 @@ impl ChordaiApp {
         let dir = crate::stems::stems_dir(&self.root, id);
         let ready = chordai_core::stems::stems_ready(&dir);
         self.stems_ready = ready;
+        self.stems_karaoke = ready && chordai_core::stems::is_karaoke(&dir);
         self.stem_mix = if ready {
             chordai_core::stems::load_mix(&dir)
         } else {
@@ -1034,7 +1104,11 @@ impl ChordaiApp {
         let has_analysis = self.analysis.is_some();
         if let Some(path) = audio_path {
             if has_analysis {
-                self.spawn_waveform(path);
+                if let Some(waveform) = load_waveform_cache(&self.root, id) {
+                    self.waveform = waveform;
+                } else {
+                    self.spawn_waveform(id, path);
+                }
             } else {
                 self.set_status("Analysing on this device…");
                 self.start_analysis(id, path);
@@ -1048,10 +1122,16 @@ impl ChordaiApp {
             .any(|job| matches!(job, Job::Waveform { .. }))
     }
 
-    pub(crate) fn spawn_waveform(&mut self, path: PathBuf) {
+    pub(crate) fn spawn_waveform(&mut self, id: &str, path: PathBuf) {
         let (sender, receiver) = mpsc::channel();
+        let root = self.root.clone();
+        let id = id.to_string();
         std::thread::spawn(move || {
-            let _ = sender.send(waveform_preview(&path));
+            let waveform = waveform_preview(&path);
+            if !waveform.is_empty() {
+                save_waveform_cache(&root, &id, &waveform);
+            }
+            let _ = sender.send(waveform);
         });
         self.jobs.push(Job::Waveform { rx: receiver });
     }
@@ -1087,7 +1167,13 @@ impl ChordaiApp {
         self.jobs.push(Job::Analyse { id, rx: receiver });
     }
 
-    pub(crate) fn start_download(&mut self, url: String, destination: PathBuf, inbox: PathBuf) {
+    pub(crate) fn start_download(
+        &mut self,
+        url: String,
+        destination: PathBuf,
+        inbox: PathBuf,
+        target: ImportTarget,
+    ) {
         let (sender, receiver) = mpsc::channel();
         std::thread::spawn(move || {
             // One update per read would flood the UI thread; a few per second
@@ -1109,6 +1195,7 @@ impl ChordaiApp {
         });
         self.jobs.push(Job::Download {
             inbox,
+            target,
             rx: receiver,
         });
     }
@@ -1120,6 +1207,7 @@ impl ChordaiApp {
             match job {
                 Job::Analyse { id, rx } => match rx.try_recv() {
                     Ok(Ok((analysis, waveform))) => {
+                        save_waveform_cache(&self.root, &id, &waveform);
                         let selected = self.selected_id.as_deref() == Some(id.as_str());
                         // An imported song finishes its journey here: the
                         // overlay closes and the finished song opens itself.
@@ -1180,52 +1268,115 @@ impl ChordaiApp {
                     Err(TryRecvError::Empty) => pending.push(Job::Waveform { rx }),
                     Err(TryRecvError::Disconnected) => {}
                 },
-                Job::Download { inbox, rx } => match rx.try_recv() {
+                Job::Download { inbox, target, rx } => match rx.try_recv() {
                     Ok(DownloadEvent::Progress { received, total }) => {
-                        if let Some(flow) = self.import.as_mut() {
+                        if let Some(flow) = self.import.as_mut()
+                            && flow.target == target
+                        {
                             flow.received = received;
                             flow.total = total;
                         }
-                        pending.push(Job::Download { inbox, rx });
+                        pending.push(Job::Download { inbox, target, rx });
                     }
-                    Ok(DownloadEvent::Done(Ok(()))) => {
-                        let before = self.entry_ids();
-                        let result = self
-                            .library
-                            .as_mut()
-                            .map(|library| library.scan_inbox(&inbox));
-                        match result {
-                            Some(Ok(imported)) if imported > 0 => {
-                                self.url_input.clear();
-                                self.set_status(format!(
-                                    "Downloaded and imported {imported} file(s)."
-                                ));
-                                if self.import.is_some() {
-                                    // The overlay stays up and the bar carries
-                                    // straight on into the analysis.
-                                    if let Some(flow) = self.import.as_mut() {
-                                        flow.phase = ImportPhase::Analysing;
-                                        flow.phase_at = Instant::now();
-                                        flow.received = flow.total.unwrap_or(flow.received);
+                    Ok(DownloadEvent::Done(Ok(()))) => match target {
+                        ImportTarget::Chords => {
+                            let before = self.entry_ids();
+                            let result = self
+                                .library
+                                .as_mut()
+                                .map(|library| library.scan_inbox(&inbox));
+                            match result {
+                                Some(Ok(imported)) if imported > 0 => {
+                                    self.url_input.clear();
+                                    self.set_status(format!(
+                                        "Downloaded and imported {imported} file(s)."
+                                    ));
+                                    if self
+                                        .import
+                                        .as_ref()
+                                        .is_some_and(|flow| flow.target == ImportTarget::Chords)
+                                    {
+                                        // The overlay stays up and the bar carries
+                                        // straight on into the analysis.
+                                        if let Some(flow) = self.import.as_mut() {
+                                            flow.phase = ImportPhase::Analysing;
+                                            flow.phase_at = Instant::now();
+                                            flow.received = flow.total.unwrap_or(flow.received);
+                                        }
+                                        self.prepare_import(&before);
+                                    } else {
+                                        self.open_newest_import(&before);
                                     }
-                                    self.prepare_import(&before);
-                                } else {
-                                    self.open_newest_import(&before);
                                 }
+                                Some(Ok(_)) => self.fail_import(
+                                    ImportTarget::Chords,
+                                    "The file was downloaded but could not be imported."
+                                        .to_string(),
+                                ),
+                                Some(Err(err)) => self.fail_import(
+                                    ImportTarget::Chords,
+                                    format!("Import failed: {err}"),
+                                ),
+                                None => self.fail_import(
+                                    ImportTarget::Chords,
+                                    "Library is not available.".to_string(),
+                                ),
                             }
-                            Some(Ok(_)) => self.fail_import(
-                                "The file was downloaded but could not be imported.".to_string(),
-                            ),
-                            Some(Err(err)) => self.fail_import(format!("Import failed: {err}")),
-                            None => self.fail_import("Library is not available.".to_string()),
                         }
-                    }
+                        ImportTarget::Stems => {
+                            let before: Vec<String> = self
+                                .stems_library
+                                .as_ref()
+                                .map(|library| {
+                                    library
+                                        .entries()
+                                        .iter()
+                                        .map(|entry| entry.id.clone())
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            let result = self
+                                .stems_library
+                                .as_mut()
+                                .map(|library| library.scan_inbox(&inbox));
+                            match result {
+                                Some(Ok(imported)) if imported > 0 => {
+                                    self.stems_query.clear();
+                                    self.set_status(format!(
+                                        "Downloaded {imported} song(s) for Stems."
+                                    ));
+                                    self.import = None;
+                                    self.screen = Screen::Stems;
+                                    if let Some(id) =
+                                        newest_import(self.stems_library.as_ref(), &before)
+                                    {
+                                        self.select_stems_song(&id);
+                                    }
+                                }
+                                Some(Ok(_)) => self.fail_import(
+                                    ImportTarget::Stems,
+                                    "The file was downloaded but could not be imported."
+                                        .to_string(),
+                                ),
+                                Some(Err(err)) => self.fail_import(
+                                    ImportTarget::Stems,
+                                    format!("Import failed: {err}"),
+                                ),
+                                None => self.fail_import(
+                                    ImportTarget::Stems,
+                                    "Stems library is not available.".to_string(),
+                                ),
+                            }
+                        }
+                    },
                     Ok(DownloadEvent::Done(Err(err))) => {
-                        self.fail_import(format!("Download failed: {err}"));
+                        self.fail_import(target, format!("Download failed: {err}"));
                     }
-                    Err(TryRecvError::Empty) => pending.push(Job::Download { inbox, rx }),
+                    Err(TryRecvError::Empty) => {
+                        pending.push(Job::Download { inbox, target, rx })
+                    }
                     Err(TryRecvError::Disconnected) => {
-                        self.fail_import("Download stopped unexpectedly.".to_string());
+                        self.fail_import(target, "Download stopped unexpectedly.".to_string());
                     }
                 },
                 Job::Stems { id, rx } => match rx.try_recv() {
@@ -1480,6 +1631,7 @@ impl ChordaiApp {
         let result = self.library.as_mut().map(|library| library.remove(id));
         match result {
             Some(Ok(())) => {
+                let _ = std::fs::remove_file(waveform_cache_path(&self.root, id));
                 if self.selected_id.as_deref() == Some(id) {
                     self.stop_playback();
                     self.selected_id = None;
@@ -1608,6 +1760,8 @@ impl ChordaiApp {
                     self.editing_segment = None;
                     self.edit_text.clear();
                     self.edit_error = None;
+                } else if self.screen == Screen::Stems && !self.stems_home {
+                    self.stems_go_home();
                 } else {
                     self.go_back();
                 }
@@ -1656,9 +1810,12 @@ impl ChordaiApp {
             self.stop_playback();
         }
         // egui only redraws on input, so a playing song has to ask for frames
-        // of its own or the playhead and the timeline sit still.
+        // of its own or the playhead and the timeline sit still. Request the
+        // next frame at once and let the GL swap wait for vsync: a 16 ms timer
+        // can fire just after a vsync and turn one missed frame into a visible
+        // hitch in the scrolling timeline.
         if self.player.is_playing() {
-            ui.ctx().request_repaint_after(Duration::from_millis(16));
+            ui.ctx().request_repaint();
         } else if self.is_busy()
             || self.waveform_pending()
             || self.stems_working()
@@ -1748,6 +1905,17 @@ impl ChordaiApp {
                 // list is bounded to the space that is left.
                 if self.screen == Screen::Library {
                     theme::centered(ui, |ui| ui::library::show(self, ui));
+                    return;
+                }
+                // The Stems home is a fixed page like the Chords home: search
+                // and upload stay put while results scroll under them.
+                if self.screen == Screen::Stems {
+                    if self.stems_home {
+                        theme::centered(ui, |ui| ui::stems::home(self, ui));
+                    } else {
+                        ui.spacing_mut().scroll.kinetic.rubber_band = false;
+                        theme::centered(ui, |ui| ui::stems::show(self, ui));
+                    }
                     return;
                 }
                 // The tuner is one fixed page that fills the screen between
@@ -2026,6 +2194,49 @@ pub(crate) fn newest_import(library: Option<&Library>, before: &[String]) -> Opt
         .map(|entry| entry.id.clone())
 }
 
+/// Saved waveform for one analysed song. Decoding the whole file again every
+/// time a song opens took CPU away from playback, so the preview is cached
+/// beside the library as a small raw f32 file.
+fn waveform_cache_path(root: &Path, id: &str) -> PathBuf {
+    root.join("waveforms").join(format!("{id}.v1.wave"))
+}
+
+pub(crate) fn load_waveform_cache(root: &Path, id: &str) -> Option<Vec<f32>> {
+    let bytes = std::fs::read(waveform_cache_path(root, id)).ok()?;
+    if bytes.is_empty() || bytes.len() % 4 != 0 {
+        return None;
+    }
+    let waveform: Vec<f32> = bytes
+        .chunks_exact(4)
+        .map(|chunk| f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
+        .collect();
+    waveform
+        .iter()
+        .all(|value| value.is_finite())
+        .then_some(waveform)
+}
+
+fn save_waveform_cache(root: &Path, id: &str, waveform: &[f32]) {
+    if waveform.is_empty() || waveform.iter().any(|value| !value.is_finite()) {
+        return;
+    }
+    let path = waveform_cache_path(root, id);
+    let Some(parent) = path.parent() else {
+        return;
+    };
+    if std::fs::create_dir_all(parent).is_err() {
+        return;
+    }
+    let mut bytes = Vec::with_capacity(waveform.len() * 4);
+    for value in waveform {
+        bytes.extend_from_slice(&value.to_le_bytes());
+    }
+    let temporary = path.with_extension("wave.tmp");
+    if std::fs::write(&temporary, &bytes).is_ok() {
+        let _ = std::fs::rename(&temporary, &path);
+    }
+}
+
 pub(crate) fn waveform_preview(path: &Path) -> Vec<f32> {
     match chordai_core::audio::decode_trimmed(path) {
         Ok((audio, _)) => waveform_from_samples(&audio.samples),
@@ -2088,9 +2299,25 @@ mod tests {
     }
 
     #[test]
+    fn waveform_cache_round_trips_and_rejects_damage() {
+        let root = std::env::temp_dir().join(format!(
+            "chordai-waveform-cache-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let waveform = vec![0.0, 0.25, 0.5, 0.75, 1.0];
+        save_waveform_cache(&root, "song-id", &waveform);
+        assert_eq!(load_waveform_cache(&root, "song-id"), Some(waveform));
+        let path = waveform_cache_path(&root, "song-id");
+        std::fs::write(&path, b"not a waveform").expect("damage the cache file");
+        assert_eq!(load_waveform_cache(&root, "song-id"), None);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn import_progress_spans_the_download_and_the_analysis() {
         let now = Instant::now();
         let mut flow = ImportFlow {
+            target: ImportTarget::Chords,
             video_id: "v".to_string(),
             title: "Song".to_string(),
             received: 5_000_000,
@@ -2263,6 +2490,7 @@ mod tests {
             key: Some("C".into()),
             bpm: Some(90.0),
             beat_phase: Some(0.0),
+            time_signature: None,
             complexity: ChordComplexity::Basic,
             revision: ANALYSIS_REVISION,
             transpose: 2,
@@ -2689,6 +2917,7 @@ mod tests {
             key: Some("C".into()),
             bpm: Some(98.0),
             beat_phase: Some(0.0),
+            time_signature: Some("4/4".into()),
             complexity: ChordComplexity::Precise,
             revision: ANALYSIS_REVISION,
             transpose: 0,

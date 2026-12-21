@@ -22,6 +22,27 @@ pub const MODEL_SHA256: &str = "d2a1745f0744721f6b8ca5bf469b67c651ea5ed1b52998ca
 /// Size of the weights in bytes.
 pub const MODEL_BYTES: u64 = 54_885_744;
 
+/// Two-stem Spleeter model used by the fast Karaoke mode (MIT, Deezer).
+/// ONNX files are pinned from sherpa-onnx's fp16 conversion.
+pub const KARAOKE_VOCALS_FILE: &str = "vocals.fp16.onnx";
+pub const KARAOKE_ACCOMPANIMENT_FILE: &str = "accompaniment.fp16.onnx";
+pub const KARAOKE_VOCALS_URL: &str = "https://huggingface.co/csukuangfj/sherpa-onnx-spleeter-2stems-fp16/resolve/93ba771920ade509f8cbd6825b1a90856c797e08/vocals.fp16.onnx";
+pub const KARAOKE_ACCOMPANIMENT_URL: &str = "https://huggingface.co/csukuangfj/sherpa-onnx-spleeter-2stems-fp16/resolve/93ba771920ade509f8cbd6825b1a90856c797e08/accompaniment.fp16.onnx";
+pub const KARAOKE_VOCALS_SHA256: &str = "24cef84aedcd1fe87c0b743ef3370ad34dc1fabf6c9014d6128a75a538c7b668";
+pub const KARAOKE_ACCOMPANIMENT_SHA256: &str = "d14cea55793cc531a5875f5f4da08207d1c5ab9292e8e0099a104eecb014fcc0";
+pub const KARAOKE_VOCALS_BYTES: u64 = 19_681_017;
+pub const KARAOKE_ACCOMPANIMENT_BYTES: u64 = 19_681_024;
+pub const KARAOKE_MODEL_BYTES: u64 = KARAOKE_VOCALS_BYTES + KARAOKE_ACCOMPANIMENT_BYTES;
+/// Empty file written beside karaoke stems so the UI knows they have 2 tracks.
+pub const KARAOKE_MARKER: &str = "karaoke";
+
+/// Paths of the two Spleeter ONNX files.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KaraokeModel {
+    pub vocals: PathBuf,
+    pub accompaniment: PathBuf,
+}
+
 /// SHA-256 of a file as lowercase hex.
 pub fn sha256_file(path: &Path) -> Result<String, String> {
     let mut file = File::open(path).map_err(|err| format!("Could not read the file: {err}"))?;
@@ -58,9 +79,66 @@ pub fn ensure_model_with(
     progress: &mut dyn FnMut(u64, Option<u64>),
     cancel: &AtomicBool,
 ) -> Result<PathBuf, String> {
+    ensure_model_file_with(
+        MODEL_FILE,
+        url,
+        models_dir,
+        expected_sha,
+        progress,
+        cancel,
+    )
+}
+
+/// Download and check both Spleeter ONNX files for Karaoke mode.
+pub fn ensure_karaoke_model(
+    models_dir: &Path,
+    progress: &mut dyn FnMut(u64, Option<u64>),
+    cancel: &AtomicBool,
+) -> Result<KaraokeModel, String> {
+    let dir = models_dir.join("spleeter-2stems-fp16");
+    let mut first_progress = |received: u64, _total: Option<u64>| {
+        progress(received.min(KARAOKE_VOCALS_BYTES), Some(KARAOKE_MODEL_BYTES));
+    };
+    let vocals = ensure_model_file_with(
+        KARAOKE_VOCALS_FILE,
+        KARAOKE_VOCALS_URL,
+        &dir,
+        KARAOKE_VOCALS_SHA256,
+        &mut first_progress,
+        cancel,
+    )?;
+    let mut second_progress = |received: u64, _total: Option<u64>| {
+        progress(
+            KARAOKE_VOCALS_BYTES + received.min(KARAOKE_ACCOMPANIMENT_BYTES),
+            Some(KARAOKE_MODEL_BYTES),
+        );
+    };
+    let accompaniment = ensure_model_file_with(
+        KARAOKE_ACCOMPANIMENT_FILE,
+        KARAOKE_ACCOMPANIMENT_URL,
+        &dir,
+        KARAOKE_ACCOMPANIMENT_SHA256,
+        &mut second_progress,
+        cancel,
+    )?;
+    Ok(KaraokeModel {
+        vocals,
+        accompaniment,
+    })
+}
+
+/// Download and check one model file in `models_dir`.
+pub fn ensure_model_file_with(
+    file_name: &str,
+    url: &str,
+    models_dir: &Path,
+    expected_sha: &str,
+    progress: &mut dyn FnMut(u64, Option<u64>),
+    cancel: &AtomicBool,
+) -> Result<PathBuf, String> {
     std::fs::create_dir_all(models_dir)
         .map_err(|err| format!("Could not create the models folder: {err}"))?;
-    let final_path = models_dir.join(MODEL_FILE);
+    let final_path = models_dir.join(file_name);
     if final_path.is_file() {
         if sha256_file(&final_path).ok().as_deref() == Some(expected_sha) {
             return Ok(final_path);
@@ -71,7 +149,7 @@ pub fn ensure_model_with(
         return Err("Cancelled".to_string());
     }
 
-    let part_path = models_dir.join(format!("{MODEL_FILE}.part"));
+    let part_path = models_dir.join(format!("{file_name}.part"));
     let client = reqwest::blocking::Client::builder()
         .build()
         .map_err(|err| format!("Could not start the model download: {err}"))?;
@@ -155,6 +233,17 @@ pub fn stems_ready(stems_dir: &Path) -> bool {
     STEM_NAMES
         .iter()
         .all(|name| stems_dir.join(format!("{name}.wav")).is_file())
+}
+
+/// True when the stems came from the two-stem Karaoke model.
+pub fn is_karaoke(stems_dir: &Path) -> bool {
+    stems_dir.join(KARAOKE_MARKER).is_file()
+}
+
+/// Mark a stems folder as a karaoke split (vocals and instrumental only).
+pub fn mark_karaoke(stems_dir: &Path) -> Result<(), String> {
+    std::fs::write(stems_dir.join(KARAOKE_MARKER), b"1")
+        .map_err(|err| format!("Could not save the karaoke marker: {err}"))
 }
 
 /// Read the saved mix, or defaults when there is none or it is unreadable.
@@ -245,6 +334,76 @@ fn write_pcm16_stereo(path: &Path, samples: &[i16]) -> Result<(), String> {
         bytes.extend_from_slice(&sample.to_le_bytes());
     }
     out.write_all(&bytes).map_err(|err| err.to_string())?;
+    out.flush().map_err(|err| err.to_string())
+}
+
+/// Write planar stereo float samples as a 16-bit stereo 44.1 kHz PCM WAV.
+pub fn write_stereo_wav_planar(
+    path: &Path,
+    left: &[f32],
+    right: &[f32],
+) -> Result<(), String> {
+    let frames = left.len().min(right.len());
+    let data_len = (frames * 4) as u32;
+    let file =
+        File::create(path).map_err(|err| format!("Could not write {}: {err}", path.display()))?;
+    let mut out = BufWriter::new(file);
+    let mut header = Vec::with_capacity(44);
+    header.extend_from_slice(b"RIFF");
+    header.extend_from_slice(&(36 + data_len).to_le_bytes());
+    header.extend_from_slice(b"WAVEfmt ");
+    header.extend_from_slice(&16u32.to_le_bytes());
+    header.extend_from_slice(&1u16.to_le_bytes());
+    header.extend_from_slice(&2u16.to_le_bytes());
+    header.extend_from_slice(&44_100u32.to_le_bytes());
+    header.extend_from_slice(&176_400u32.to_le_bytes());
+    header.extend_from_slice(&4u16.to_le_bytes());
+    header.extend_from_slice(&16u16.to_le_bytes());
+    header.extend_from_slice(b"data");
+    header.extend_from_slice(&data_len.to_le_bytes());
+    out.write_all(&header).map_err(|err| err.to_string())?;
+    let mut buffer = Vec::with_capacity(8192 * 4);
+    for start in (0..frames).step_by(8192) {
+        buffer.clear();
+        let end = (start + 8192).min(frames);
+        for index in start..end {
+            let l = (left[index].clamp(-1.0, 1.0) * 32767.0).round() as i16;
+            let r = (right[index].clamp(-1.0, 1.0) * 32767.0).round() as i16;
+            buffer.extend_from_slice(&l.to_le_bytes());
+            buffer.extend_from_slice(&r.to_le_bytes());
+        }
+        out.write_all(&buffer).map_err(|err| err.to_string())?;
+    }
+    out.flush().map_err(|err| err.to_string())
+}
+
+/// Write a silent 16-bit stereo 44.1 kHz PCM WAV with `frames` frames.
+pub fn write_silence_wav(path: &Path, frames: usize) -> Result<(), String> {
+    let data_len = (frames * 4) as u32;
+    let file =
+        File::create(path).map_err(|err| format!("Could not write {}: {err}", path.display()))?;
+    let mut out = BufWriter::new(file);
+    let mut header = Vec::with_capacity(44);
+    header.extend_from_slice(b"RIFF");
+    header.extend_from_slice(&(36 + data_len).to_le_bytes());
+    header.extend_from_slice(b"WAVEfmt ");
+    header.extend_from_slice(&16u32.to_le_bytes());
+    header.extend_from_slice(&1u16.to_le_bytes());
+    header.extend_from_slice(&2u16.to_le_bytes());
+    header.extend_from_slice(&44_100u32.to_le_bytes());
+    header.extend_from_slice(&176_400u32.to_le_bytes());
+    header.extend_from_slice(&4u16.to_le_bytes());
+    header.extend_from_slice(&16u16.to_le_bytes());
+    header.extend_from_slice(b"data");
+    header.extend_from_slice(&data_len.to_le_bytes());
+    out.write_all(&header).map_err(|err| err.to_string())?;
+    let zeros = vec![0u8; 64 * 1024];
+    let mut left_bytes = frames * 4;
+    while left_bytes > 0 {
+        let take = left_bytes.min(zeros.len());
+        out.write_all(&zeros[..take]).map_err(|err| err.to_string())?;
+        left_bytes -= take;
+    }
     out.flush().map_err(|err| err.to_string())
 }
 

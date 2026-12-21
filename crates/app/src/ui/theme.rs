@@ -1209,6 +1209,24 @@ pub fn text_field(ui: &mut Ui, text: &mut String, hint: &str, width: f32) -> Res
 /// so the file picker stays one tap without a separate button row. Returns the
 /// text response and the upload response.
 pub fn search_field(ui: &mut Ui, text: &mut String, width: f32) -> (Response, Response) {
+    search_field_with_id(
+        ui,
+        text,
+        width,
+        "song_search_text",
+        "Song, artist or YouTube link",
+    )
+}
+
+/// The same search pill with its own persistent id and hint, so the Stems home
+/// keeps its own focus and text separate from the Chords home.
+pub fn search_field_with_id(
+    ui: &mut Ui,
+    text: &mut String,
+    width: f32,
+    text_id: &str,
+    hint: &str,
+) -> (Response, Response) {
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 56.0), Sense::hover());
     let radius = CornerRadius::same(26);
     let id = ui.scope_id().with("search_field");
@@ -1247,9 +1265,9 @@ pub fn search_field(ui: &mut Ui, text: &mut String, width: f32) -> (Response, Re
         TextEdit::singleline(text)
             // A fixed id keeps focus, and so the soft keyboard, when the page
             // morphs from the landing lockup into search results.
-            .id(ui.make_persistent_id("song_search_text"))
+            .id(ui.make_persistent_id(text_id))
             .hint_text(
-                RichText::new("Song, artist or YouTube link")
+                RichText::new(hint)
                     .color(MUTED.gamma_multiply(0.9))
                     .font(regular(14.0)),
             )

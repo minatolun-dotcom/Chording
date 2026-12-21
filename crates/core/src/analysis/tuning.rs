@@ -57,7 +57,7 @@ impl Default for Tunables {
             confidence_threshold: 0.618581,
             foreign_chord_penalty: 0.39189738,
             quality_mismatch_penalty: 0.3717316,
-            mediant_penalty: 0.3174116,
+            mediant_penalty: 0.05,
             bass_root_bonus: 0.121222734,
             dominant_major_bonus: 0.0,
             relative_major_bass_ratio: 1.0439398,
@@ -82,11 +82,11 @@ impl Default for Tunables {
             preferred_bpm: 100.0,
             prior_sigma: 0.7426305,
             half_time_above_bpm: 130.92393,
-            half_time_ratio: 0.50592446,
+            half_time_ratio: 0.8,
             slower_peak_ratio: 0.85,
             slower_peak_strength: 0.83807784,
             fast_peak_strength: 0.60163397,
-            cross_rhythm_peak_strength: 0.7981458,
+            cross_rhythm_peak_strength: 0.75,
         }
     }
 }

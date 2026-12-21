@@ -254,6 +254,10 @@ fn chord_accuracy(
     let mut total = 0.0;
     let mut foreign: Vec<(String, f32)> = Vec::new();
     for segment in segments {
+        // Silence intro/outro is labelled "N" and is not a foreign chord.
+        if segment.chord == "N" {
+            continue;
+        }
         let seconds = (segment.end - segment.start).max(0.0);
         total += seconds;
         if palette.contains(&segment.chord.as_str()) {

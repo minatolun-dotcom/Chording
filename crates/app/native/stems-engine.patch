@@ -1,0 +1,192 @@
+diff --git a/src/engine.cpp b/src/engine.cpp
+index 314fc98..02ea0db 100644
+--- a/src/engine.cpp
++++ b/src/engine.cpp
+@@ -566,20 +566,55 @@ SeparateResult separate(const std::string &preparedPath,
+     const int SEG = static_cast<int>(demucscpp::SEGMENT_LEN_SECS * demucscpp::SUPPORTED_SAMPLE_RATE);
+     const long STRIDE = static_cast<long>((1 - demucscpp::OVERLAP) * SEG);
+ 
+-    // Demucs' "shift" (shifts=1): the track is padded with up to 0.5 s of
+-    // silence in front, so the segment grid does not start on the first
+-    // sample. Demucs picks the offset at random; it is derived from the
+-    // length here so results are repeatable. Leaving the shift out measurably
+-    // hurts separation (vocals leak into other), so it stays.
++    // Demucs' "shift": each pass pads the track with up to 0.5 s of
++    // silence in front, so the segment grid starts at a different phase.
++    // Averaging several passes is Demucs' test-time augmentation (--shifts)
++    // and reduces bleed and seam artefacts; one pass is the default. The
++    // offsets are derived from the length and pass index so results repeat.
+     const long maxShift = static_cast<long>(demucscpp::MAX_SHIFT_SECS * demucscpp::SUPPORTED_SAMPLE_RATE);
+-    const long lead = maxShift - static_cast<long>((static_cast<unsigned long long>(N) * 2654435761ULL) % maxShift);
+-    const long NS = N + lead; // length of the shifted track
+-    auto sampleAt = [&](long t, int ch) -> float {
+-        // t is a position in the shifted track
+-        const long i = t - lead;
+-        return (i < 0 || i >= N) ? 0.0f : (pcm[2 * i + ch] - refMean) / refStd;
++    const int shifts = std::max(1, std::min(opts.shifts, 8));
++    struct Job
++    {
++        long lead;     // leading silence of this pass, in samples
++        long start;    // segment start in the shifted track
++        long len;      // valid samples in this segment
++        int padL;      // symmetric zero padding inside the 7.8 s segment
++        long outStart; // first original sample this segment writes
++        long outEnd;   // one past the last original sample
+     };
+-    const int numSegs = static_cast<int>((NS + STRIDE - 1) / STRIDE);
++    std::vector<Job> jobs;
++    const unsigned long long baseHash =
++        static_cast<unsigned long long>(N) * 2654435761ULL;
++    const long shiftStep = std::max(1L, maxShift / shifts);
++    for (int s = 0; s < shifts; ++s)
++    {
++        const long offset = static_cast<long>(
++            (baseHash + static_cast<unsigned long long>(s) *
++                            static_cast<unsigned long long>(shiftStep)) %
++            static_cast<unsigned long long>(maxShift));
++        const long lead = maxShift - offset;
++        const long NS = N + lead;
++        const int numShiftSegs = static_cast<int>((NS + STRIDE - 1) / STRIDE);
++        for (int k = 0; k < numShiftSegs; ++k)
++        {
++            const long start = static_cast<long>(k) * STRIDE;
++            const long len = std::min<long>(SEG, NS - start);
++            const int padL = static_cast<int>((SEG - len) / 2);
++            Job job{lead, start, len, padL, 0, 0};
++            job.outStart = std::max(0L, start - lead);
++            job.outEnd = std::min(N, start + len - lead);
++            if (job.outEnd > job.outStart)
++                jobs.push_back(job);
++        }
++    }
++    std::sort(jobs.begin(), jobs.end(), [](const Job &a, const Job &b) {
++        if (a.outStart != b.outStart)
++            return a.outStart < b.outStart;
++        if (a.outEnd != b.outEnd)
++            return a.outEnd < b.outEnd;
++        return a.start < b.start;
++    });
++    const int numSegs = static_cast<int>(jobs.size());
+     const int threads = std::max(1, std::min(opts.threads, numSegs));
+     // The maths inside the segments uses every core (or computeThreads),
+     // and the GPU when it is on.
+@@ -645,17 +680,15 @@ SeparateResult separate(const std::string &preparedPath,
+         const long n = upto - base;
+         if (n <= 0)
+             return;
+-        // The first `lead` samples of the shifted track are the padding.
+-        const long skip = std::max(0L, std::min(n, lead - base));
+-        const long nOut = n - skip;
++        const long nOut = n;
+         for (int s = 0; s < kNumSources && writeOk && nOut > 0; ++s)
+         {
+             if (!opts.write[s])
+                 continue;
+             lineL.resize(nOut);
+             lineR.resize(nOut);
+-            const float *aL = acc[2 * s].data() + skip, *aR = acc[2 * s + 1].data() + skip;
+-            const float *wsp = wsum.data() + skip;
++            const float *aL = acc[2 * s].data(), *aR = acc[2 * s + 1].data();
++            const float *wsp = wsum.data();
+             for (long i = 0; i < nOut; ++i)
+             {
+                 const float w = wsp[i] > 0.0f ? 1.0f / wsp[i] : 0.0f;
+@@ -690,15 +723,20 @@ SeparateResult separate(const std::string &preparedPath,
+                 if (cancelled())
+                     return;
+ 
+-                const long start = static_cast<long>(k) * STRIDE; // in the shifted track
+-                const int len = static_cast<int>(std::min<long>(SEG, NS - start));
+-                // symmetric zero padding of a short (last) segment
+-                const int padL = (SEG - len) / 2;
++                const Job &job = jobs[static_cast<size_t>(k)];
++                const long start = job.start;
++                const int len = static_cast<int>(job.len);
++                const int padL = job.padL;
++                const long first = start - job.lead; // original index of i = 0
+                 buffers.mix.setZero();
+                 for (int i = 0; i < len; ++i)
+                 {
+-                    buffers.mix(0, padL + i) = sampleAt(start + i, 0);
+-                    buffers.mix(1, padL + i) = sampleAt(start + i, 1);
++                    const long orig = first + i;
++                    if (orig >= 0 && orig < N)
++                    {
++                        buffers.mix(0, padL + i) = (pcm[2 * orig] - refMean) / refStd;
++                        buffers.mix(1, padL + i) = (pcm[2 * orig + 1] - refMean) / refStd;
++                    }
+                 }
+                 demucscpp::ProgressCallback cb = [](float, const std::string &) {
+                     if (cancelled())
+@@ -707,30 +745,36 @@ SeparateResult separate(const std::string &preparedPath,
+                 demucscpp::model_inference(*model, buffers, stft_buf, cb, 0.0f, 1.0f);
+ 
+                 std::lock_guard<std::mutex> lk(m);
+-                ensureWindow(start + len);
+-                const long o = start - base;
+-                for (int s = 0; s < kNumSources; ++s)
++                const long from = std::max(base, job.outStart);
++                const long to = job.outEnd;
++                if (to > from)
+                 {
+-                    if (!opts.write[s])
+-                        continue;
+-                    float *aL = acc[2 * s].data() + o, *aR = acc[2 * s + 1].data() + o;
+-                    for (int i = 0; i < len; ++i)
++                    ensureWindow(to);
++                    for (int s = 0; s < kNumSources; ++s)
+                     {
+-                        aL[i] += weight[i] * buffers.targets_out(s, 0, padL + i);
+-                        aR[i] += weight[i] * buffers.targets_out(s, 1, padL + i);
++                        if (!opts.write[s])
++                            continue;
++                        float *aL = acc[2 * s].data() + (from - base);
++                        float *aR = acc[2 * s + 1].data() + (from - base);
++                        for (long t = from; t < to; ++t)
++                        {
++                            const long i = t - first;
++                            aL[t - from] += weight[i] * buffers.targets_out(s, 0, padL + i);
++                            aR[t - from] += weight[i] * buffers.targets_out(s, 1, padL + i);
++                        }
+                     }
++                    float *ws = wsum.data() + (from - base);
++                    for (long t = from; t < to; ++t)
++                        ws[t - from] += weight[t - first];
+                 }
+-                float *ws = wsum.data() + o;
+-                for (int i = 0; i < len; ++i)
+-                    ws[i] += weight[i];
+                 done[k] = 1;
+                 while (lowestPending < numSegs && done[lowestPending])
+                     ++lowestPending;
+                 // Everything before the start of the oldest unfinished
+                 // segment is final.
+                 const long final = lowestPending < numSegs
+-                                       ? static_cast<long>(lowestPending) * STRIDE
+-                                       : NS;
++                                       ? jobs[lowestPending].outStart
++                                       : N;
+                 flush(final);
+                 segsDone.fetch_add(1);
+                 if (!writeOk)
+@@ -789,7 +833,7 @@ SeparateResult separate(const std::string &preparedPath,
+     bool complete;
+     {
+         std::lock_guard<std::mutex> lk(m);
+-        complete = writeOk && workerError.empty() && segsDone.load() == numSegs && base == NS;
++        complete = writeOk && workerError.empty() && segsDone.load() == numSegs && base == N;
+         res.error = workerError;
+     }
+     if (!writeOk && res.error.empty())
+diff --git a/src/engine.hpp b/src/engine.hpp
+index daed8fa..9480ba5 100644
+--- a/src/engine.hpp
++++ b/src/engine.hpp
+@@ -43,6 +43,7 @@ struct SeparateOptions
+     int chunkSeconds = 30;      // unused since segments are scheduled directly
+     int computeThreads = 0;     // threads doing maths, all segments together; 0 = all cores
+     bool gpu = true;            // use the GPU (Vulkan) for the large products
++    int shifts = 1;             // passes averaged over different time shifts
+     // Which of the six sources to write, in kSourceNames order.
+     std::array<bool, kNumSources> write{{true, true, true, true, true, true}};
+ };

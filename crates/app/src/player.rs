@@ -8,8 +8,11 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 /// How often the platform clock is sampled. The position is extrapolated
-/// between samples so the playhead still moves every frame.
-const SAMPLE_INTERVAL: Duration = Duration::from_millis(100);
+/// between samples from the monotonic clock so the playhead moves every frame
+/// without waiting on a JNI call. Frequent reads added work on the Java thread
+/// and could jitter, so one reading a second is enough to confirm playback and
+/// catch real drift.
+const SAMPLE_INTERVAL: Duration = Duration::from_millis(1000);
 
 /// How long the platform player may report "not playing" while it prepares a
 /// freshly opened file. Cold devices can take several seconds.
@@ -21,6 +24,11 @@ const SEEK_GUARD: Duration = Duration::from_millis(1500);
 /// Error between the clock and a platform sample that is treated as a real
 /// jump instead of a small correction.
 const SNAP_ERROR: f32 = 0.75;
+
+/// Largest playback-rate change used to ease out a small clock error. A tiny
+/// correction keeps the playhead moving at a steady pace instead of visibly
+/// speeding up or slowing down after each platform sample.
+const DRIFT_LIMIT: f32 = 0.02;
 
 #[cfg(target_os = "android")]
 mod android {
@@ -654,10 +662,16 @@ impl Clock {
             self.anchor = now;
             self.drift = 0.0;
         } else {
-            let bound = 0.2 * self.speed.max(0.1);
+            let bound = DRIFT_LIMIT * self.speed.max(0.1);
             self.position = predicted;
             self.anchor = now;
-            self.drift = (error / 0.4).clamp(-bound, bound);
+            // Ignore sub-10 ms noise from the platform position (it updates in
+            // small steps); larger errors are eased out over about a second.
+            self.drift = if error.abs() <= 0.01 {
+                0.0
+            } else {
+                (error / 1.0).clamp(-bound, bound)
+            };
         }
     }
 }
@@ -947,6 +961,29 @@ mod tests {
         // A real jump still snaps to the new position.
         clock.follow(5.0, now);
         assert!((clock.advance_at(now) - 5.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn clock_keeps_corrections_gentle_and_ignores_tiny_jitter() {
+        use std::time::{Duration, Instant};
+
+        let mut clock = super::Clock::idle();
+        clock.loaded = true;
+        clock.playing = true;
+        clock.started = true;
+        clock.position = 2.0;
+        clock.anchor = Instant::now() - Duration::from_millis(100);
+        let now = Instant::now();
+
+        clock.follow(2.105, now);
+        assert_eq!(clock.drift, 0.0, "5 ms jitter must not change the rate");
+
+        let predicted = clock.advance_at(now);
+        clock.follow(predicted + 0.5, now);
+        assert!((clock.drift - super::DRIFT_LIMIT).abs() < 1.0e-6);
+        let predicted = clock.advance_at(now);
+        clock.follow(predicted - 0.5, now);
+        assert!((clock.drift + super::DRIFT_LIMIT).abs() < 1.0e-6);
     }
 
     #[cfg(not(target_os = "android"))]

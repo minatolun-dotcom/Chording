@@ -3,12 +3,12 @@ use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use chordai_core::library::LibraryEntry;
-use chordai_core::source::YoutubeResult;
+use chordai_core::source::{UrlKind, YoutubeResult, classify_url};
 use eframe::egui::{
     self, Align2, Color32, CornerRadius, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Vec2,
 };
 
-use crate::app::{ChordaiApp, Screen};
+use crate::app::{ChordaiApp, ImportTarget, Screen};
 use crate::ui::theme;
 
 pub fn show(app: &mut ChordaiApp, ui: &mut egui::Ui) {
@@ -67,14 +67,14 @@ fn landing(app: &mut ChordaiApp, ui: &mut egui::Ui, entries: &[LibraryEntry]) {
             painter.text(
                 Pos2::new(head.left(), head.top() + 14.0),
                 Align2::LEFT_CENTER,
-                "Pick up where",
+                "Find the chords",
                 theme::semibold(29.0),
                 with_alpha(theme::INK, opacity),
             );
             painter.text(
                 Pos2::new(head.left(), head.top() + 44.0),
                 Align2::LEFT_CENTER,
-                "you left off.",
+                "to any song.",
                 theme::semibold(29.0),
                 with_alpha(theme::INK, opacity),
             );
@@ -329,13 +329,25 @@ fn video_row(
     video: &YoutubeResult,
     thumbnail: Option<egui::TextureHandle>,
 ) {
+    video_row_for(app, ui, video, thumbnail, ImportTarget::Chords);
+}
+
+/// One YouTube match, used by both the Chords and Stems home pages. `target`
+/// decides which list receives the downloaded song.
+pub(crate) fn video_row_for(
+    app: &mut ChordaiApp,
+    ui: &mut egui::Ui,
+    video: &YoutubeResult,
+    thumbnail: Option<egui::TextureHandle>,
+    target: ImportTarget,
+) {
     let width = ui.available_width();
     let height = 68.0;
     let (rect, response) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click());
     let importing = app
         .import
         .as_ref()
-        .is_some_and(|flow| flow.video_id == video.video_id);
+        .is_some_and(|flow| flow.target == target && flow.video_id == video.video_id);
     let busy = app.import.is_some();
     let clickable = !busy;
 
@@ -445,7 +457,10 @@ fn video_row(
     );
 
     if clickable && response.clicked() {
-        import_video(app, video);
+        match target {
+            ImportTarget::Chords => import_video(app, video),
+            ImportTarget::Stems => import_stems_video(app, video),
+        }
         // The overlay takes the centre of the screen, so the keyboard gives
         // way now that typing is done.
         ui.ctx().memory_mut(|memory| memory.stop_text_input());
@@ -785,10 +800,19 @@ fn link_modal(app: &mut ChordaiApp, ui: &mut egui::Ui) {
 /// The import overlay: the fetch and the analysis it triggers are one job to
 /// the user, so one card and one continuous bar cover both, floating above
 /// the search results instead of taking the page over.
-fn import_modal(app: &mut ChordaiApp, ui: &mut egui::Ui) {
-    let Some(flow) = app.import.as_ref() else {
+pub(crate) fn import_modal(app: &mut ChordaiApp, ui: &mut egui::Ui) {
+    import_modal_for(app, ui, ImportTarget::Chords);
+}
+
+pub(crate) fn stems_import_modal(app: &mut ChordaiApp, ui: &mut egui::Ui) {
+    import_modal_for(app, ui, ImportTarget::Stems);
+}
+
+fn import_modal_for(app: &mut ChordaiApp, ui: &mut egui::Ui, target: ImportTarget) {
+    let Some(flow) = app.import.as_ref().filter(|flow| flow.target == target) else {
         return;
     };
+    let stems = target == ImportTarget::Stems;
     let screen = ui.ctx().content_rect();
     let width = (screen.width() - 56.0).min(400.0);
     let phase = flow.phase;
@@ -799,7 +823,11 @@ fn import_modal(app: &mut ChordaiApp, ui: &mut egui::Ui) {
     let received = flow.received;
     let total = flow.total.filter(|total| *total > 0);
     let error = flow.error.clone().unwrap_or_default();
-    let thumbnail = app.search.thumbnail(&video_id);
+    let thumbnail = if stems {
+        app.stems_search.thumbnail(&video_id)
+    } else {
+        app.search.thumbnail(&video_id)
+    };
     let mut close = false;
 
     let modal = egui::Modal::new(egui::Id::unique("import_progress"))
@@ -836,6 +864,9 @@ fn import_modal(app: &mut ChordaiApp, ui: &mut egui::Ui) {
                     let (status, tint) = match phase {
                         crate::app::ImportPhase::Downloading => {
                             ("Downloading from YouTube", theme::MUTED)
+                        }
+                        crate::app::ImportPhase::Analysing if stems => {
+                            ("Adding to Stems", theme::MUTED)
                         }
                         crate::app::ImportPhase::Analysing => {
                             ("Analysing on this device", theme::MUTED)
@@ -882,6 +913,7 @@ fn import_modal(app: &mut ChordaiApp, ui: &mut egui::Ui) {
                     (crate::app::ImportPhase::Downloading, None) => {
                         "Preparing the download…".to_string()
                     }
+                    _ if stems => "Adding the song to Stems…".to_string(),
                     _ => "Finding the chords…".to_string(),
                 };
                 ui.label(
@@ -890,7 +922,9 @@ fn import_modal(app: &mut ChordaiApp, ui: &mut egui::Ui) {
                         .color(theme::MUTED),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let step = if phase == crate::app::ImportPhase::Downloading {
+                    let step = if stems {
+                        "Stems"
+                    } else if phase == crate::app::ImportPhase::Downloading {
                         "1 of 2"
                     } else {
                         "2 of 2"
@@ -1142,7 +1176,7 @@ fn add_url(app: &mut ChordaiApp) {
     }
     let destination = inbox.join(file_name_for_url(&url));
     app.set_status("Downloading…");
-    app.start_download(url, destination, inbox);
+    app.start_download(url, destination, inbox, ImportTarget::Chords);
 }
 
 /// Download a YouTube match into the inbox under its own title. The inbox
@@ -1161,6 +1195,7 @@ fn import_video(app: &mut ChordaiApp, video: &YoutubeResult) {
         return;
     }
     app.import = Some(crate::app::ImportFlow {
+        target: ImportTarget::Chords,
         video_id: video.video_id.clone(),
         title: video.title.clone(),
         received: 0,
@@ -1176,12 +1211,49 @@ fn import_video(app: &mut ChordaiApp, video: &YoutubeResult) {
         video.url(),
         inbox.join(file_name_for_title(&video.title)),
         inbox,
+        ImportTarget::Chords,
+    );
+}
+
+/// Download a YouTube match into the Stems inbox. The Stems inbox scanner
+/// adds it to the split list and opens it, without running chord analysis.
+fn import_stems_video(app: &mut ChordaiApp, video: &YoutubeResult) {
+    if app.import.is_some() {
+        return;
+    }
+    if app.stems_library.is_none() {
+        app.set_status("Stems library is not available.");
+        return;
+    }
+    let inbox = app.stems_inbox();
+    if let Err(err) = std::fs::create_dir_all(&inbox) {
+        app.set_status(format!("Could not create Stems inbox: {err}"));
+        return;
+    }
+    app.import = Some(crate::app::ImportFlow {
+        target: ImportTarget::Stems,
+        video_id: video.video_id.clone(),
+        title: video.title.clone(),
+        received: 0,
+        total: None,
+        phase: crate::app::ImportPhase::Downloading,
+        phase_at: std::time::Instant::now(),
+        error: None,
+    });
+    app.set_status(format!("Downloading “{}” for Stems…", video.title));
+    app.screen = Screen::Stems;
+    app.stems_home = true;
+    app.start_download(
+        video.url(),
+        inbox.join(file_name_for_title(&video.title)),
+        inbox,
+        ImportTarget::Stems,
     );
 }
 
 /// The inbox keeps the title in the stem and a uuid for uniqueness; the library
 /// scanner strips the suffix again.
-fn file_name_for_title(title: &str) -> String {
+pub(crate) fn file_name_for_title(title: &str) -> String {
     let cleaned: String = title
         .chars()
         .map(|character| {
@@ -1204,10 +1276,18 @@ fn file_name_for_title(title: &str) -> String {
     } else {
         stem.trim().to_string()
     };
-    format!("{stem}__{}.mp3", uuid::Uuid::new_v4())
+    // The stream is AAC inside an MP4 container, so keep the matching
+    // extension; the library copies it with this name and the decoder sniffs
+    // the content, but the right extension also helps Android's own player.
+    format!("{stem}__{}.m4a", uuid::Uuid::new_v4())
 }
 
 fn file_name_for_url(url: &str) -> String {
+    let fallback_extension = if classify_url(url) == UrlKind::YouTube {
+        "m4a"
+    } else {
+        "mp3"
+    };
     let without_fragment = url.split(['?', '#']).next().unwrap_or(url);
     let last = without_fragment
         .rsplit('/')
@@ -1225,11 +1305,11 @@ fn file_name_for_url(url: &str) -> String {
         })
         .collect();
     if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
-        "import.mp3".to_string()
+        format!("import.{fallback_extension}")
     } else if cleaned.contains('.') {
         cleaned
     } else {
-        format!("{cleaned}.mp3")
+        format!("{cleaned}.{fallback_extension}")
     }
 }
 
