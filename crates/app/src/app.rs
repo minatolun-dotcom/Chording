@@ -1,9 +1,12 @@
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
 use chordai_core::analysis::ChordComplexity;
 use chordai_core::library::Library;
+use chordai_core::stems::{StemMix, effective_gains};
 use chordai_core::theory::{ANALYSIS_REVISION, Analysis};
 use eframe::egui;
 
@@ -12,6 +15,7 @@ use winit::platform::android::activity::AndroidApp;
 
 use crate::android::Insets;
 use crate::player::Player;
+use crate::stems::{StemsEvent, StemsPhase};
 use crate::ui;
 use crate::ui::theme;
 
@@ -19,6 +23,7 @@ use crate::ui::theme;
 pub(crate) enum Screen {
     Library,
     Analysis,
+    Stems,
     Tuner,
     History,
 }
@@ -76,6 +81,32 @@ pub(crate) enum DownloadEvent {
     Done(Result<(), String>),
 }
 
+/// One change the Stems panel makes to a track's mix.
+pub(crate) enum StemChange {
+    ToggleMute,
+    ToggleSolo,
+    SetVolume(f32),
+}
+
+/// The stem separation state for one song. The job keeps running when the
+/// user leaves the Stems page, so the song id is kept here.
+pub(crate) struct StemsFlow {
+    pub(crate) song_id: String,
+    pub(crate) phase: StemsPhase,
+    pub(crate) fraction: f32,
+    pub(crate) started: Instant,
+    /// Smoothed estimate of the whole separation phase in seconds.
+    pub(crate) estimated_total: Option<f32>,
+    pub(crate) error: Option<String>,
+}
+
+/// The mix export for the Stems page song.
+pub(crate) struct ExportFlow {
+    pub(crate) song_id: String,
+    pub(crate) running: bool,
+    pub(crate) result: Option<Result<String, String>>,
+}
+
 /// One user correction to a detected chord, kept so it can be undone.
 pub(crate) struct ChordEdit {
     pub(crate) index: usize,
@@ -96,11 +127,22 @@ pub(crate) enum Job {
         inbox: PathBuf,
         rx: Receiver<DownloadEvent>,
     },
+    Stems {
+        id: String,
+        rx: Receiver<StemsEvent>,
+    },
+    Export {
+        id: String,
+        rx: Receiver<Result<String, String>>,
+    },
 }
 
 pub struct ChordaiApp {
     pub(crate) root: PathBuf,
+    /// Songs for the Chords tab.
     pub(crate) library: Option<Library>,
+    /// Songs for the Stems tab, separate from the Chords library.
+    pub(crate) stems_library: Option<Library>,
     pub(crate) selected_id: Option<String>,
     pub(crate) analysis: Option<Analysis>,
     pub(crate) screen: Screen,
@@ -127,6 +169,8 @@ pub struct ChordaiApp {
     pub(crate) confirm_delete: Option<String>,
     /// Last time the import inbox was inspected, throttles resume scans.
     pub(crate) inbox_scan_at: Option<Instant>,
+    /// Last time the Stems inbox was inspected, throttles resume scans.
+    pub(crate) stems_inbox_scan_at: Option<Instant>,
     pub(crate) insets: Insets,
     /// False while the Android decor view is not yet attached and the insets
     /// are still the startup fallback.
@@ -158,6 +202,27 @@ pub struct ChordaiApp {
     pub(crate) install_rx: Option<Receiver<Result<(), String>>>,
     /// Audio playback for the selected song.
     pub(crate) player: Player,
+    /// Stem separation in progress or failed for one song.
+    pub(crate) stems_flow: Option<StemsFlow>,
+    pub(crate) stems_cancel: Option<Arc<AtomicBool>>,
+    /// The song the Stems page works on, separate from the song page.
+    pub(crate) stems_song: Option<String>,
+    /// True when `stems_song` has all six stem files.
+    pub(crate) stems_ready: bool,
+    /// Playback length of the separated stems, in seconds.
+    pub(crate) stems_duration: f32,
+    /// Mix settings for `stems_song`, in engine order.
+    pub(crate) stem_mix: StemMix,
+    /// True while the song picker list is open on the Stems page.
+    pub(crate) stems_picker_open: bool,
+    /// True while the remove-stems confirmation is open.
+    pub(crate) confirm_remove_stems: bool,
+    /// True while the seek bar on the Stems page is being dragged.
+    pub(crate) stems_scrub: bool,
+    /// Export of the Stems page mix, if one ran or is running.
+    pub(crate) export_flow: Option<ExportFlow>,
+    /// True while the player is loaded with the stem mixer.
+    playback_stems: bool,
     #[cfg(target_os = "android")]
     pub(crate) android_app: Option<AndroidApp>,
 }
@@ -268,6 +333,7 @@ impl ChordaiApp {
                 None
             }
         };
+        let stems_library = open_stems_library(&root, library.as_ref());
         #[cfg(target_os = "android")]
         let player = Player::new(android_app.clone());
         #[cfg(not(target_os = "android"))]
@@ -275,6 +341,7 @@ impl ChordaiApp {
         Self {
             root,
             library,
+            stems_library,
             selected_id: None,
             analysis: None,
             screen: Screen::Library,
@@ -291,6 +358,7 @@ impl ChordaiApp {
             cursor_time: None,
             confirm_delete: None,
             inbox_scan_at: None,
+            stems_inbox_scan_at: None,
             insets,
             insets_ready: true,
             jobs: Vec::new(),
@@ -306,6 +374,17 @@ impl ChordaiApp {
             #[cfg(target_os = "android")]
             install_rx: None,
             player,
+            stems_flow: None,
+            stems_cancel: None,
+            stems_song: None,
+            stems_ready: false,
+            stems_duration: 0.0,
+            stem_mix: StemMix::default(),
+            stems_picker_open: false,
+            confirm_remove_stems: false,
+            stems_scrub: false,
+            export_flow: None,
+            playback_stems: false,
             #[cfg(target_os = "android")]
             android_app,
         }
@@ -370,19 +449,32 @@ impl ChordaiApp {
         self.screen = Screen::Library;
     }
 
-    pub(crate) fn selected_audio_path(&self) -> Option<PathBuf> {
-        let id = self.selected_id.as_deref()?;
-        let entry = self.library.as_ref()?.entry(id)?;
-        Some(self.root.join(&entry.audio_file))
+    /// The song the current page plays: the Stems page song or the song page
+    /// song.
+    fn playback_song_id(&self) -> Option<String> {
+        if self.screen == Screen::Stems {
+            self.stems_song.clone()
+        } else {
+            self.selected_id.clone()
+        }
     }
 
-    /// Seconds of leading silence skipped in the timeline. Playback works in
-    /// the original file's time, so it adds this offset.
+    /// Seconds of leading silence skipped in the analysis timeline. Stems are
+    /// already trimmed, so stems mode needs no offset.
     fn audio_trim(&self) -> f32 {
         self.analysis
             .as_ref()
             .map(|analysis| analysis.trim_start)
             .unwrap_or(0.0)
+    }
+
+    /// Offset to subtract from the player's original-file position.
+    fn playback_trim(&self) -> f32 {
+        if self.playback_stems {
+            0.0
+        } else {
+            self.audio_trim()
+        }
     }
 
     pub(crate) fn toggle_play(&mut self) {
@@ -391,21 +483,34 @@ impl ChordaiApp {
             // Keep the playhead exactly where the clock stopped so the next
             // play does not seek backwards by a frame or two.
             if let Some(position) = self.player.position() {
-                let trim = self.audio_trim();
+                let trim = self.playback_trim();
                 self.cursor_time = Some((position - trim).max(0.0));
             }
             self.set_status("Paused.");
             return;
         }
-        let Some(path) = self.selected_audio_path() else {
+        let stems = self.screen == Screen::Stems;
+        if stems && !self.stems_ready {
+            return;
+        }
+        let Some(id) = self.playback_song_id() else {
+            self.set_status("That song is no longer in the library.");
+            return;
+        };
+        let Some(path) = self
+            .library
+            .as_ref()
+            .and_then(|library| library.entry(&id))
+            .map(|entry| self.root.join(&entry.audio_file))
+        else {
             self.set_status("That song is no longer in the library.");
             return;
         };
         let from = self.cursor_time.unwrap_or(0.0);
-        let trim = self.audio_trim();
+        let trim = if stems { 0.0 } else { self.audio_trim() };
         // Pausing keeps the file open, so resuming is immediate. Reopening it
         // each time made the button feel like it had lagged behind the tap.
-        let started = if self.player.is_loaded() {
+        let started = if self.player.is_loaded() && self.playback_stems == stems {
             // Seek only when the cursor moved while paused. Seeking right
             // before resume restarted the platform player and made the
             // playhead stutter on every play tap.
@@ -415,15 +520,342 @@ impl ChordaiApp {
             }
             self.player.resume()
         } else {
-            self.player.play(&path, from + trim)
+            self.stop_playback();
+            self.start_playback(from + trim, stems, &id, &path)
         };
         match started {
             Ok(()) => {
+                self.playback_stems = stems;
                 self.follow_cursor = true;
-                self.set_status("Playing.");
+                self.set_status(if stems { "Playing stems." } else { "Playing." });
             }
             Err(error) => self.set_status(error),
         }
+    }
+
+    /// Start playback in the chosen mode (song or stems) from `at` seconds in
+    /// the original file's timeline.
+    fn start_playback(
+        &mut self,
+        at: f32,
+        stems: bool,
+        id: &str,
+        path: &Path,
+    ) -> Result<(), String> {
+        if stems {
+            let dir = crate::stems::stems_dir(&self.root, id);
+            let gains = effective_gains(
+                &self.stem_mix.muted,
+                self.stem_mix.solo,
+                &self.stem_mix.volumes,
+            );
+            self.player.play_stems(&dir, at, gains)
+        } else {
+            self.player.play(path, at)
+        }
+    }
+
+    /// True when the current page plays the stem mix.
+    #[allow(dead_code)]
+    pub(crate) fn stems_mode(&self) -> bool {
+        self.screen == Screen::Stems && self.stems_ready && self.stems_supported()
+    }
+
+    /// True when the stems engine library is present on this device.
+    pub(crate) fn stems_supported(&self) -> bool {
+        crate::stems_engine::available()
+    }
+
+    /// True while a separation job that has not failed is running.
+    pub(crate) fn stems_working(&self) -> bool {
+        self.stems_flow
+            .as_ref()
+            .is_some_and(|flow| flow.error.is_none())
+    }
+
+    /// Start stem separation for the Stems page song.
+    pub(crate) fn separate_stems(&mut self) {
+        if self.stems_working() {
+            return;
+        }
+        if !self.stems_supported() {
+            self.set_status("Stems need a 64-bit phone.");
+            return;
+        }
+        let Some(id) = self.stems_song.clone() else {
+            return;
+        };
+        let Some(path) = self.stems_audio_path_for(&id) else {
+            self.set_status("That song is no longer in the Stems list.");
+            return;
+        };
+        let (sender, receiver) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.stems_flow = Some(StemsFlow {
+            song_id: id.clone(),
+            phase: StemsPhase::DownloadingModel,
+            fraction: 0.0,
+            started: Instant::now(),
+            estimated_total: None,
+            error: None,
+        });
+        self.stems_cancel = Some(cancel.clone());
+        crate::stems::start(self.root.clone(), id.clone(), path, sender, cancel);
+        self.jobs.push(Job::Stems { id, rx: receiver });
+        self.set_status("Separating stems…");
+    }
+
+    /// Stop the running separation job. Its partial files are removed.
+    pub(crate) fn cancel_stems(&mut self) {
+        if let Some(cancel) = &self.stems_cancel {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        crate::stems_engine::request_cancel();
+    }
+
+    /// Audio file for a library song, if it is still in the library.
+    fn audio_path_for(&self, id: &str) -> Option<PathBuf> {
+        let entry = self.library.as_ref()?.entry(id)?;
+        Some(self.root.join(&entry.audio_file))
+    }
+
+    /// Audio file for a Stems list song, if it is still in the Stems list.
+    fn stems_audio_path_for(&self, id: &str) -> Option<PathBuf> {
+        let entry = self.stems_library.as_ref()?.entry(id)?;
+        Some(stems_library_root(&self.root).join(&entry.audio_file))
+    }
+
+    /// Pick the Stems page song when none is set or the old one is gone: the
+    /// newest separated song, else the newest song.
+    pub(crate) fn ensure_stems_song(&mut self) {
+        let valid = self.stems_song.as_ref().is_some_and(|id| {
+            self.stems_library
+                .as_ref()
+                .and_then(|library| library.entry(id))
+                .is_some()
+        });
+        if valid {
+            return;
+        }
+        let entries: Vec<(String, bool)> = self
+            .stems_library
+            .as_ref()
+            .map(|library| {
+                library
+                    .entries()
+                    .iter()
+                    .map(|entry| {
+                        let ready = chordai_core::stems::stems_ready(&crate::stems::stems_dir(
+                            &self.root, &entry.id,
+                        ));
+                        (entry.id.clone(), ready)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let pick = entries
+            .iter()
+            .rev()
+            .find(|(_, ready)| *ready)
+            .map(|(id, _)| id.clone())
+            .or_else(|| entries.last().map(|(id, _)| id.clone()));
+        match pick {
+            Some(id) => self.select_stems_song(&id),
+            None => {
+                self.stems_song = None;
+                self.stems_ready = false;
+                self.stems_duration = 0.0;
+                self.stem_mix = StemMix::default();
+                self.export_flow = None;
+            }
+        }
+    }
+
+    /// Make a song the Stems page song and load its saved mix.
+    pub(crate) fn select_stems_song(&mut self, id: &str) {
+        if self.stems_song.as_deref() == Some(id) {
+            self.stems_picker_open = false;
+            return;
+        }
+        self.stop_playback();
+        self.stems_song = Some(id.to_string());
+        self.cursor_time = None;
+        self.stems_picker_open = false;
+        self.confirm_remove_stems = false;
+        self.stems_scrub = false;
+        self.export_flow = None;
+        self.load_stems_state(id);
+    }
+
+    /// Delete the Stems page song's stems and reset its mix.
+    pub(crate) fn remove_stems(&mut self) {
+        let Some(id) = self.stems_song.clone() else {
+            return;
+        };
+        if self.playback_stems {
+            self.stop_playback();
+        }
+        match crate::stems::remove_stems(&self.root, &id) {
+            Ok(()) => {
+                self.stems_ready = false;
+                self.stems_duration = 0.0;
+                self.stem_mix = StemMix::default();
+                self.confirm_remove_stems = false;
+                self.export_flow = None;
+                self.cursor_time = None;
+                if self
+                    .stems_flow
+                    .as_ref()
+                    .is_some_and(|flow| flow.song_id == id)
+                {
+                    if self
+                        .stems_flow
+                        .as_ref()
+                        .is_some_and(|flow| flow.error.is_some())
+                    {
+                        self.stems_flow = None;
+                        self.stems_cancel = None;
+                    } else {
+                        self.cancel_stems();
+                    }
+                }
+                self.set_status("Stems removed.");
+            }
+            Err(err) => self.set_status(err),
+        }
+    }
+
+    /// Change one track's mute, solo or volume, and apply it to the player.
+    pub(crate) fn set_stem_track(&mut self, index: usize, change: StemChange) {
+        if index >= 6 || !self.stems_ready {
+            return;
+        }
+        match change {
+            StemChange::ToggleMute => self.stem_mix.muted[index] = !self.stem_mix.muted[index],
+            StemChange::ToggleSolo => {
+                self.stem_mix.solo = if self.stem_mix.solo == Some(index) {
+                    None
+                } else {
+                    Some(index)
+                };
+            }
+            StemChange::SetVolume(volume) => {
+                self.stem_mix.volumes[index] = volume.clamp(0.0, 1.0);
+            }
+        }
+        self.save_stem_mix();
+        if self.playback_stems && self.player.is_loaded() {
+            let gains = effective_gains(
+                &self.stem_mix.muted,
+                self.stem_mix.solo,
+                &self.stem_mix.volumes,
+            );
+            self.player.set_stem_gains(gains);
+        }
+    }
+
+    fn save_stem_mix(&mut self) {
+        let Some(id) = self.stems_song.clone() else {
+            return;
+        };
+        if !self.stems_ready {
+            return;
+        }
+        let dir = crate::stems::stems_dir(&self.root, &id);
+        if let Err(err) = chordai_core::stems::save_mix(&dir, &self.stem_mix) {
+            self.set_status(format!("Could not save stem settings: {err}"));
+        }
+    }
+
+    fn load_stems_state(&mut self, id: &str) {
+        let dir = crate::stems::stems_dir(&self.root, id);
+        let ready = chordai_core::stems::stems_ready(&dir);
+        self.stems_ready = ready;
+        self.stem_mix = if ready {
+            chordai_core::stems::load_mix(&dir)
+        } else {
+            StemMix::default()
+        };
+        self.stems_duration = if ready {
+            chordai_core::stems::stems_duration(&dir).unwrap_or(0.0)
+        } else {
+            0.0
+        };
+        self.playback_stems = false;
+    }
+
+    /// True while a mix export is still being written.
+    pub(crate) fn export_running(&self) -> bool {
+        self.export_flow.as_ref().is_some_and(|flow| flow.running)
+    }
+
+    /// Write the current Stems page mix (mute, solo and volume applied) as a
+    /// 16-bit stereo 44.1 kHz WAV. Android saves it to Downloads/Chording.
+    pub(crate) fn export_stems(&mut self) {
+        if self.export_running() {
+            return;
+        }
+        let Some(id) = self.stems_song.clone() else {
+            return;
+        };
+        if !self.stems_ready {
+            return;
+        }
+        let gains = effective_gains(
+            &self.stem_mix.muted,
+            self.stem_mix.solo,
+            &self.stem_mix.volumes,
+        );
+        if gains.iter().all(|gain| *gain <= 0.0) {
+            self.set_status("Every track is silent. Unmute a track to export.");
+            return;
+        }
+        let title = self
+            .stems_library
+            .as_ref()
+            .and_then(|library| library.entry(&id))
+            .map(|entry| entry.title.clone())
+            .unwrap_or_else(|| "Song".to_string());
+        let name = export_file_name(&title);
+        let dir = crate::stems::stems_dir(&self.root, &id);
+        let root = self.root.clone();
+        #[cfg(target_os = "android")]
+        let android_app = self.android_app.clone();
+        let (sender, receiver) = mpsc::channel();
+        self.export_flow = Some(ExportFlow {
+            song_id: id.clone(),
+            running: true,
+            result: None,
+        });
+        std::thread::spawn(move || {
+            let result = write_export(
+                &root,
+                &dir,
+                &gains,
+                &name,
+                #[cfg(target_os = "android")]
+                android_app,
+            );
+            let _ = sender.send(result);
+        });
+        self.jobs.push(Job::Export { id, rx: receiver });
+        self.set_status("Exporting stems mix…");
+    }
+
+    /// Seek the stem mix, playing or paused.
+    pub(crate) fn seek_stems_to(&mut self, seconds: f32) {
+        let seconds = seconds.clamp(0.0, self.stems_duration.max(0.0));
+        self.cursor_time = Some(seconds);
+        self.stems_scrub = false;
+        if self.player.is_loaded() && self.playback_stems {
+            self.player.seek(seconds);
+        }
+    }
+
+    /// Follow the finger on the Stems seek bar without moving the audio yet.
+    pub(crate) fn scrub_stems_to(&mut self, seconds: f32) {
+        self.cursor_time = Some(seconds.clamp(0.0, self.stems_duration.max(0.0)));
+        self.stems_scrub = true;
     }
 
     pub(crate) fn seek_playback(&mut self, seconds: f32) {
@@ -446,6 +878,7 @@ impl ChordaiApp {
         self.jog_seek_at = None;
         self.jog_rate = 1.0;
         self.jog_rate_at = None;
+        self.playback_stems = false;
         self.player.stop();
     }
 
@@ -459,6 +892,18 @@ impl ChordaiApp {
             return;
         }
         self.jogging = true;
+        // Stems play at 1x only: a drag just seeks.
+        if self.playback_stems {
+            let due = self
+                .jog_seek_at
+                .is_none_or(|at| at.elapsed() >= Duration::from_millis(90));
+            if due {
+                let trim = self.audio_trim();
+                self.player.seek(time + trim);
+                self.jog_seek_at = Some(Instant::now());
+            }
+            return;
+        }
         if rate > 0.0 {
             let speed = rate.clamp(0.5, 4.0);
             let due = self
@@ -502,22 +947,31 @@ impl ChordaiApp {
             // A song that stopped on its own must not leave the playhead stuck
             // on the last jog position.
             self.jogging = false;
+            self.stems_scrub = false;
             return;
         }
-        if self.jogging {
+        if self.jogging || self.stems_scrub {
             return;
         }
         if let Some(position) = self.player.position() {
-            let trim = self.audio_trim();
+            let trim = self.playback_trim();
             let position = (position - trim).max(0.0);
             self.cursor_time = Some(position);
-            let duration = self
-                .analysis
-                .as_ref()
-                .map(|analysis| analysis.duration)
-                .unwrap_or(f32::INFINITY);
+            let duration = if self.playback_stems {
+                if self.stems_duration > 0.0 {
+                    self.stems_duration
+                } else {
+                    f32::INFINITY
+                }
+            } else {
+                self.analysis
+                    .as_ref()
+                    .map(|analysis| analysis.duration)
+                    .unwrap_or(f32::INFINITY)
+            };
             if position >= duration {
                 self.player.stop();
+                self.playback_stems = false;
                 self.set_status("Playback finished.");
             }
         }
@@ -774,6 +1228,98 @@ impl ChordaiApp {
                         self.fail_import("Download stopped unexpectedly.".to_string());
                     }
                 },
+                Job::Stems { id, rx } => match rx.try_recv() {
+                    Ok(StemsEvent::Progress { phase, fraction }) => {
+                        if let Some(flow) = self.stems_flow.as_mut()
+                            && flow.song_id == id
+                        {
+                            if flow.phase != phase {
+                                flow.started = Instant::now();
+                                flow.estimated_total = None;
+                            }
+                            flow.phase = phase;
+                            flow.fraction = fraction.clamp(0.0, 1.0);
+                            if phase == StemsPhase::Separating {
+                                let elapsed = flow.started.elapsed().as_secs_f32();
+                                flow.estimated_total = update_total_estimate(
+                                    flow.estimated_total,
+                                    elapsed,
+                                    flow.fraction,
+                                );
+                            }
+                        }
+                        pending.push(Job::Stems { id, rx });
+                    }
+                    Ok(StemsEvent::Done(result)) => {
+                        let belongs = self
+                            .stems_flow
+                            .as_ref()
+                            .is_some_and(|flow| flow.song_id == id);
+                        if !belongs {
+                            continue;
+                        }
+                        let current = self.stems_song.as_deref() == Some(id.as_str());
+                        match result {
+                            Ok(()) => {
+                                if current {
+                                    self.load_stems_state(&id);
+                                    self.set_status("Stems are ready.");
+                                }
+                                self.stems_flow = None;
+                                self.stems_cancel = None;
+                            }
+                            Err(err) => {
+                                let cancelled = err == "Cancelled";
+                                if cancelled {
+                                    self.stems_flow = None;
+                                    self.stems_cancel = None;
+                                    self.set_status("Stem separation cancelled.");
+                                } else {
+                                    if let Some(flow) = self.stems_flow.as_mut() {
+                                        flow.error = Some(err.clone());
+                                    }
+                                    self.stems_cancel = None;
+                                    self.set_status(err);
+                                }
+                            }
+                        }
+                    }
+                    Err(TryRecvError::Empty) => pending.push(Job::Stems { id, rx }),
+                    Err(TryRecvError::Disconnected) => {
+                        if let Some(flow) = self.stems_flow.as_mut()
+                            && flow.song_id == id
+                        {
+                            flow.error = Some("Stem separation stopped unexpectedly.".to_string());
+                            self.stems_cancel = None;
+                        }
+                    }
+                },
+                Job::Export { id, rx } => match rx.try_recv() {
+                    Ok(result) => {
+                        if let Some(flow) = self.export_flow.as_mut()
+                            && flow.song_id == id
+                        {
+                            flow.running = false;
+                            flow.result = Some(result.clone());
+                        }
+                        match result {
+                            Ok(location) => {
+                                self.set_status(format!("Stems mix saved to {location}."))
+                            }
+                            Err(err) => self.set_status(err),
+                        }
+                    }
+                    Err(TryRecvError::Empty) => pending.push(Job::Export { id, rx }),
+                    Err(TryRecvError::Disconnected) => {
+                        if let Some(flow) = self.export_flow.as_mut()
+                            && flow.song_id == id
+                            && flow.running
+                        {
+                            flow.running = false;
+                            flow.result = Some(Err("Export stopped unexpectedly.".to_string()));
+                        }
+                    }
+                },
             }
         }
         // Append rather than replace: opening a finished download starts its
@@ -957,6 +1503,86 @@ impl ChordaiApp {
         crate::android::inbox_path(&self.root)
     }
 
+    /// Folder the Stems picker drops files into.
+    pub(crate) fn stems_inbox(&self) -> PathBuf {
+        self.root.join("stems_inbox")
+    }
+
+    /// Pick up files the Android picker copied for the Stems tab.
+    pub(crate) fn scan_stems_inbox_if_due(&mut self) {
+        let due = self
+            .stems_inbox_scan_at
+            .map(|at| at.elapsed() >= Duration::from_millis(1500))
+            .unwrap_or(true);
+        if !due {
+            return;
+        }
+        self.stems_inbox_scan_at = Some(Instant::now());
+        let inbox = self.stems_inbox();
+        let has_files = std::fs::read_dir(&inbox)
+            .map(|entries| {
+                entries.flatten().any(|entry| {
+                    let name = entry.file_name();
+                    let name = name.to_string_lossy();
+                    entry.path().is_file() && !name.starts_with('.') && !name.ends_with(".part")
+                })
+            })
+            .unwrap_or(false);
+        if has_files {
+            self.scan_stems_inbox();
+        }
+    }
+
+    pub(crate) fn scan_stems_inbox(&mut self) {
+        let inbox = self.stems_inbox();
+        let before: Vec<String> = self
+            .stems_library
+            .as_ref()
+            .map(|library| {
+                library
+                    .entries()
+                    .iter()
+                    .map(|entry| entry.id.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let result = self
+            .stems_library
+            .as_mut()
+            .map(|library| library.scan_inbox(&inbox));
+        match result {
+            Some(Ok(0)) => self.set_status("The import inbox is empty."),
+            Some(Ok(imported)) => {
+                self.set_status(format!("Imported {imported} file(s)."));
+                if let Some(id) = newest_import(self.stems_library.as_ref(), &before) {
+                    self.select_stems_song(&id);
+                }
+            }
+            Some(Err(err)) => self.set_status(format!("Inbox import failed: {err}")),
+            None => self.set_status("Stems library is not available."),
+        }
+    }
+
+    /// Add one audio file from this device to the Stems list and select it.
+    pub(crate) fn import_stems_file(&mut self, path: &Path) {
+        let title = path
+            .file_stem()
+            .map(|stem| stem.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "Untitled".to_string());
+        let result = self
+            .stems_library
+            .as_mut()
+            .map(|library| library.add(&title, path, "local"));
+        match result {
+            Some(Ok(id)) => {
+                self.set_status(format!("Added {title} to Stems."));
+                self.select_stems_song(&id);
+            }
+            Some(Err(err)) => self.set_status(format!("Import failed: {err}")),
+            None => self.set_status("Stems library is not available."),
+        }
+    }
+
     pub(crate) fn go_back(&mut self) {
         self.stop_playback();
         self.screen = Screen::Library;
@@ -1024,7 +1650,7 @@ impl ChordaiApp {
         }
         // One platform-clock read per frame at most; the rest is extrapolated.
         self.player.tick();
-        if self.screen == Screen::Analysis {
+        if matches!(self.screen, Screen::Analysis | Screen::Stems) {
             self.update_playhead();
         } else if self.player.is_playing() {
             self.stop_playback();
@@ -1033,12 +1659,16 @@ impl ChordaiApp {
         // of its own or the playhead and the timeline sit still.
         if self.player.is_playing() {
             ui.ctx().request_repaint_after(Duration::from_millis(16));
-        } else if self.is_busy() || self.waveform_pending() {
+        } else if self.is_busy()
+            || self.waveform_pending()
+            || self.stems_working()
+            || self.export_running()
+        {
             ui.ctx().request_repaint_after(Duration::from_millis(120));
         }
         let show_nav = matches!(
             self.screen,
-            Screen::Library | Screen::Tuner | Screen::History
+            Screen::Library | Screen::Stems | Screen::Tuner | Screen::History
         );
         let left_margin = theme::edge_margin(self.insets.left);
         let right_margin = theme::edge_margin(self.insets.right);
@@ -1109,6 +1739,7 @@ impl ChordaiApp {
                 let id = match self.screen {
                     Screen::Library => "library_scroll",
                     Screen::Analysis => "analysis_scroll",
+                    Screen::Stems => "stems_scroll",
                     Screen::Tuner => "tuner_scroll",
                     Screen::History => "history_scroll",
                 };
@@ -1126,11 +1757,15 @@ impl ChordaiApp {
                     egui::ScrollArea::vertical()
                         .id_salt(id)
                         .auto_shrink([false, false])
-                        .scroll_bar_visibility(
-                            egui::scroll_area::ScrollBarVisibility::AlwaysHidden,
-                        )
+                        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
                         .show(ui, |ui| ui::tuner::show(self, ui));
                     return;
+                }
+                // The Stems page ends at its header. A pull past the top or
+                // bottom has nothing to show, so the page stops at the edge
+                // instead of rubber-banding.
+                if self.screen == Screen::Stems {
+                    ui.spacing_mut().scroll.kinetic.rubber_band = false;
                 }
                 // The landing page replays its entrance on the next visit.
                 ui::library::reset_intro(ui.ctx());
@@ -1141,6 +1776,7 @@ impl ChordaiApp {
                     .show(ui, |ui| {
                         theme::centered(ui, |ui| match self.screen {
                             Screen::Analysis => ui::analysis::show(self, ui),
+                            Screen::Stems => ui::stems::show(self, ui),
                             Screen::Tuner => ui::tuner::show(self, ui),
                             Screen::History => ui::library::history_page(self, ui),
                             Screen::Library => {}
@@ -1230,10 +1866,52 @@ impl ChordaiApp {
     /// Whether a back press can leave something inside the app.
     #[cfg(target_os = "android")]
     fn back_navigable(&self) -> bool {
-        self.link_open
-            || self.editing_segment.is_some()
-            || self.screen != Screen::Library
+        self.link_open || self.editing_segment.is_some() || self.screen != Screen::Library
     }
+}
+
+/// Root folder of the Stems tab's own song list, separate from the Chords
+/// library.
+pub(crate) fn stems_library_root(root: &Path) -> PathBuf {
+    root.join("stems_library")
+}
+
+/// Open the Stems song list. On the first run after the split from Chords,
+/// songs that already had stems move over so no separation work is lost; their
+/// stems folders follow their new ids.
+fn open_stems_library(root: &Path, chord: Option<&Library>) -> Option<Library> {
+    let dir = stems_library_root(root);
+    let fresh = !dir.join("library.json").is_file();
+    let mut library = match Library::open(&dir) {
+        Ok(library) => library,
+        Err(err) => {
+            log::error!("Could not open the stems library: {err}");
+            return None;
+        }
+    };
+    if fresh {
+        let entries = chord
+            .map(|library| library.entries().to_vec())
+            .unwrap_or_default();
+        for entry in entries {
+            let old = crate::stems::stems_dir(root, &entry.id);
+            if !chordai_core::stems::stems_ready(&old) {
+                continue;
+            }
+            let audio = root.join(&entry.audio_file);
+            match library.add(&entry.title, &audio, &entry.origin) {
+                Ok(new_id) => {
+                    let new = crate::stems::stems_dir(root, &new_id);
+                    if let Err(err) = std::fs::rename(&old, &new) {
+                        log::warn!("Could not move stems for {}: {err}", entry.title);
+                        let _ = library.remove(&new_id);
+                    }
+                }
+                Err(err) => log::warn!("Could not copy {} into Stems: {err}", entry.title),
+            }
+        }
+    }
+    Some(library)
 }
 
 #[cfg(not(target_os = "android"))]
@@ -1261,6 +1939,80 @@ pub fn segments_to_rows(analysis: &Analysis) -> Vec<(String, String, String)> {
 pub(crate) fn format_time(seconds: f32) -> String {
     let total = seconds.max(0.0) as u64;
     format!("{}:{:02}", total / 60, total % 60)
+}
+
+/// Smoothed estimate of the whole separation phase in seconds. Early
+/// progress is noisy, so wait for a little progress and some time first.
+fn update_total_estimate(current: Option<f32>, elapsed: f32, fraction: f32) -> Option<f32> {
+    if fraction < 0.05 || elapsed < 1.0 {
+        return current;
+    }
+    let instant = elapsed / fraction;
+    Some(match current {
+        Some(total) => total * 0.6 + instant * 0.4,
+        None => instant,
+    })
+}
+
+/// File name for an exported mix: the song title with path and control
+/// characters turned into spaces, capped at 80 title characters.
+pub(crate) fn export_file_name(title: &str) -> String {
+    let cleaned: String = title
+        .chars()
+        .map(|ch| {
+            if ch.is_control() || matches!(ch, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+            {
+                ' '
+            } else {
+                ch
+            }
+        })
+        .collect();
+    let mut stem = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    stem = stem.chars().take(80).collect();
+    let stem = stem.trim_end_matches(['.', ' ']).to_string();
+    let stem = if stem.is_empty() {
+        "Song".to_string()
+    } else {
+        stem
+    };
+    format!("{stem} - stems mix.wav")
+}
+
+/// Write the mix for an export. Android hands the WAV to `StemExport` so it
+/// lands in Downloads/Chording; desktop keeps it under `<library>/exports`.
+fn write_export(
+    root: &Path,
+    stems: &Path,
+    gains: &[f32; 6],
+    name: &str,
+    #[cfg(target_os = "android")] android_app: Option<AndroidApp>,
+) -> Result<String, String> {
+    let exports = root.join("exports");
+    std::fs::create_dir_all(&exports)
+        .map_err(|err| format!("Could not create the export folder: {err}"))?;
+    #[cfg(target_os = "android")]
+    {
+        let temporary = exports.join(format!(".export-{}.wav", uuid::Uuid::new_v4()));
+        let outcome = (|| -> Result<String, String> {
+            chordai_core::stems::mix_stems_to_wav(stems, gains, &temporary)?;
+            let app = android_app
+                .as_ref()
+                .ok_or_else(|| "Android is not ready to export.".to_string())?;
+            crate::android::save_export(app, &temporary, name)
+                .recv()
+                .map_err(|_| "Android did not answer the export.".to_string())?
+        })();
+        let _ = std::fs::remove_file(&temporary);
+        outcome
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = root;
+        let out = exports.join(name);
+        chordai_core::stems::mix_stems_to_wav(stems, gains, &out)?;
+        Ok(out.display().to_string())
+    }
 }
 
 /// Id of the last entry added since `before`, or `None` when nothing is new.
@@ -1324,6 +2076,16 @@ impl eframe::App for ChordaiApp {
 mod tests {
     use super::*;
     use chordai_core::theory::ChordSegment;
+
+    #[test]
+    fn separation_eta_needs_progress_and_smooths_estimates() {
+        assert_eq!(update_total_estimate(None, 2.0, 0.01), None);
+        assert_eq!(update_total_estimate(None, 0.5, 0.5), None);
+        let first = update_total_estimate(None, 10.0, 0.25).expect("an estimate");
+        assert!((first - 40.0).abs() < 0.01);
+        let next = update_total_estimate(Some(first), 22.0, 0.5).expect("an estimate");
+        assert!(next > 40.0 && next < 44.0, "smoothed total was {next}");
+    }
 
     #[test]
     fn import_progress_spans_the_download_and_the_analysis() {
@@ -1538,6 +2300,282 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    fn stems_root(name: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "chordai-stems-{name}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("library dir");
+        root
+    }
+
+    fn write_stem_wav(path: &Path, value: i16) {
+        let spec = hound::WavSpec {
+            channels: 2,
+            sample_rate: 44_100,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        let mut writer = hound::WavWriter::create(path, spec).expect("wav writer");
+        for _ in 0..500 {
+            writer.write_sample(value).expect("left");
+            writer.write_sample(value).expect("right");
+        }
+        writer.finalize().expect("finalize");
+    }
+
+    #[cfg(not(target_os = "android"))]
+    #[test]
+    fn stems_page_loads_the_song_state_and_saves_its_mix() {
+        let root = stems_root("state");
+        std::fs::write(root.join("song.mp3"), b"RIFF").expect("song source");
+        let mut app = ChordaiApp::with_root(root.clone(), Insets::default());
+        let id = app
+            .stems_library
+            .as_mut()
+            .expect("stems library")
+            .add("Song", &root.join("song.mp3"), "local")
+            .expect("entry");
+        let dir = crate::stems::stems_dir(&root, &id);
+        std::fs::create_dir_all(&dir).expect("stems dir");
+        for name in chordai_core::stems::STEM_NAMES {
+            write_stem_wav(&dir.join(format!("{name}.wav")), 100);
+        }
+        let saved = StemMix {
+            muted: [false, true, false, false, false, false],
+            solo: Some(1),
+            volumes: [0.5, 0.75, 1.0, 1.0, 0.25, 1.0],
+            enabled: false,
+        };
+        chordai_core::stems::save_mix(&dir, &saved).expect("save mix");
+
+        // The song page selection does not switch the Stems page by itself.
+        app.select_entry(&id);
+        assert!(!app.stems_ready);
+
+        app.select_stems_song(&id);
+        assert_eq!(app.stems_song.as_deref(), Some(id.as_str()));
+        assert!(app.stems_ready);
+        assert_eq!(app.stem_mix, saved);
+        assert!((app.stems_duration - 500.0 / 44_100.0).abs() < 0.01);
+
+        app.set_stem_track(0, StemChange::ToggleMute);
+        app.set_stem_track(3, StemChange::SetVolume(0.4));
+        app.set_stem_track(1, StemChange::ToggleSolo);
+        let stored = chordai_core::stems::load_mix(&dir);
+        assert!(stored.muted[0]);
+        assert!((stored.volumes[3] - 0.4).abs() < 1.0e-4);
+        assert_eq!(stored.solo, None, "solo toggles off on a second tap");
+
+        app.remove_stems();
+        assert!(!app.stems_ready);
+        assert!(!dir.exists());
+        assert_eq!(app.stem_mix, StemMix::default());
+        assert_eq!(app.stems_duration, 0.0);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(not(target_os = "android"))]
+    #[test]
+    fn stems_page_picks_newest_separated_song_first() {
+        let root = stems_root("pick");
+        std::fs::write(root.join("song.mp3"), b"RIFF").expect("song source");
+        let mut app = ChordaiApp::with_root(root.clone(), Insets::default());
+        let first = app
+            .stems_library
+            .as_mut()
+            .expect("stems library")
+            .add("First", &root.join("song.mp3"), "local")
+            .expect("entry");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        app.stems_library
+            .as_mut()
+            .expect("stems library")
+            .add("Second", &root.join("song.mp3"), "local")
+            .expect("entry");
+        let dir = crate::stems::stems_dir(&root, &first);
+        std::fs::create_dir_all(&dir).expect("stems dir");
+        for name in chordai_core::stems::STEM_NAMES {
+            write_stem_wav(&dir.join(format!("{name}.wav")), 10);
+        }
+        app.ensure_stems_song();
+        assert_eq!(
+            app.stems_song.as_deref(),
+            Some(first.as_str()),
+            "the separated song wins over the newer plain one"
+        );
+        let second = app
+            .stems_library
+            .as_ref()
+            .unwrap()
+            .entries()
+            .last()
+            .unwrap()
+            .id
+            .clone();
+        app.select_stems_song(&second);
+        assert_eq!(app.stems_song.as_deref(), Some(second.as_str()));
+        assert!(!app.stems_ready);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(not(target_os = "android"))]
+    #[test]
+    fn stems_library_is_separate_from_chords() {
+        let root = stems_root("separate");
+        std::fs::write(root.join("song.mp3"), b"RIFF").expect("song source");
+        let mut app = ChordaiApp::with_root(root.clone(), Insets::default());
+        // A song added to Chords does not appear in Stems.
+        app.library
+            .as_mut()
+            .expect("library")
+            .add("Chord song", &root.join("song.mp3"), "local")
+            .expect("entry");
+        app.ensure_stems_song();
+        assert!(app.stems_song.is_none());
+        assert!(
+            app.stems_library
+                .as_ref()
+                .expect("stems library")
+                .entries()
+                .is_empty()
+        );
+
+        // A song added to Stems does not appear in Chords.
+        app.import_stems_file(&root.join("song.mp3"));
+        let stems_id = app.stems_song.clone().expect("stems song");
+        assert_eq!(
+            app.stems_library
+                .as_ref()
+                .expect("stems library")
+                .entries()
+                .len(),
+            1
+        );
+        assert!(
+            !app.library
+                .as_ref()
+                .expect("library")
+                .entries()
+                .iter()
+                .any(|entry| entry.id == stems_id)
+        );
+        assert!(app.audio_path_for(&stems_id).is_none());
+        assert!(app.stems_audio_path_for(&stems_id).is_some());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(not(target_os = "android"))]
+    #[test]
+    fn old_separated_chord_songs_move_into_stems_once() {
+        let root = stems_root("migrate");
+        std::fs::write(root.join("song.mp3"), b"RIFF").expect("song source");
+        let mut chord = chordai_core::library::Library::open(&root).expect("chord library");
+        let old_id = chord
+            .add("Old song", &root.join("song.mp3"), "local")
+            .expect("entry");
+        let old_dir = crate::stems::stems_dir(&root, &old_id);
+        std::fs::create_dir_all(&old_dir).expect("stems dir");
+        for name in chordai_core::stems::STEM_NAMES {
+            write_stem_wav(&old_dir.join(format!("{name}.wav")), 100);
+        }
+
+        let mut app = ChordaiApp::with_root(root.clone(), Insets::default());
+        let entries = app
+            .stems_library
+            .as_ref()
+            .expect("stems library")
+            .entries()
+            .to_vec();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].title, "Old song");
+        let new_id = entries[0].id.clone();
+        assert_ne!(new_id, old_id);
+        assert!(!old_dir.exists());
+        assert!(chordai_core::stems::stems_ready(&crate::stems::stems_dir(
+            &root, &new_id
+        )));
+        // The Chords list still holds its own copy.
+        assert_eq!(app.library.as_ref().expect("library").entries().len(), 1);
+        app.ensure_stems_song();
+        assert_eq!(app.stems_song.as_deref(), Some(new_id.as_str()));
+        assert!(app.stems_ready);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(not(target_os = "android"))]
+    #[test]
+    fn export_writes_the_mix_with_current_gains() {
+        let root = stems_root("export");
+        std::fs::write(root.join("song.mp3"), b"RIFF").expect("song source");
+        let mut app = ChordaiApp::with_root(root.clone(), Insets::default());
+        let id = app
+            .stems_library
+            .as_mut()
+            .expect("stems library")
+            .add("A/B: Song?", &root.join("song.mp3"), "local")
+            .expect("entry");
+        let dir = crate::stems::stems_dir(&root, &id);
+        std::fs::create_dir_all(&dir).expect("stems dir");
+        for (index, name) in chordai_core::stems::STEM_NAMES.iter().enumerate() {
+            write_stem_wav(&dir.join(format!("{name}.wav")), (index as i16 + 1) * 100);
+        }
+        app.select_stems_song(&id);
+        assert!(app.stems_ready);
+        // Mute drums (index 0) and turn bass (index 1) down to half.
+        app.set_stem_track(0, StemChange::ToggleMute);
+        app.set_stem_track(1, StemChange::SetVolume(0.5));
+
+        app.export_stems();
+        assert!(app.export_running());
+        let mut waited = 0;
+        while app.export_running() && waited < 500 {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            app.poll_jobs();
+            waited += 1;
+        }
+        let result = app
+            .export_flow
+            .as_ref()
+            .and_then(|flow| flow.result.clone())
+            .expect("export result");
+        let path = result.expect("export succeeds");
+        assert!(path.ends_with("A B Song - stems mix.wav"), "path {path}");
+        let mut reader = hound::WavReader::open(&path).expect("open export");
+        let spec = reader.spec();
+        assert_eq!(spec.channels, 2);
+        assert_eq!(spec.sample_rate, 44_100);
+        assert_eq!(spec.bits_per_sample, 16);
+        let samples: Vec<i16> = reader.samples::<i16>().map(|s| s.unwrap()).collect();
+        assert_eq!(samples.len(), 1000);
+        // drums 100 muted, bass 200 * 0.5 = 100, other 300, vocals 400,
+        // guitar 500, piano 600 -> 1900 on both channels.
+        for value in samples {
+            assert!((value as i32 - 1900).abs() <= 1, "sample {value}");
+        }
+        assert_eq!(export_file_name(""), "Song - stems mix.wav");
+        assert_eq!(export_file_name(" A/B:C*D? "), "A B C D - stems mix.wav");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn stems_mode_is_only_on_the_stems_page() {
+        let root = std::env::temp_dir().join(format!("chordai-stems-mode-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut app = ChordaiApp::with_root(root.clone(), Insets::default());
+        app.stems_ready = true;
+        app.screen = Screen::Stems;
+        assert!(app.stems_mode());
+        app.screen = Screen::Analysis;
+        assert!(!app.stems_mode(), "the song page always plays the original");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn segments_to_rows_formats_time_and_labels() {
         let analysis = Analysis {
@@ -1593,6 +2631,12 @@ mod tests {
             .expect("library opens")
             .add("Test song", &seed, "local")
             .expect("entry is copied");
+        let stems_song_id = app
+            .stems_library
+            .as_mut()
+            .expect("stems library opens")
+            .add("Stem song", &seed, "local")
+            .expect("stems entry is copied");
 
         let ctx = egui::Context::default();
         crate::ui::theme::install(&ctx);
@@ -1614,7 +2658,7 @@ mod tests {
         app.screen = Screen::History;
         draw(&mut app);
 
-        app.selected_id = Some(id);
+        app.selected_id = Some(id.clone());
         app.analysis = Some(Analysis {
             segments: vec![
                 ChordSegment {
@@ -1671,6 +2715,76 @@ mod tests {
         app.editing_segment = Some(1);
         app.edit_text = "D".to_string();
         draw(&mut app);
+
+        // Every Stems page state must lay out in the phone-sized viewport.
+        app.editing_segment = None;
+        app.screen = Screen::Stems;
+        app.select_stems_song(&stems_song_id);
+        let stems_id = app.stems_song.clone().unwrap();
+        draw(&mut app);
+        app.stems_picker_open = true;
+        draw(&mut app);
+        app.stems_picker_open = false;
+        app.stems_flow = Some(StemsFlow {
+            song_id: stems_id.clone(),
+            phase: StemsPhase::Separating,
+            fraction: 0.42,
+            started: Instant::now(),
+            estimated_total: None,
+            error: None,
+        });
+        draw(&mut app);
+        app.stems_flow.as_mut().unwrap().error = Some("No connection.".to_string());
+        draw(&mut app);
+        app.stems_flow = None;
+        app.stems_ready = true;
+        app.stems_duration = 180.0;
+        app.cursor_time = Some(64.0);
+        app.stem_mix = StemMix {
+            muted: [false, false, false, true, false, false],
+            solo: None,
+            volumes: [0.8, 1.0, 0.9, 1.0, 0.6, 0.7],
+            enabled: false,
+        };
+        draw(&mut app);
+        app.export_flow = Some(ExportFlow {
+            song_id: stems_id.clone(),
+            running: true,
+            result: None,
+        });
+        draw(&mut app);
+        app.export_flow = Some(ExportFlow {
+            song_id: stems_id.clone(),
+            running: false,
+            result: Some(Ok(
+                "Downloads/Chording/Test song - stems mix.wav".to_string()
+            )),
+        });
+        draw(&mut app);
+        app.export_flow = Some(ExportFlow {
+            song_id: stems_id.clone(),
+            running: false,
+            result: Some(Err("Could not save the mix: disk full.".to_string())),
+        });
+        draw(&mut app);
+        app.export_flow = None;
+        app.confirm_remove_stems = true;
+        draw(&mut app);
+        app.confirm_remove_stems = false;
+        app.stems_ready = false;
+        app.stems_duration = 0.0;
+        app.stem_mix = StemMix::default();
+        // A job for another song shows the short note instead of controls.
+        app.stems_flow = Some(StemsFlow {
+            song_id: "another-song".to_string(),
+            phase: StemsPhase::Separating,
+            fraction: 0.1,
+            started: Instant::now(),
+            estimated_total: None,
+            error: None,
+        });
+        draw(&mut app);
+        app.stems_flow = None;
 
         let _ = std::fs::remove_dir_all(&root);
     }

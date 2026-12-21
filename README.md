@@ -28,6 +28,8 @@ behaviour. Nothing from it is loaded at runtime.
   a case-green readout, a ±50 cent meter and seven guitar tunings. A separate
   browser copy of the open-guitar-tuner web app (with bass, ukulele and violin
   choices) runs from `web/tuner/` with `python3 scripts/serve-tuner-web.py`
+- Stems tab on 64-bit Android phones: split a song into six tracks, mix
+them, play the mix and export it as a WAV file
 - A persistent library (`library.json`, `audio/`, `analyses/`)
 - A dark navy / cream mobile UI modelled on Chordai: bottom tabs, a waveform
   timeline with cream chord pills, and a tuner headstock. Figtree is
@@ -37,8 +39,8 @@ behaviour. Nothing from it is loaded at runtime.
 
 The app is designed as a phone app first:
 
-- **Songs** - an import card, generated cover tiles, and a library list. Adding
-  audio opens the song screen and analyses it automatically.
+- **Chords** - an import card, generated cover tiles, and a library list.
+  Adding audio opens the chord screen and analyses it automatically.
 - **Song** - a borderless page that fits one phone screen: key, tempo with a
   one-BPM trim and Reset, and length, with the progression in roman numerals
   underneath. The key badge follows transpose and capo, so it always agrees with
@@ -61,10 +63,14 @@ screen, which uses a back arrow and a Re-analyse action instead. The Android
 build supplies a matching dark theme and launcher icon in `crates/app/res/`, and
 handles Android 15 edge-to-edge insets from Rust.
 
+Design rule: do not add hint text for obvious controls. Do not explain simple
+controls in the UI (for example, "M mute · S solo" or "Muted tracks stay out").
+Keep text for errors, results and confirmations only. Users figure out the
+controls. Use this rule for every new page and design change.
+
 ## What was intentionally left out
 
 - Lyrics and Whisper transcription
-- Stem separation
 - MIDI export
 - Pixel-perfect Chordai branding
 - Exact ML parity with Chordai
@@ -88,7 +94,7 @@ crates/core/         Pure Rust engine (no Android dependencies)
 crates/app/         eframe UI and Android entry point
   src/app.rs        App state, navigation, jobs, auto-analysis, segments_to_rows()
   src/ui/theme.rs   Palette, Figtree fonts, cards, chips, fretboard painting
-  src/ui/           Songs, song and tuner screens
+  src/ui/           Chords, song, Stems and tuner screens
   src/tuner.rs      Tuner state, smoothing and microphone lifecycle
   src/android.rs    JNI bridge for the picker, microphone and window insets
   src/preview.rs    Test-only CPU renderer that writes phone-layout screenshots
@@ -210,6 +216,43 @@ keystore and password: every release must use the same key, or Android will not
 install it as an update. The checked-in `crates/app/debug.keystore` (password
 `android`) is for local testing only and is not used to sign releases.
 
+## Stem separation
+
+On 64-bit (arm64) Android phones, a song can be split into six stems: vocals,
+drums, bass, guitar, piano and other. The 55 MB model downloads on first use.
+32-bit phones show "Stems need a 64-bit phone." and keep the rest of the app.
+
+The Stems tab in the bottom navigation is a separate feature with its own song
+list (`stems_library/`) and audio files, not shared with the Chords library. Add
+a song from the device on the Stems page, separate it, mix six tracks with mute,
+solo and volume, play the mix, and export it as a 16-bit stereo 44.1 kHz WAV.
+The mix is saved per song beside the stem files. On Android exports go to
+`Downloads/Chording` (`StemExport.java`); on desktop they go to
+`<library>/exports`.
+
+The separation engine (`jPaauwe/demucs-android`, MIT) is built from source into
+`crates/app/libs/arm64-v8a/libsdengine.so` before an Android build. Engine
+source and build output stay out of git under `target/stems-engine/`:
+
+```bash
+scripts/build-stems-engine.sh android --model  # Android library, plus model
+scripts/build-stems-engine.sh host --model     # host library for desktop tests
+```
+
+`--model` downloads `htdemucs_6s.safetensors` into
+`target/stems-engine/models/` and checks its SHA-256. `crates/app/libs/` is
+gitignored; `[package.metadata.android] runtime_libs = "libs"` ships it in the
+APK. The weights are MIT; see `THIRD_PARTY_NOTICES.md` for all licences.
+
+Engine accuracy test on the host CPU (needs the host library and model):
+
+```bash
+cargo test --release -p chordai-app --test stems_engine -- --ignored --nocapture
+```
+
+Set `CHORDAI_STEMS_CLIP` and `CHORDAI_STEMS_OUT` to time a real clip with the
+same command and `benchmark_real_clip`.
+
 ## Where to fork
 
 - **DSP / analysis**: `crates/core/src/analysis/`. `mod.rs::analyze` is the entry
@@ -226,7 +269,12 @@ install it as an update. The checked-in `crates/app/debug.keystore` (password
 - **Android picker**: `crates/app/java/com/chordairust/app/ImportActivity.java`
   and `crates/app/src/android.rs`.
 - **Playback**: `crates/app/src/player.rs` (JNI/MediaPlayer on Android, rodio on
-  desktop) and `crates/app/java/com/chordairust/app/AudioPlayer.java`.
+  desktop), `crates/app/java/com/chordairust/app/AudioPlayer.java` and
+  `StemPlayer.java`.
+- **Stem separation**: `crates/app/src/stems_engine.rs` (library wrapper),
+  `crates/app/src/stems.rs` (job), `crates/core/src/stems.rs` (model, mix,
+  WAV helpers), `crates/app/src/ui/stems.rs` (Stems page) and
+  `crates/app/java/com/chordairust/app/StemExport.java` (export to Downloads).
 
 ## Known limitations
 

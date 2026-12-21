@@ -25,6 +25,7 @@ const SNAP_ERROR: f32 = 0.75;
 #[cfg(target_os = "android")]
 mod android {
     use std::path::Path;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     use jni::{JValue, jni_sig, jni_str};
     use winit::platform::android::activity::AndroidApp;
@@ -78,6 +79,8 @@ mod android {
             std::sync::mpsc::Sender<Sample>,
             std::sync::mpsc::Receiver<Sample>,
         ),
+        /// True while the stem mixer is the active player.
+        stems: AtomicBool,
     }
 
     impl Backend {
@@ -85,6 +88,7 @@ mod android {
             Self {
                 app,
                 samples: std::sync::mpsc::channel(),
+                stems: AtomicBool::new(false),
             }
         }
 
@@ -102,25 +106,47 @@ mod android {
                 return;
             }
             let sender = self.samples.0.clone();
+            let stems = self.stems.load(Ordering::Relaxed);
             app.run_on_java_main_thread(Box::new(move || {
                 let vm = unsafe { jni::JavaVM::from_raw(vm as *mut jni::sys::JavaVM) };
                 let result = vm.attach_current_thread(|env| -> Result<(), jni::errors::Error> {
-                    let playing = env
-                        .call_static_method(
-                            jni_str!("com/chordairust/app/AudioPlayer"),
-                            jni_str!("isPlaying"),
-                            jni_sig!("()Z"),
-                            &[],
-                        )?
-                        .z()?;
-                    let position = env
-                        .call_static_method(
-                            jni_str!("com/chordairust/app/AudioPlayer"),
-                            jni_str!("positionMs"),
-                            jni_sig!("()I"),
-                            &[],
-                        )?
-                        .i()?;
+                    let (playing, position) = if stems {
+                        let playing = env
+                            .call_static_method(
+                                jni_str!("com/chordairust/app/StemPlayer"),
+                                jni_str!("isPlaying"),
+                                jni_sig!("()Z"),
+                                &[],
+                            )?
+                            .z()?;
+                        let position = env
+                            .call_static_method(
+                                jni_str!("com/chordairust/app/StemPlayer"),
+                                jni_str!("positionMs"),
+                                jni_sig!("()I"),
+                                &[],
+                            )?
+                            .i()?;
+                        (playing, position)
+                    } else {
+                        let playing = env
+                            .call_static_method(
+                                jni_str!("com/chordairust/app/AudioPlayer"),
+                                jni_str!("isPlaying"),
+                                jni_sig!("()Z"),
+                                &[],
+                            )?
+                            .z()?;
+                        let position = env
+                            .call_static_method(
+                                jni_str!("com/chordairust/app/AudioPlayer"),
+                                jni_str!("positionMs"),
+                                jni_sig!("()I"),
+                                &[],
+                            )?
+                            .i()?;
+                        (playing, position)
+                    };
                     if env.exception_check() {
                         env.exception_describe();
                         env.exception_clear();
@@ -148,6 +174,7 @@ mod android {
         }
 
         pub(super) fn open(&self, path: &Path) -> Result<(), String> {
+            self.stems.store(false, Ordering::Relaxed);
             let path = path.to_string_lossy().into_owned();
             post(self.app.as_ref(), move |env| {
                 let value = env.new_string(path)?;
@@ -172,45 +199,127 @@ mod android {
             Ok(())
         }
 
-        pub(super) fn start(&self) -> Result<(), String> {
-            post(self.app.as_ref(), |env| {
+        pub(super) fn open_stems(
+            &self,
+            dir: &Path,
+            gains: [f32; 6],
+            from: f32,
+        ) -> Result<(), String> {
+            self.stems.store(true, Ordering::Relaxed);
+            let dir = dir.to_string_lossy().into_owned();
+            post(self.app.as_ref(), move |env| {
+                let value = env.new_string(dir)?;
+                let returned = env
+                    .call_static_method(
+                        jni_str!("com/chordairust/app/StemPlayer"),
+                        jni_str!("open"),
+                        jni_sig!("(Ljava/lang/String;)Ljava/lang/String;"),
+                        &[JValue::from(&value)],
+                    )?
+                    .l()?;
+                if !returned.as_raw().is_null() {
+                    let string = unsafe { jni::objects::JString::from_raw(env, returned.as_raw()) };
+                    log::error!(
+                        "Android could not open the stems: {}",
+                        string.try_to_string(env)?
+                    );
+                }
+                Ok(())
+            });
+            self.set_stem_gains(gains);
+            if from > 0.0 {
+                self.seek(from);
+            }
+            self.start()?;
+            Ok(())
+        }
+
+        pub(super) fn set_stem_gains(&self, gains: [f32; 6]) {
+            post(self.app.as_ref(), move |env| {
+                let array = env.new_float_array(gains.len())?;
+                array.set_region(env, 0, &gains)?;
                 env.call_static_method(
-                    jni_str!("com/chordairust/app/AudioPlayer"),
-                    jni_str!("start"),
-                    jni_sig!("()Z"),
-                    &[],
+                    jni_str!("com/chordairust/app/StemPlayer"),
+                    jni_str!("setGains"),
+                    jni_sig!("([F)V"),
+                    &[JValue::from(&array)],
                 )?;
+                Ok(())
+            });
+        }
+
+        pub(super) fn start(&self) -> Result<(), String> {
+            let stems = self.stems.load(Ordering::Relaxed);
+            post(self.app.as_ref(), move |env| {
+                if stems {
+                    env.call_static_method(
+                        jni_str!("com/chordairust/app/StemPlayer"),
+                        jni_str!("start"),
+                        jni_sig!("()Z"),
+                        &[],
+                    )?;
+                } else {
+                    env.call_static_method(
+                        jni_str!("com/chordairust/app/AudioPlayer"),
+                        jni_str!("start"),
+                        jni_sig!("()Z"),
+                        &[],
+                    )?;
+                }
                 Ok(())
             });
             Ok(())
         }
 
         pub(super) fn pause(&self) {
-            post(self.app.as_ref(), |env| {
-                env.call_static_method(
-                    jni_str!("com/chordairust/app/AudioPlayer"),
-                    jni_str!("pause"),
-                    jni_sig!("()V"),
-                    &[],
-                )?;
+            let stems = self.stems.load(Ordering::Relaxed);
+            post(self.app.as_ref(), move |env| {
+                if stems {
+                    env.call_static_method(
+                        jni_str!("com/chordairust/app/StemPlayer"),
+                        jni_str!("pause"),
+                        jni_sig!("()V"),
+                        &[],
+                    )?;
+                } else {
+                    env.call_static_method(
+                        jni_str!("com/chordairust/app/AudioPlayer"),
+                        jni_str!("pause"),
+                        jni_sig!("()V"),
+                        &[],
+                    )?;
+                }
                 Ok(())
             });
         }
 
         pub(super) fn resume(&self) -> Result<(), String> {
-            post(self.app.as_ref(), |env| {
-                env.call_static_method(
-                    jni_str!("com/chordairust/app/AudioPlayer"),
-                    jni_str!("resume"),
-                    jni_sig!("()Z"),
-                    &[],
-                )?;
+            let stems = self.stems.load(Ordering::Relaxed);
+            post(self.app.as_ref(), move |env| {
+                if stems {
+                    env.call_static_method(
+                        jni_str!("com/chordairust/app/StemPlayer"),
+                        jni_str!("resume"),
+                        jni_sig!("()Z"),
+                        &[],
+                    )?;
+                } else {
+                    env.call_static_method(
+                        jni_str!("com/chordairust/app/AudioPlayer"),
+                        jni_str!("resume"),
+                        jni_sig!("()Z"),
+                        &[],
+                    )?;
+                }
                 Ok(())
             });
             Ok(())
         }
 
         pub(super) fn set_speed(&self, speed: f32) {
+            if self.stems.load(Ordering::Relaxed) {
+                return;
+            }
             post(self.app.as_ref(), move |env| {
                 env.call_static_method(
                     jni_str!("com/chordairust/app/AudioPlayer"),
@@ -224,25 +333,45 @@ mod android {
 
         pub(super) fn seek(&self, seconds: f32) {
             let milliseconds = (seconds.max(0.0) * 1000.0) as i32;
+            let stems = self.stems.load(Ordering::Relaxed);
             post(self.app.as_ref(), move |env| {
-                env.call_static_method(
-                    jni_str!("com/chordairust/app/AudioPlayer"),
-                    jni_str!("seekTo"),
-                    jni_sig!("(I)V"),
-                    &[JValue::from(milliseconds)],
-                )?;
+                if stems {
+                    env.call_static_method(
+                        jni_str!("com/chordairust/app/StemPlayer"),
+                        jni_str!("seekTo"),
+                        jni_sig!("(I)V"),
+                        &[JValue::from(milliseconds)],
+                    )?;
+                } else {
+                    env.call_static_method(
+                        jni_str!("com/chordairust/app/AudioPlayer"),
+                        jni_str!("seekTo"),
+                        jni_sig!("(I)V"),
+                        &[JValue::from(milliseconds)],
+                    )?;
+                }
                 Ok(())
             });
         }
 
         pub(super) fn stop(&self) {
-            post(self.app.as_ref(), |env| {
-                env.call_static_method(
-                    jni_str!("com/chordairust/app/AudioPlayer"),
-                    jni_str!("stop"),
-                    jni_sig!("()V"),
-                    &[],
-                )?;
+            let stems = self.stems.load(Ordering::Relaxed);
+            post(self.app.as_ref(), move |env| {
+                if stems {
+                    env.call_static_method(
+                        jni_str!("com/chordairust/app/StemPlayer"),
+                        jni_str!("stop"),
+                        jni_sig!("()V"),
+                        &[],
+                    )?;
+                } else {
+                    env.call_static_method(
+                        jni_str!("com/chordairust/app/AudioPlayer"),
+                        jni_str!("stop"),
+                        jni_sig!("()V"),
+                        &[],
+                    )?;
+                }
                 Ok(())
             });
         }
@@ -268,6 +397,9 @@ mod desktop {
         speed: f32,
         _stream: Option<rodio::OutputStream>,
         sink: Option<rodio::Sink>,
+        /// Set while stem playback is active (desktop dev path).
+        stems_dir: Option<std::path::PathBuf>,
+        stem_gains: [f32; 6],
     }
 
     impl Backend {
@@ -280,10 +412,15 @@ mod desktop {
                 speed: 1.0,
                 _stream: None,
                 sink: None,
+                stems_dir: None,
+                stem_gains: [1.0; 6],
             }
         }
 
         pub(super) fn set_speed(&mut self, speed: f32) {
+            if self.stems_dir.is_some() {
+                return;
+            }
             let speed = speed.clamp(0.25, 4.0);
             if (speed - self.speed).abs() < 1.0e-3 {
                 return;
@@ -303,10 +440,49 @@ mod desktop {
         }
 
         pub(super) fn load(&mut self, path: &std::path::Path, from: f32) -> Result<(), String> {
+            self.stems_dir = None;
+            self.load_file(path, from)
+        }
+
+        fn load_file(&mut self, path: &std::path::Path, from: f32) -> Result<(), String> {
             self.stop();
             let audio = decode(path).map_err(|error| error.to_string())?;
             self.samples = audio.samples;
             self.start_from(from)
+        }
+
+        pub(super) fn play_stems(
+            &mut self,
+            dir: &std::path::Path,
+            from: f32,
+            gains: [f32; 6],
+        ) -> Result<(), String> {
+            self.stems_dir = Some(dir.to_path_buf());
+            self.stem_gains = gains;
+            self.load_mixed(from)
+        }
+
+        fn load_mixed(&mut self, from: f32) -> Result<(), String> {
+            let dir = self
+                .stems_dir
+                .clone()
+                .ok_or_else(|| "No stems loaded".to_string())?;
+            let mix =
+                std::env::temp_dir().join(format!("chordai-stems-mix-{}.wav", std::process::id()));
+            chordai_core::stems::mix_stems_to_wav(&dir, &self.stem_gains, &mix)?;
+            self.load_file(&mix, from)
+        }
+
+        pub(super) fn set_stem_gains(&mut self, gains: [f32; 6]) {
+            self.stem_gains = gains;
+            if self.stems_dir.is_some() {
+                let was_playing = self.playing;
+                let position = self.position().unwrap_or(self.played);
+                let _ = self.load_mixed(position);
+                if !was_playing {
+                    self.pause();
+                }
+            }
         }
 
         fn start_from(&mut self, seconds: f32) -> Result<(), String> {
@@ -590,45 +766,53 @@ impl Player {
                 self.inner.seek(from);
             }
             self.inner.start()?;
-            self.clock = Clock {
-                loaded: true,
-                playing: true,
-                started: false,
-                position: from,
-                anchor: Instant::now(),
-                // Ask on the next frame instead of waiting a full sample
-                // interval, so confirmation arrives as early as possible.
-                requested_sample_at: Instant::now()
-                    .checked_sub(SAMPLE_INTERVAL)
-                    .unwrap_or_else(Instant::now),
-                speed: 1.0,
-                requested_at: Some(Instant::now()),
-                last_poll: None,
-                drift: 0.0,
-                seek_guard: (from > 0.0).then_some((from, Instant::now())),
-            };
-            Ok(())
         }
         #[cfg(not(target_os = "android"))]
         {
-            self.inner.load(path, from).inspect(|()| {
-                self.clock = Clock {
-                    loaded: true,
-                    playing: true,
-                    started: false,
-                    position: from,
-                    anchor: Instant::now(),
-                    requested_sample_at: Instant::now()
-                        .checked_sub(SAMPLE_INTERVAL)
-                        .unwrap_or_else(Instant::now),
-                    speed: 1.0,
-                    requested_at: Some(Instant::now()),
-                    last_poll: None,
-                    drift: 0.0,
-                    seek_guard: (from > 0.0).then_some((from, Instant::now())),
-                };
-            })
+            self.inner.load(path, from)?;
         }
+        self.begin_clock(from);
+        Ok(())
+    }
+
+    /// Start playing the six stems of a song from `from` seconds, mixed with
+    /// the given gains (engine order).
+    pub fn play_stems(&mut self, dir: &Path, from: f32, gains: [f32; 6]) -> Result<(), String> {
+        #[cfg(target_os = "android")]
+        {
+            self.inner.open_stems(dir, gains, from)?;
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            self.inner.play_stems(dir, from, gains)?;
+        }
+        self.begin_clock(from);
+        Ok(())
+    }
+
+    /// Change the stem gains while playing (engine order).
+    pub fn set_stem_gains(&mut self, gains: [f32; 6]) {
+        self.inner.set_stem_gains(gains);
+    }
+
+    fn begin_clock(&mut self, from: f32) {
+        self.clock = Clock {
+            loaded: true,
+            playing: true,
+            started: false,
+            position: from,
+            anchor: Instant::now(),
+            // Ask on the next frame instead of waiting a full sample interval,
+            // so confirmation arrives as early as possible.
+            requested_sample_at: Instant::now()
+                .checked_sub(SAMPLE_INTERVAL)
+                .unwrap_or_else(Instant::now),
+            speed: 1.0,
+            requested_at: Some(Instant::now()),
+            last_poll: None,
+            drift: 0.0,
+            seek_guard: (from > 0.0).then_some((from, Instant::now())),
+        };
     }
 
     pub fn pause(&mut self) {

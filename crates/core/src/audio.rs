@@ -1,5 +1,6 @@
 use std::fmt;
 use std::fs::File;
+use std::io::{BufWriter, Write};
 use std::path::Path;
 
 use symphonia::core::audio::Signal;
@@ -165,8 +166,7 @@ pub fn decode_trimmed(path: &Path) -> Result<(Audio, f32), AudioError> {
     let mut audio = decode(path)?;
     let trim = leading_silence(&audio.samples, audio.sample_rate);
     if trim > 0.0 {
-        let skip =
-            ((trim * audio.sample_rate as f32).round() as usize).min(audio.samples.len());
+        let skip = ((trim * audio.sample_rate as f32).round() as usize).min(audio.samples.len());
         audio.samples.drain(..skip);
         if audio.side.len() > skip {
             audio.side.drain(..skip);
@@ -176,6 +176,120 @@ pub fn decode_trimmed(path: &Path) -> Result<(Audio, f32), AudioError> {
         audio.duration = audio.samples.len() as f32 / audio.sample_rate as f32;
     }
     Ok((audio, trim))
+}
+
+/// Decode any format symphonia supports into raw stereo f32 PCM at its native
+/// sample rate, trimmed of leading near-silence the same way
+/// [`decode_trimmed`] trims it. Samples are interleaved `[left, right, ...]`
+/// little-endian. Mono sources are duplicated to both sides. Returns the
+/// source sample rate.
+pub fn decode_stereo_raw(path: &Path, out: &Path) -> Result<u32, AudioError> {
+    let file = File::open(path)?;
+    let source = MediaSourceStream::new(Box::new(file), Default::default());
+    let mut probed = symphonia::default::get_probe().format(
+        &Hint::new(),
+        source,
+        &FormatOptions::default(),
+        &MetadataOptions::default(),
+    )?;
+    let track = probed
+        .format
+        .default_track()
+        .ok_or_else(|| AudioError("no audio track found".into()))?;
+    let track_id = track.id;
+    let sample_rate = track
+        .codec_params
+        .sample_rate
+        .ok_or_else(|| AudioError("sample rate unknown".into()))?;
+    let mut decoder =
+        symphonia::default::get_codecs().make(&track.codec_params, &DecoderOptions::default())?;
+
+    let mut left = Vec::<f32>::new();
+    let mut right = Vec::<f32>::new();
+    loop {
+        let packet = match probed.format.next_packet() {
+            Ok(packet) => packet,
+            Err(SymphoniaError::IoError(err))
+                if err.kind() == std::io::ErrorKind::UnexpectedEof =>
+            {
+                break;
+            }
+            Err(err) => return Err(err.into()),
+        };
+        if packet.track_id() != track_id {
+            continue;
+        }
+        let decoded = decoder.decode(&packet)?;
+        let mut buffer = decoded.make_equivalent::<f32>();
+        decoded.convert(&mut buffer);
+        let plane_ref = buffer.planes();
+        let planes = plane_ref.planes();
+        if planes.is_empty() {
+            continue;
+        }
+        let frames = buffer.frames();
+        for frame in 0..frames {
+            if planes.len() == 1 {
+                let sample = planes[0][frame];
+                left.push(sample);
+                right.push(sample);
+            } else {
+                left.push(planes[0][frame]);
+                right.push(planes[1][frame]);
+            }
+        }
+    }
+
+    let trim = leading_silence_stereo(&left, &right, sample_rate);
+    let skip = if trim > 0.0 {
+        ((trim * sample_rate as f32).round() as usize).min(left.len())
+    } else {
+        0
+    };
+    let mut writer = BufWriter::new(File::create(out)?);
+    let mut pair = [0u8; 8];
+    for index in skip..left.len() {
+        pair[..4].copy_from_slice(&left[index].to_le_bytes());
+        pair[4..].copy_from_slice(&right[index].to_le_bytes());
+        writer.write_all(&pair)?;
+    }
+    writer.flush()?;
+    Ok(sample_rate)
+}
+
+/// [`leading_silence`] over stereo channels without building a mono copy.
+fn leading_silence_stereo(left: &[f32], right: &[f32], sample_rate: u32) -> f32 {
+    if left.is_empty() || sample_rate == 0 {
+        return 0.0;
+    }
+    let window = ((sample_rate as f32 * SILENCE_WINDOW).round() as usize).max(1);
+    let mut first_loud = None;
+    for (index, (left_chunk, right_chunk)) in
+        left.chunks(window).zip(right.chunks(window)).enumerate()
+    {
+        let count = left_chunk.len().min(right_chunk.len());
+        if count == 0 {
+            break;
+        }
+        let sum: f32 = left_chunk
+            .iter()
+            .zip(right_chunk)
+            .map(|(l, r)| {
+                let mid = (l + r) * 0.5;
+                mid * mid
+            })
+            .sum();
+        if (sum / count as f32).sqrt() >= SILENCE_RMS {
+            first_loud = Some(index);
+            break;
+        }
+    }
+    let Some(index) = first_loud else {
+        return 0.0;
+    };
+    let start = index as f32 * window as f32 / sample_rate as f32;
+    let trim = (start - SILENCE_LEAD_IN).max(0.0);
+    if trim >= MIN_TRIM { trim } else { 0.0 }
 }
 
 fn resample(input: &[f32], from_rate: u32, to_rate: u32) -> Vec<f32> {

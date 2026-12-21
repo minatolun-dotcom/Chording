@@ -121,17 +121,21 @@ fn landing(app: &mut ChordaiApp, ui: &mut egui::Ui, entries: &[LibraryEntry]) {
                     theme::INK,
                 );
                 if !recent.is_empty() {
-                    let link_galley =
-                        painter.layout_no_wrap("See all".to_owned(), theme::medium(12.0), theme::CREAM);
+                    let link_galley = painter.layout_no_wrap(
+                        "See all".to_owned(),
+                        theme::medium(12.0),
+                        theme::CREAM,
+                    );
                     let link_rect = Rect::from_center_size(
-                        Pos2::new(
-                            head.right() - link_galley.size().x * 0.5,
-                            head.center().y,
-                        ),
+                        Pos2::new(head.right() - link_galley.size().x * 0.5, head.center().y),
                         Vec2::new(link_galley.size().x + 16.0, 32.0),
                     );
                     let link = ui
-                        .interact(link_rect, ui.make_persistent_id("home_see_all"), Sense::click())
+                        .interact(
+                            link_rect,
+                            ui.make_persistent_id("home_see_all"),
+                            Sense::click(),
+                        )
                         .on_hover_cursor(egui::CursorIcon::PointingHand);
                     painter.galley(
                         Pos2::new(
@@ -139,7 +143,11 @@ fn landing(app: &mut ChordaiApp, ui: &mut egui::Ui, entries: &[LibraryEntry]) {
                             head.center().y - link_galley.size().y * 0.5,
                         ),
                         link_galley,
-                        if link.hovered() { theme::INK } else { theme::CREAM },
+                        if link.hovered() {
+                            theme::INK
+                        } else {
+                            theme::CREAM
+                        },
                     );
                     if link.clicked() {
                         app.screen = Screen::History;
@@ -493,7 +501,7 @@ pub fn history_page(app: &mut ChordaiApp, ui: &mut egui::Ui) {
     );
     ui.add_space(4.0);
     if entries.is_empty() {
-        theme::caption(ui, "No songs yet. Upload a song from Songs.");
+        theme::caption(ui, "No songs yet. Upload a song from Chords.");
         return;
     }
 
@@ -596,11 +604,7 @@ fn rail_item(app: &mut ChordaiApp, ui: &mut egui::Ui, entry: &LibraryEntry, rail
 
     let analysed = entry.analysis_file.is_some();
     let (label, chip_bg, chip_fg) = if analysed {
-        (
-            "Analysed",
-            with_alpha(theme::INK, 0.06),
-            theme::MUTED,
-        )
+        ("Analysed", with_alpha(theme::INK, 0.06), theme::MUTED)
     } else {
         (
             "No chords",
@@ -617,7 +621,11 @@ fn rail_item(app: &mut ChordaiApp, ui: &mut egui::Ui, entry: &LibraryEntry, rail
         Vec2::new(chip_galley.size().x + 16.0, 22.0),
     );
     painter.rect_filled(chip, CornerRadius::same(8), chip_bg);
-    painter.galley(chip.center() - chip_galley.size() * 0.5, chip_galley, chip_fg);
+    painter.galley(
+        chip.center() - chip_galley.size() * 0.5,
+        chip_galley,
+        chip_fg,
+    );
 
     let text_left = cover.right() + 10.0;
     let text_right = chip.left() - 8.0;
@@ -931,12 +939,7 @@ fn song_row(app: &mut ChordaiApp, ui: &mut egui::Ui, entry: &LibraryEntry) {
     song_row_with(app, ui, entry, true);
 }
 
-fn song_row_with(
-    app: &mut ChordaiApp,
-    ui: &mut egui::Ui,
-    entry: &LibraryEntry,
-    trashable: bool,
-) {
+fn song_row_with(app: &mut ChordaiApp, ui: &mut egui::Ui, entry: &LibraryEntry, trashable: bool) {
     let width = ui.available_width();
     let height = 72.0;
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
@@ -1007,10 +1010,7 @@ fn song_row_with(
         theme::MUTED,
     );
 
-    let chevron = Rect::from_center_size(
-        Pos2::new(chevron_x, rect.center().y),
-        Vec2::splat(18.0),
-    );
+    let chevron = Rect::from_center_size(Pos2::new(chevron_x, rect.center().y), Vec2::splat(18.0));
     theme::draw_icon(
         painter,
         theme::Icon::ChevronRight,

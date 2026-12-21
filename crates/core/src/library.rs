@@ -218,6 +218,10 @@ impl Library {
         if let Some(analysis_file) = &entry.analysis_file {
             remove_if_present(&self.root.join(analysis_file))?;
         }
+        let stems_dir = self.root.join("stems").join(&entry.id);
+        if stems_dir.is_dir() {
+            std::fs::remove_dir_all(&stems_dir)?;
+        }
         Ok(())
     }
 

@@ -2,6 +2,8 @@ pub mod android;
 pub mod app;
 pub mod player;
 pub mod search;
+pub mod stems;
+pub mod stems_engine;
 #[cfg(not(feature = "revert-to-old-design"))]
 pub mod tone;
 pub mod tuner;

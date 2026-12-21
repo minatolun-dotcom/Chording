@@ -27,11 +27,7 @@ mod desktop {
                 return;
             };
             let sink = rodio::Sink::connect_new(stream.mixer());
-            sink.append(rodio::buffer::SamplesBuffer::new(
-                1,
-                SAMPLE_RATE,
-                samples,
-            ));
+            sink.append(rodio::buffer::SamplesBuffer::new(1, SAMPLE_RATE, samples));
             sink.sleep_until_end();
         });
     }
@@ -158,7 +154,11 @@ mod tests {
     #[test]
     fn the_pluck_is_clean_and_does_not_clip() {
         let samples = pluck(110.0);
-        assert!(samples.iter().all(|sample| sample.is_finite() && sample.abs() <= 0.341));
+        assert!(
+            samples
+                .iter()
+                .all(|sample| sample.is_finite() && sample.abs() <= 0.341)
+        );
         assert!(samples.iter().any(|sample| sample.abs() > 0.2));
     }
 }

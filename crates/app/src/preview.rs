@@ -406,6 +406,9 @@ mod tests {
             Vec2::new(320.0, 640.0),
             &directory.join("songs-empty-small.ppm"),
         );
+        empty.screen = Screen::Stems;
+        preview.capture(&mut empty, phone, &directory.join("stems-empty.ppm"));
+        empty.screen = Screen::Library;
 
         let mut app = ChordaiApp::with_root(root.join("songs"), Insets::default());
         let id = app
@@ -423,6 +426,22 @@ mod tests {
             .expect("library")
             .add("Slow Sunday Morning", &seed, "soundcloud")
             .expect("entry");
+        let stems_ready_id = app
+            .stems_library
+            .as_mut()
+            .expect("stems library")
+            .add(
+                "Midnight City Lights (Extended Dance Remix)",
+                &seed,
+                "local",
+            )
+            .expect("stems entry");
+        let stems_plain_id = app
+            .stems_library
+            .as_mut()
+            .expect("stems library")
+            .add("Slow Sunday Morning", &seed, "soundcloud")
+            .expect("stems entry");
         preview.capture(&mut app, phone, &directory.join("songs.ppm"));
         preview.capture(
             &mut app,
@@ -577,7 +596,7 @@ mod tests {
         preview.capture(&mut app, phone, &directory.join("tuner-denied.ppm"));
 
         app.screen = Screen::Analysis;
-        app.selected_id = Some(id);
+        app.selected_id = Some(id.clone());
         app.analysis = Some(analysis());
         app.waveform = (0..2000)
             .map(|index| {
@@ -632,6 +651,120 @@ mod tests {
         app.cursor_time = None;
         app.analysis = None;
         preview.capture(&mut app, phone, &directory.join("song-empty.ppm"));
+
+        // The Stems tab, in every state.
+        let stems = crate::stems::stems_dir(&root.join("songs"), &stems_ready_id);
+        std::fs::create_dir_all(&stems).expect("preview stems dir");
+        for name in chordai_core::stems::STEM_NAMES {
+            std::fs::write(stems.join(format!("{name}.wav")), b"RIFF").expect("stem");
+        }
+        app.screen = Screen::Stems;
+        app.select_stems_song(&stems_plain_id);
+        app.stems_flow = None;
+        app.export_flow = None;
+        app.stems_picker_open = false;
+        app.confirm_remove_stems = false;
+        app.cursor_time = None;
+        preview.capture(&mut app, phone, &directory.join("stems-idle.ppm"));
+        preview.capture(
+            &mut app,
+            Vec2::new(320.0, 640.0),
+            &directory.join("stems-idle-small.ppm"),
+        );
+        app.stems_picker_open = true;
+        preview.capture(&mut app, phone, &directory.join("stems-picker.ppm"));
+        app.stems_picker_open = false;
+
+        let stems_id = app.stems_song.clone().expect("stems song");
+        app.stems_flow = Some(crate::app::StemsFlow {
+            song_id: stems_id.clone(),
+            phase: crate::stems::StemsPhase::Separating,
+            fraction: 0.42,
+            started: Instant::now() - Duration::from_secs(23),
+            estimated_total: Some(55.0),
+            error: None,
+        });
+        preview.capture(&mut app, phone, &directory.join("stems-working.ppm"));
+        preview.capture(
+            &mut app,
+            Vec2::new(320.0, 640.0),
+            &directory.join("stems-working-small.ppm"),
+        );
+        if let Some(flow) = app.stems_flow.as_mut() {
+            flow.error = Some("Could not download the stems model: offline.".to_string());
+        }
+        preview.capture(&mut app, phone, &directory.join("stems-failed.ppm"));
+        app.stems_flow = None;
+
+        app.select_stems_song(&stems_ready_id);
+        assert!(app.stems_ready);
+        let stems_id = app.stems_song.clone().expect("stems song");
+        app.stems_duration = 247.0;
+        app.cursor_time = Some(64.0);
+        app.stem_mix = chordai_core::stems::StemMix {
+            muted: [false, false, false, true, false, false],
+            solo: None,
+            volumes: [0.8, 1.0, 0.9, 1.0, 0.6, 0.7],
+            enabled: false,
+        };
+        preview.capture(&mut app, phone, &directory.join("stems-ready.ppm"));
+        preview.capture(
+            &mut app,
+            Vec2::new(320.0, 640.0),
+            &directory.join("stems-ready-small.ppm"),
+        );
+        preview.capture(
+            &mut app,
+            Vec2::new(390.0, 1700.0),
+            &directory.join("stems-ready-tall.ppm"),
+        );
+        preview.capture(
+            &mut app,
+            Vec2::new(820.0, 600.0),
+            &directory.join("stems-ready-wide.ppm"),
+        );
+        app.export_flow = Some(crate::app::ExportFlow {
+            song_id: stems_id.clone(),
+            running: false,
+            result: Some(Ok(
+                "Downloads/Chording/Midnight City Lights (Extended Dance Remix) - stems mix.wav"
+                    .to_string(),
+            )),
+        });
+        preview.capture(&mut app, phone, &directory.join("stems-exported.ppm"));
+        preview.capture(
+            &mut app,
+            Vec2::new(390.0, 1700.0),
+            &directory.join("stems-exported-tall.ppm"),
+        );
+        app.export_flow = Some(crate::app::ExportFlow {
+            song_id: stems_id.clone(),
+            running: false,
+            result: Some(Err("Could not save the mix: no space left.".to_string())),
+        });
+        preview.capture(&mut app, phone, &directory.join("stems-export-error.ppm"));
+        app.export_flow = None;
+        app.confirm_remove_stems = true;
+        preview.capture(&mut app, phone, &directory.join("stems-remove.ppm"));
+        preview.capture(
+            &mut app,
+            Vec2::new(390.0, 1700.0),
+            &directory.join("stems-remove-tall.ppm"),
+        );
+        app.confirm_remove_stems = false;
+
+        // A second song's job running while another song is shown.
+        app.stems_ready = false;
+        app.stems_flow = Some(crate::app::StemsFlow {
+            song_id: "another-song".to_string(),
+            phase: crate::stems::StemsPhase::Separating,
+            fraction: 0.3,
+            started: Instant::now(),
+            estimated_total: None,
+            error: None,
+        });
+        preview.capture(&mut app, phone, &directory.join("stems-busy-other.ppm"));
+        app.stems_flow = None;
 
         let _ = std::fs::remove_dir_all(&root);
     }

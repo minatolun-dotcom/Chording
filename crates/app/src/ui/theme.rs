@@ -483,6 +483,15 @@ pub enum Icon {
     Upload,
     History,
     Link,
+    Stems,
+    Vocals,
+    Drums,
+    Bass,
+    Guitar,
+    Piano,
+    Other,
+    Mute,
+    Solo,
 }
 
 pub fn icon_button(ui: &mut Ui, icon: Icon, tint: Color32) -> Response {
@@ -633,26 +642,18 @@ pub fn draw_icon(painter: &Painter, icon: Icon, rect: Rect, color: Color32) {
             }
             painter.add(egui::Shape::line(points, stroke));
             let end = start + sweep;
-            let end_point = (
-                center.0 + end.cos() * radius,
-                center.1 + end.sin() * radius,
-            );
+            let end_point = (center.0 + end.cos() * radius, center.1 + end.sin() * radius);
             let tangent = (-end.sin(), end.cos());
             let perp = (-tangent.1, tangent.0);
-            let tip = (
-                end_point.0 + tangent.0 * 3.3,
-                end_point.1 + tangent.1 * 3.3,
-            );
-            let base_a = (
-                end_point.0 + perp.0 * 2.8,
-                end_point.1 + perp.1 * 2.8,
-            );
-            let base_b = (
-                end_point.0 - perp.0 * 2.8,
-                end_point.1 - perp.1 * 2.8,
-            );
+            let tip = (end_point.0 + tangent.0 * 3.3, end_point.1 + tangent.1 * 3.3);
+            let base_a = (end_point.0 + perp.0 * 2.8, end_point.1 + perp.1 * 2.8);
+            let base_b = (end_point.0 - perp.0 * 2.8, end_point.1 - perp.1 * 2.8);
             painter.add(egui::Shape::convex_polygon(
-                vec![p(tip.0, tip.1), p(base_a.0, base_a.1), p(base_b.0, base_b.1)],
+                vec![
+                    p(tip.0, tip.1),
+                    p(base_a.0, base_a.1),
+                    p(base_b.0, base_b.1),
+                ],
                 color,
                 Stroke::NONE,
             ));
@@ -730,6 +731,131 @@ pub fn draw_icon(painter: &Painter, icon: Icon, rect: Rect, color: Color32) {
         Icon::More => {
             for x in [7.0, 12.0, 17.0] {
                 painter.circle_filled(p(x, 12.0), 1.8, color);
+            }
+        }
+        Icon::Stems => {
+            painter.line_segment([p(4.2, 5.5), p(4.2, 18.5)], Stroke::new(2.0, color));
+            for (y, bend) in [(7.0, 10.5), (12.0, 6.2), (17.0, 10.5)] {
+                painter.add(egui::Shape::line(
+                    vec![p(6.2, 12.0), p(bend, y), p(17.8, y)],
+                    Stroke::new(1.7, color),
+                ));
+                painter.circle_filled(p(19.5, y), 1.8, color);
+            }
+        }
+        Icon::Vocals => {
+            painter.rect_stroke(
+                Rect::from_min_max(p(9.0, 3.0), p(15.0, 13.0)),
+                CornerRadius::same(3),
+                stroke,
+                StrokeKind::Middle,
+            );
+            painter.add(egui::Shape::line(
+                vec![
+                    p(5.8, 11.0),
+                    p(5.8, 13.0),
+                    p(7.2, 15.4),
+                    p(9.6, 16.8),
+                    p(12.0, 17.3),
+                    p(14.4, 16.8),
+                    p(16.8, 15.4),
+                    p(18.2, 13.0),
+                    p(18.2, 11.0),
+                ],
+                stroke,
+            ));
+            painter.line_segment([p(12.0, 17.3), p(12.0, 20.5)], stroke);
+            painter.line_segment([p(8.5, 20.5), p(15.5, 20.5)], stroke);
+        }
+        Icon::Drums => {
+            painter.rect_stroke(
+                Rect::from_min_max(p(5.0, 10.0), p(19.0, 18.0)),
+                CornerRadius::same(2),
+                stroke,
+                StrokeKind::Middle,
+            );
+            painter.line_segment([p(5.4, 12.2), p(18.6, 12.2)], stroke);
+            painter.line_segment([p(7.5, 3.5), p(12.0, 9.0)], stroke);
+            painter.line_segment([p(16.5, 3.5), p(12.0, 9.0)], stroke);
+        }
+        Icon::Bass => {
+            painter.circle_filled(p(8.6, 17.4), 2.7, color);
+            painter.line_segment([p(11.3, 17.4), p(11.3, 5.2)], Stroke::new(1.8, color));
+            painter.add(egui::Shape::line(
+                vec![p(11.3, 5.2), p(15.8, 7.0), p(16.6, 9.5), p(16.2, 12.2)],
+                stroke,
+            ));
+        }
+        Icon::Guitar => {
+            painter.circle_stroke(p(8.6, 15.6), 4.6, stroke);
+            painter.circle_filled(p(8.6, 15.6), 1.3, color);
+            painter.line_segment([p(12.1, 12.1), p(19.2, 5.0)], stroke);
+            painter.line_segment([p(17.4, 3.9), p(20.1, 6.6)], stroke);
+            painter.line_segment([p(16.2, 5.6), p(18.6, 8.0)], Stroke::new(1.4, color));
+        }
+        Icon::Piano => {
+            painter.rect_stroke(
+                Rect::from_min_max(p(4.0, 6.5), p(20.0, 17.5)),
+                CornerRadius::same(2),
+                stroke,
+                StrokeKind::Middle,
+            );
+            for x in [8.0, 12.0, 16.0] {
+                painter.line_segment([p(x, 11.0), p(x, 17.5)], Stroke::new(1.5, color));
+            }
+            for x in [8.0, 12.0] {
+                painter.rect_filled(
+                    Rect::from_min_max(p(x - 0.95, 6.5), p(x + 0.95, 11.0)),
+                    CornerRadius::same(1),
+                    color,
+                );
+            }
+        }
+        Icon::Other => {
+            painter.add(egui::Shape::convex_polygon(
+                vec![
+                    p(12.0, 3.5),
+                    p(13.6, 10.4),
+                    p(20.5, 12.0),
+                    p(13.6, 13.6),
+                    p(12.0, 20.5),
+                    p(10.4, 13.6),
+                    p(3.5, 12.0),
+                    p(10.4, 10.4),
+                ],
+                color,
+                Stroke::NONE,
+            ));
+        }
+        Icon::Mute => {
+            painter.add(egui::Shape::line(
+                vec![
+                    p(3.8, 9.6),
+                    p(7.8, 9.6),
+                    p(13.0, 5.0),
+                    p(13.0, 19.0),
+                    p(7.8, 14.4),
+                    p(3.8, 14.4),
+                    p(3.8, 9.6),
+                ],
+                stroke,
+            ));
+        }
+        Icon::Solo => {
+            // Headphones: a headband arc and two ear cups.
+            let mut band = Vec::with_capacity(13);
+            for step in 0..=12 {
+                let angle = std::f32::consts::PI * step as f32 / 12.0;
+                band.push(p(12.0 - 6.0 * angle.cos(), 13.4 - 8.6 * angle.sin()));
+            }
+            painter.add(egui::Shape::line(band, stroke));
+            for left in [4.1, 16.1] {
+                painter.rect_stroke(
+                    Rect::from_min_max(p(left, 12.2), p(left + 3.8, 19.2)),
+                    CornerRadius::same(2),
+                    stroke,
+                    StrokeKind::Middle,
+                );
             }
         }
     }

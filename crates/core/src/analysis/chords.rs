@@ -520,8 +520,7 @@ fn mean_band(
         return None;
     }
     let first = (((start - center_offset) / hop_seconds).floor().max(0.0)) as usize;
-    let last = (((end - center_offset) / hop_seconds).ceil().max(0.0) as usize)
-        .min(frames.len());
+    let last = (((end - center_offset) / hop_seconds).ceil().max(0.0) as usize).min(frames.len());
     if first >= last {
         return None;
     }

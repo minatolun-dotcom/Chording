@@ -1,5 +1,6 @@
 pub mod analysis;
 pub mod library;
+pub mod stems;
 pub mod theme;
 pub mod tuner;
 
@@ -150,12 +151,17 @@ pub fn bottom_nav(app: &mut ChordaiApp, ui: &mut egui::Ui) {
         let width = ui.available_width();
         ui.spacing_mut().item_spacing.x = 0.0;
         for (screen, icon, label) in [
-            (Screen::Library, Icon::Waveform, "Songs"),
+            (Screen::Library, Icon::Waveform, "Chords"),
+            (Screen::Stems, Icon::Stems, "Stems"),
             (Screen::Tuner, Icon::Note, "Tuner"),
             (Screen::History, Icon::History, "History"),
         ] {
-            let response = nav_item(ui, icon, label, app.screen == screen, width / 3.0);
-            if response.clicked() {
+            let response = nav_item(ui, icon, label, app.screen == screen, width / 4.0);
+            if response.clicked() && app.screen != screen {
+                app.stop_playback();
+                app.cursor_time = None;
+                app.stems_picker_open = false;
+                app.confirm_remove_stems = false;
                 app.screen = screen;
                 app.confirm_delete = None;
             }
@@ -198,7 +204,7 @@ fn nav_item(
     response
 }
 
-fn source_label(origin: &str) -> String {
+pub(crate) fn source_label(origin: &str) -> String {
     match origin {
         "local" => "From this device".to_string(),
         "inbox" => "Imported".to_string(),
@@ -277,7 +283,10 @@ pub(crate) fn update_popup(app: &mut ChordaiApp, ui: &mut egui::Ui) {
     let mut resume = false;
     let mut toggle = false;
 
-    let nav = matches!(app.screen, Screen::Library | Screen::Tuner | Screen::History);
+    let nav = matches!(
+        app.screen,
+        Screen::Library | Screen::Stems | Screen::Tuner | Screen::History
+    );
     let bottom = app.insets.bottom + if nav { theme::NAV_HEIGHT } else { 0.0 } + 14.0;
     let available = ui.ctx().content_rect().width() - app.insets.left - app.insets.right;
     let max_width = (available - 32.0).clamp(180.0, 320.0);

@@ -3,3 +3,4 @@
 *.apk
 /crates/app/release.keystore
 /crates/app/release-signing.env
+/crates/app/libs/

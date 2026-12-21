@@ -168,3 +168,18 @@ fn corrupt_index_is_moved_aside() {
     assert!(backup.is_file());
     assert!(!root.join("library.json").exists());
 }
+
+#[test]
+fn removing_a_song_also_removes_its_stems() {
+    let dir = TempDir::new("stems");
+    let root = dir.path().join("library");
+    let source = dir.path().join("song.mp3");
+    std::fs::write(&source, b"audio bytes").unwrap();
+    let mut library = Library::open(&root).unwrap();
+    let id = library.add("Song", &source, "local").unwrap();
+    let stems = root.join("stems").join(&id);
+    std::fs::create_dir_all(&stems).unwrap();
+    std::fs::write(stems.join("drums.wav"), b"x").unwrap();
+    library.remove(&id).unwrap();
+    assert!(!stems.exists());
+}

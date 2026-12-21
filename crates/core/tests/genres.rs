@@ -1532,7 +1532,9 @@ const SONGS: [Song; 490] = [
         year: 1967,
         genre: "Rock",
         bpm: None,
-        chords: &["C#", "A#", "A#m", "Cm", "D#", "D#m", "F", "F#", "F#m", "Fm", "G#", "G#m"],
+        chords: &[
+            "C#", "A#", "A#m", "Cm", "D#", "D#m", "F", "F#", "F#m", "Fm", "G#", "G#m",
+        ],
     },
     Song {
         file: "163-with-a-little-help-from-my-friends.m4a",
@@ -1757,7 +1759,9 @@ const SONGS: [Song; 490] = [
         year: 1973,
         genre: "Rock",
         bpm: None,
-        chords: &["F", "A", "A#", "A#m", "Am", "C", "C#", "D", "D#", "Dm", "G#", "Gm"],
+        chords: &[
+            "F", "A", "A#", "A#m", "Am", "C", "C#", "D", "D#", "Dm", "G#", "Gm",
+        ],
     },
     Song {
         file: "188-let-s-get-it-on.m4a",

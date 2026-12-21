@@ -731,6 +731,77 @@ pub fn install_apk(
     Ok(receiver)
 }
 
+/// Save an exported mix WAV into the public Downloads folder (`Chording/`).
+/// The call runs on the Java main thread and answers on the returned channel.
+#[cfg(target_os = "android")]
+pub fn save_export(
+    app: &winit::platform::android::activity::AndroidApp,
+    source: &Path,
+    display_name: &str,
+) -> std::sync::mpsc::Receiver<Result<String, String>> {
+    use jni::objects::{JObject, JString};
+    use jni::refs::Global;
+    use jni::{JValue, jni_sig, jni_str};
+
+    let source = source.to_string_lossy().into_owned();
+    let display_name = display_name.to_string();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let vm_ptr = app.vm_as_ptr() as usize;
+    let activity_ptr = app.activity_as_ptr() as usize;
+    if vm_ptr == 0 || activity_ptr == 0 {
+        let _ = sender.send(Err("Android is not ready to export.".to_string()));
+        return receiver;
+    }
+    app.run_on_java_main_thread(Box::new(move || {
+        let outcome = std::panic::catch_unwind(
+            || -> Result<Result<String, String>, jni::errors::Error> {
+                let vm = unsafe { jni::JavaVM::from_raw(vm_ptr as *mut jni::sys::JavaVM) };
+                vm.attach_current_thread(
+                    |env| -> Result<Result<String, String>, jni::errors::Error> {
+                        let raw_activity = activity_ptr as jni::sys::jobject;
+                        // SAFETY: the activity pointer is valid while the app lives.
+                        let activity =
+                            unsafe { env.as_cast_raw::<Global<JObject>>(&raw_activity)? };
+                        let source = env.new_string(&source)?;
+                        let name = env.new_string(&display_name)?;
+                        let returned = env
+                            .call_static_method(
+                                jni_str!("com/chordairust/app/StemExport"),
+                                jni_str!("save"),
+                                jni_sig!(
+                                    "(Landroid/content/Context;Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;"
+                                ),
+                                &[
+                                    JValue::Object(&*activity),
+                                    JValue::from(&source),
+                                    JValue::from(&name),
+                                ],
+                            )?
+                            .l()?;
+                        if returned.as_raw().is_null() {
+                            return Ok(Err("Android did not save the mix.".to_string()));
+                        }
+                        let message = unsafe { JString::from_raw(env, returned.as_raw()) };
+                        let message = message.try_to_string(env)?;
+                        if let Some(error) = message.strip_prefix("ERROR: ") {
+                            Ok(Err(error.to_string()))
+                        } else {
+                            Ok(Ok(message))
+                        }
+                    },
+                )
+            },
+        );
+        let result = match outcome {
+            Ok(Ok(result)) => result,
+            Ok(Err(error)) => Err(format!("Could not save the mix: {error}")),
+            Err(_) => Err("Could not save the mix.".to_string()),
+        };
+        let _ = sender.send(result);
+    }));
+    receiver
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

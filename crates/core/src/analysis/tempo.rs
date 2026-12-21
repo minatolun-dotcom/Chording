@@ -376,11 +376,7 @@ fn grid_phase(peaks: &[OnsetPeak], period: f32) -> Option<(f32, f32)> {
 /// Stage one searches around the integer-lag tempo, stage two narrows the
 /// result, and a weighted line fit through the attacks near the grid gives a
 /// continuous tempo and phase over the whole song.
-fn refine_tempo_and_phase(
-    onset: &[f32],
-    frame_rate: f32,
-    bpm: f32,
-) -> Option<(f32, f32)> {
+fn refine_tempo_and_phase(onset: &[f32], frame_rate: f32, bpm: f32) -> Option<(f32, f32)> {
     if !bpm.is_finite() || bpm <= 0.0 || frame_rate <= 0.0 {
         return None;
     }
@@ -422,8 +418,7 @@ fn refine_tempo_and_phase(
     // Weighted least squares for t = intercept + period * k over attacks that
     // sit on the grid. This uses the full song length, so the tempo error is
     // far smaller than a single analysis frame can resolve.
-    let (mut sw, mut sk, mut st, mut skk, mut skt) =
-        (0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32);
+    let (mut sw, mut sk, mut st, mut skk, mut skt) = (0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32);
     for peak in &peaks {
         let residue = (peak.time - phase_guess).rem_euclid(period_guess);
         let delta = if residue > period_guess * 0.5 {
@@ -507,11 +502,7 @@ pub(crate) fn harmonic_novelty(chroma: &Chroma) -> Vec<f32> {
 /// Returns the refined phase, kept on the same beat lattice as
 /// `onset_phase` (an integer number of beats away).
 pub fn refine_beat_phase_from_chroma(chroma: &Chroma, bpm: f32, onset_phase: f32) -> f32 {
-    if !bpm.is_finite()
-        || bpm <= 0.0
-        || chroma.frames.len() < 8
-        || chroma.hop_seconds <= 0.0
-    {
+    if !bpm.is_finite() || bpm <= 0.0 || chroma.frames.len() < 8 || chroma.hop_seconds <= 0.0 {
         return onset_phase;
     }
     let period = 60.0 / bpm;

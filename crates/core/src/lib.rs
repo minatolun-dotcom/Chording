@@ -5,6 +5,7 @@ pub mod audio;
 pub mod dictionary;
 pub mod library;
 pub mod source;
+pub mod stems;
 pub mod theory;
 pub mod tuner;
 
